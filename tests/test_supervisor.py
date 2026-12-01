@@ -89,6 +89,40 @@ def test_fs_fetch_round_trip(sup):
     assert sup.handle_request("fs_fetch", {})["error"] == fs.ERR_DENIED
 
 
+def test_any_file_downloads_part_by_part(sup, monkeypatch):
+    """0.1.28: a video, a zip, a build. The phone pulls part after part and writes them
+    to disk; the engine reads one slice per request and keeps nothing in between."""
+    monkeypatch.setattr(fs, "RAW_CHUNK", 4)
+    movie = sup.home / "demo.mp4"
+    movie.write_bytes(b"0123456789")  # 3 parts
+    got = b""
+    for part in range(3):
+        reply = sup.handle_request("fs_fetch", {"path_enc": encrypt(str(movie), KEY), "download": True, "part": part})
+        assert reply["error"] == "" and reply["download"] is True
+        assert (reply["size"], reply["total_chunks"], reply["part"], reply["mime"]) == (10, 3, part, "video/mp4")
+        assert reply["mtime"] == int(movie.stat().st_mtime)
+        assert len(reply["chunks"]) == 1
+        got += base64.b64decode(decrypt(reply["chunks"][0], KEY))
+    assert got == b"0123456789"
+    past = sup.handle_request("fs_fetch", {"path_enc": encrypt(str(movie), KEY), "download": True, "part": 3})
+    assert past == {"error": fs.ERR_NOT_FOUND, "total_chunks": 0, "download": True}
+    # without the flag the viewer's allowlist still holds
+    assert sup.handle_request("fs_fetch", {"path_enc": encrypt(str(movie), KEY)})["error"] == fs.ERR_UNSUPPORTED
+    # an unknown type, and an empty file: one empty part
+    blob = sup.home / "build.xyz123"
+    blob.write_bytes(b"")
+    reply = sup.handle_request("fs_fetch", {"path_enc": encrypt(str(blob), KEY), "download": True})
+    assert (reply["mime"], reply["size"], reply["total_chunks"]) == ("application/octet-stream", 0, 1)
+    assert reply["chunks"] == [""]  # nothing to encrypt, as for an empty file in the viewer
+
+
+def test_a_download_stays_inside_the_browse_roots(sup):
+    reply = sup.handle_request("fs_fetch", {"path_enc": encrypt("/etc/hosts", KEY), "download": True})
+    assert reply == {"error": fs.ERR_OUTSIDE_ROOTS, "total_chunks": 0, "download": True}
+    reply = sup.handle_request("fs_fetch", {"path_enc": encrypt(str(sup.home), KEY), "download": True})
+    assert reply["error"] == fs.ERR_NOT_A_FILE
+
+
 def test_serve_requests_drains_the_queue_and_splits_parts(sup, monkeypatch):
     import queue as q
     import time
@@ -386,6 +420,16 @@ def test_a_guest_fetches_files_inside_the_shared_folder_only(shared):
         reply = shared.handle_guest_request("fs_fetch", enc(path), "proj")
         assert reply == {"error": fs.ERR_OUTSIDE_ROOTS, "total_chunks": 0}
     assert shared.handle_request("fs_fetch", enc(shared.home / "secret.md"))["error"] == ""  # the owner may
+
+
+def test_a_guest_cannot_download_files_of_any_type(shared):
+    """A guest keeps the viewer's types: the folder's .env must not be one tap away."""
+    (shared.proj / ".env").write_text("TOKEN=1")
+    reply = shared.handle_guest_request("fs_fetch", {**enc(shared.proj / ".env"), "download": True}, "proj")
+    assert reply == {"error": fs.ERR_DENIED, "total_chunks": 0, "download": True}
+    reply = shared.handle_guest_request("fs_fetch", {**enc(shared.proj / "docs" / "plan.md"), "download": True}, "proj")
+    assert reply["error"] == fs.ERR_DENIED
+    assert shared.handle_request("fs_fetch", {**enc(shared.proj / ".env"), "download": True})["error"] == ""  # the owner may
 
 
 def test_a_guest_of_no_known_session_is_denied(shared):

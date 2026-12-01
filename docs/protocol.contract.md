@@ -162,6 +162,16 @@ The phone's `request` frames the supervisor answers (`response {req, kind, paylo
 | `fs_attach` | A file for a prompt, written under the computer's attachments folder (swept after 24 h). In one frame: `suffix`, `chunks[<encrypted base64>]` (the phones up to 2.11 send a downscaled photo this way; the relay's 1 MiB frame cap limits it). In parts, since 0.1.12: `upload_id` (8 to 64 of `A-Za-z0-9_-`, the phone's own), `part` (0-based), `total_parts`, `suffix`, and exactly one chunk, a slice of at most 384 KiB before encoding; the phone sends the parts one request at a time and may resend one whose reply it lost, and `total_parts` and `suffix` must stay the same in every part. Allowed: images (`.jpg`, `.jpeg`, `.png`, `.webp`, `.gif`, `.heic`), `.pdf`, video (`.mov`, `.mp4`, `.m4v`), and text and source files (`.txt`, `.md`, `.csv`, `.json`, `.log`, `.py`, `.swift`, `.kt`, and the like; `aaw_core.host.fs.ATTACH_SUFFIXES`); no archives, executables or `.svg` | In one frame: `path_enc`, `size`, `error`. In parts: `received` (the part's index, or -1 on an error), `size` (bytes staged so far), `error`, and on the reply that completes the file `path_enc`. The file cap is 12 MiB in one frame and 50 MiB in parts; an upload left incomplete for an hour is removed. `error`: `unsupported_type` \| `too_large` \| `not_a_file` \| `denied` |
 | `start_ollama` | none | since 0.1.22, `result`: `running` (it already answered) \| `started` \| `not_installed` \| `failed`. Starts Ollama on the computer when it is installed and not running; on `running` or `started` a computer update follows with the `scoot_models` scoot can serve now. A guest cannot ask. An older engine answers `unknown_request` |
 
+Downloading any file, since 0.1.28: `fs_fetch` with `download: true` and `part` (0-based, default 0) returns one slice of the file, whatever its type and size.
+The reply carries `download: true`, `mime` (guessed, else `application/octet-stream`), `size`, `mtime` (whole seconds), `total_chunks`, `part`, and `chunks` with that one slice (each slice is at most 384 KiB of the file; an empty file is one empty slice).
+The phone asks for part after part and writes them to disk, so neither side holds the file in memory; the computer keeps nothing between requests.
+`size` and `mtime` are the same in every reply for an unchanged file: a phone that sees either change during a download starts over.
+A `part` past the end answers `not_found`.
+The viewer's type list does not apply to a download; the browse roots do.
+A guest of a shared session cannot download: `guest_fs_fetch` with `download: true` answers `denied`, so a guest keeps the viewer's types and cannot take a `.env` from the shared folder.
+An engine older than 0.1.28 ignores the flag and answers the old way, without `download` in the reply; the phone reads that as "the computer needs an update".
+A size limit by plan is the phone's, as the attachment limit is.
+
 When no computer socket is live the relay itself answers `{"error": "offline"}`.
 
 The relay enforces limits on every client (the `Abuse limits` constants in `aaw_core/relay/server.py`).
