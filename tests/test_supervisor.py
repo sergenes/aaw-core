@@ -450,6 +450,22 @@ def test_heartbeat_says_why_scoot_has_no_models_encrypted(sup, monkeypatch):
     assert (sent["scoot_models"], sent["scoot_errors_enc"]) == (["ollama/qwen"], "")  # the reason is withdrawn
 
 
+def test_heartbeat_offers_a_newer_engine_encrypted(sup, monkeypatch):
+    """0.1.28: `aaw status` says when PyPI has a newer aaw-core, but nobody reads it on a
+    headless machine. The heartbeat carries the same offer, for the phone's computer row."""
+    import json
+    offer = {"installed": "0.1.17", "latest": "0.1.28", "command": "/home/me/.aaw/venv/bin/python -m pip install --upgrade aaw-core"}
+    monkeypatch.setattr(sessions, "scoot_status", lambda: None)
+    monkeypatch.setattr(sessions, "engine_update", lambda settings: offer)
+    sup.heartbeat()
+    sent = sup.transport.computer_updates[-1]
+    assert "/home/me" not in sent["engine_update_enc"]
+    assert json.loads(decrypt(sent["engine_update_enc"], KEY)) == offer
+    monkeypatch.setattr(sessions, "engine_update", lambda settings: None)  # current, or inside the Mac app
+    sup.heartbeat()
+    assert sup.transport.computer_updates[-1]["engine_update_enc"] == ""
+
+
 def test_heartbeat_offers_a_newer_scoot_encrypted(sup, monkeypatch):
     """0.1.22: the phone's agent picker says a newer scoot exists and how to update it."""
     import json
