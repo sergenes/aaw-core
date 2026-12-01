@@ -158,6 +158,44 @@ def _paste(text: str, session: str) -> tuple[bool, str]:
         return False, f"{type(e).__name__}: {e}"
 
 
+TMUX_BACK_S = 30.0  # how long to wait for a tmux server that stopped answering
+
+
+def _timed_out(err: str) -> bool:
+    return err.startswith("TimeoutExpired")
+
+
+def _wait_for_tmux(seconds: float = TMUX_BACK_S) -> bool:
+    """Block until the tmux server answers again (it was stopped, or the machine is out
+    of memory). True when it does within ``seconds``."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        try:
+            if tmux_run(["display-message", "-p", "ok"], capture_output=True, timeout=5).returncode == 0:
+                return True
+        except subprocess.TimeoutExpired:
+            continue
+        except OSError:
+            return False
+        time.sleep(0.5)
+    return False
+
+
+def _input_state(session: str, agent: str, probe: str) -> tuple[int, bool | None]:
+    """What the pane says about typed text: how often ``probe`` shows, and for Claude
+    whether its input box is empty."""
+    pane_now = visible_pane(session)
+    return (pane_now.count(probe) if probe else 0,
+            pane_input_is_empty(pane_now) if agent == "claude" else None)
+
+
+def _text_landed(before: tuple[int, bool | None], after: tuple[int, bool | None]) -> bool:
+    """A send that timed out did reach the pane: the text shows once more than before, or
+    Claude's input box went from empty to holding text (a paste shows as a placeholder,
+    not as the text). Unclear means no, and the text is typed again as before."""
+    return after[0] > before[0] or (before[1] is True and after[1] is False)
+
+
 def send_text(text: str, session: str, agent: str = "claude") -> bool:
     """Type a message into the agent and submit it. True on success.
 
@@ -166,7 +204,12 @@ def send_text(text: str, session: str, agent: str = "claude") -> bool:
     as a bracketed paste so its newlines do not act as Enter. For Claude the pane is
     checked afterwards and Enter is re-sent while the input line still holds text.
     Every tmux call is retried; a message typed but never submitted is reported as
-    undelivered rather than retyped, so it is never duplicated."""
+    undelivered rather than retyped, so it is never duplicated.
+
+    A call that times out is not a failed call: the client had handed the keys to the
+    server, which delivers them once it runs again (seen 2026-11-27 on a Mac out of
+    memory: the text was typed twice and the agent got "text!text!"). So after a
+    timeout the server is waited for and the pane is read before anything is sent again."""
 
     def run(args: list) -> tuple[bool, str]:
         try:
@@ -179,9 +222,22 @@ def send_text(text: str, session: str, agent: str = "claude") -> bool:
         print("[daemon] not typing: a dialog is open in the pane", flush=True)
         return False
     use_paste = ("\n" in text) or len(text) > 200
+    # The start of the text as the pane would show it; too short to tell apart is no probe.
+    probe = next((ln.strip()[:40] for ln in text.split("\n") if ln.strip()), "")
+    probe = probe if len(probe) >= 4 else ""
+    before = _input_state(session, agent, probe)
     typed = False
     for attempt in range(1, SEND_ATTEMPTS + 1):
         ok, err = _paste(text, session) if use_paste else run(["send-keys", "-t", session, "-l", "--", text])
+        if not ok and _timed_out(err):
+            print(f"[daemon] tmux send timed out ({attempt}/{SEND_ATTEMPTS}): {err[:160]}; "
+                  "waiting for tmux before typing again", file=sys.stderr, flush=True)
+            if not _wait_for_tmux():
+                continue
+            time.sleep(0.5)  # the agent draws what it was handed
+            ok = _text_landed(before, _input_state(session, agent, probe))
+            if ok:
+                print("[daemon] the text did reach the pane; not typing it again", flush=True)
         if ok:
             typed = True
             if attempt > 1:
@@ -193,7 +249,16 @@ def send_text(text: str, session: str, agent: str = "claude") -> bool:
         return False
     time.sleep(min(2.0, 0.2 + len(text) / 1000.0))  # let the TUI absorb the text before Enter
     for attempt in range(1, SEND_ATTEMPTS + 1):
+        unsent = visible_pane(session)
         ok, err = run(["send-keys", "-t", session, "Enter"])
+        if not ok and _timed_out(err):
+            # The same for Enter: a second one can submit an empty prompt. The pane
+            # changing says the first one arrived.
+            print(f"[daemon] tmux Enter timed out ({attempt}/{SEND_ATTEMPTS}); waiting for tmux",
+                  file=sys.stderr, flush=True)
+            if _wait_for_tmux():
+                time.sleep(0.5)
+                ok = visible_pane(session) != unsent
         if not ok:
             print(f"[daemon] tmux Enter failed ({attempt}/{SEND_ATTEMPTS}): {err[:160]}", file=sys.stderr, flush=True)
             time.sleep(0.5)
