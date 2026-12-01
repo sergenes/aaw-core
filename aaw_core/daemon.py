@@ -44,6 +44,9 @@ from aaw_core.transport.relay import RelayTransport
 
 UNDELIVERED_NOTICE = ("Your message did not reach the session (tmux was unresponsive). "
                       "Please send it again.")
+# The agent exited or was killed and its pane is still open (tmux.agent_gone).
+AGENT_GONE_CHECK_S = 2.0
+AGENT_GONE_STREAK = 3  # checks in a row before the session is called stopped
 # A command that waited longer than this (sent while the session was stopped, delivered
 # by the relay's replay on the next start) is dropped with a feed notice instead of
 # surprising a session that has long moved on. Scheduled prompts age from deliver_at.
@@ -151,6 +154,10 @@ def forward_text(transport: RelayTransport, session: str, agent: str, text: str,
     transport.expect_typed(typed, None)
     log(f"message NOT delivered after {tmux.SEND_ATTEMPTS} attempts: {text[:60]!r}", err=True)
     return False
+
+
+def agent_gone_notice(agent: str) -> str:
+    return f"{agent.capitalize()} is no longer running. Restart the session to continue."
 
 
 def report_undelivered(transport: RelayTransport) -> None:
@@ -301,6 +308,16 @@ def handle_command(cmd: dict, transport: RelayTransport, settings: Settings, *, 
                                           "content": f"Session '{session}' is {'running' if running else 'not running'}."})
 
     def deliver() -> None:
+        # Typed into a pane whose agent is gone, the text would land in the start script's
+        # "Press Enter to close" and be lost. Say why at once, and leave the session stopped.
+        if tmux.agent_gone(session):
+            log(f"not typing: the agent is no longer running ({args[:60]!r})")
+            try:
+                transport.write_notification(agent_gone_notice(agent), level="error")
+            except Exception as e:  # noqa: BLE001
+                log(f"could not post the agent-gone notice: {e}", err=True)
+            return
+        transport.set_project_status("running")
         if not forward_text(transport, session, agent, args, turn_watch, command_id=cmd.get("id"),
                             sender=transport.sender_of(cmd)):
             report_undelivered(transport)
@@ -315,10 +332,8 @@ def handle_command(cmd: dict, transport: RelayTransport, settings: Settings, *, 
         elif args == "/usage":
             usage.fetch_usage(transport, project_dir, agent)
         else:
-            transport.set_project_status("running")
             deliver()
     elif command in ("btw", "prompt"):  # legacy
-        transport.set_project_status("running")
         deliver()
     elif command == "restart":
         restart()
@@ -518,6 +533,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
     last_mismatch_warn = 0.0
     stopped_written = False
     tmux_gone = 0
+    agent_dead, agent_gone_streak, last_gone_check = False, 0, 0.0
     idle_since: float | None = None
     idle_written = False
     gemini_idle_since: float | None = None
@@ -621,7 +637,32 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
             else:
                 tmux_gone = 0
 
-            if alive:
+            # ── the agent exited or was killed, and its pane is still open ──
+            # No hook runs for a killed agent and its last frame stays drawn, ❯ included,
+            # so nothing below would notice: the session read as idle and swallowed
+            # prompts (2026-11-28). The daemon stays, to answer the phone and to see a
+            # restart; the pane stays, so a crash stays readable.
+            if alive and now - last_gone_check >= AGENT_GONE_CHECK_S:
+                last_gone_check = now
+                if tmux.agent_gone(session):
+                    agent_gone_streak += 1
+                    if agent_gone_streak >= AGENT_GONE_STREAK and not agent_dead:
+                        agent_dead = True
+                        already = project_doc(transport).get("status") == "stopped"
+                        update_subagents(settings, project_id, clear=True)
+                        transport.update_project(background_agents=[])
+                        transport.set_project_status("stopped", pending_question_id="")
+                        if already:  # an ordinary exit: the stop hook has said so
+                            log("the agent has ended; the session is already stopped")
+                        else:
+                            transport.write_notification(agent_gone_notice(agent), level="error")
+                            log("the agent is gone and its pane is still open; wrote stopped")
+                else:
+                    if agent_dead:
+                        log("the agent is running again")
+                    agent_dead, agent_gone_streak = False, 0
+
+            if alive and not agent_dead:
                 # With room when a small terminal folds a dialog (tmux.dialog_pane).
                 pane = tmux.dialog_pane(session)
                 watch_for_refusal(transport, settings, agent, pane, turn_watch)
