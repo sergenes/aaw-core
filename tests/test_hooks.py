@@ -4,9 +4,11 @@ stray-dump guard, the status-message table, and the shared helpers."""
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
+import sys
 import time
 
 import pytest
@@ -314,6 +316,78 @@ def test_post_tool_summaries():
     assert on_post_tool.summarize("read_file", {"path": "b.py"}) == "Read b.py"
     assert on_post_tool.summarize("Grep", {}) == "Completed Grep"
     assert on_post_tool.normalize("grok", {"toolName": "Read"})["tool_name"] == "Read"
+
+
+@pytest.mark.parametrize("command", [
+    "pbcopy < post.txt",
+    "cat post.txt | pbcopy",
+    "printf '%s' \"$POST\" | /usr/bin/pbcopy",
+    "cd /tmp && echo hi | pbcopy; echo done",
+    "LC_ALL=en_US.UTF-8 pbcopy <<'EOF'\nthe post\nEOF",
+    "echo hi | wl-copy",
+    "echo hi | xclip -selection clipboard",
+    "echo hi | xsel --clipboard --input",
+    "echo hi | xsel -ib",
+])
+def test_a_command_that_writes_the_clipboard_is_recognized(command):
+    assert on_post_tool.copies_to_clipboard(command)
+
+
+@pytest.mark.parametrize("command", [
+    "pbpaste > out.txt",
+    "xclip -selection clipboard -o",
+    "xsel --clipboard --output",
+    "xsel -ob",
+    "echo 'run pbcopy to copy'",
+    "grep -rn pbcopy src/",
+    "npm test",
+    "",
+])
+def test_a_command_that_only_mentions_or_reads_the_clipboard_is_not(command):
+    assert not on_post_tool.copies_to_clipboard(command)
+
+
+def test_the_clipboard_is_read_only_after_the_agents_own_copy():
+    reads = []
+
+    def read():
+        reads.append(1)
+        return "The post.\nSecond line, with an accent: café\n"
+
+    assert on_post_tool.clipboard_event("claude", {"command": "npm test"}, read=read) is None
+    assert reads == []  # what the user copied on the computer is never read
+    event = on_post_tool.clipboard_event("claude", {"command": "pbcopy < post.txt"}, read=read)
+    assert event == {"content": "The post.\nSecond line, with an accent: café\n", "agent": "claude"}
+    # Codex sends its command as an argument list
+    assert on_post_tool.clipboard_event("codex", {"command": ["bash", "-lc", "echo hi | pbcopy"]}, read=read)
+    # nothing to show, or too large for one frame: no card
+    assert on_post_tool.clipboard_event("claude", {"command": "pbcopy < e"}, read=lambda: " \n") is None
+    logged = []
+    big = "x" * (on_post_tool.CLIPBOARD_MAX_BYTES + 1)
+    assert on_post_tool.clipboard_event("claude", {"command": "pbcopy < e"}, read=lambda: big, log=logged.append) is None
+    assert "over the" in logged[0]
+
+
+def test_reading_the_clipboard_asks_for_utf8(tmp_path, monkeypatch):
+    """An agent started from a desktop app has no LANG; pbpaste then answers in an old
+    encoding and every accent arrives as "?". The read sets LC_CTYPE itself."""
+    name = "pbpaste" if sys.platform == "darwin" else "wl-paste"
+    fake = tmp_path / name
+    fake.write_text('#!/bin/sh\nprintf \'%s|café\' "$LC_CTYPE"\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}/usr/bin:/bin")
+    monkeypatch.delenv("LANG", raising=False)
+    monkeypatch.delenv("LC_CTYPE", raising=False)
+    assert on_post_tool.read_clipboard() == "UTF-8|café"
+
+
+def test_the_clipboard_text_is_encrypted_on_the_way_to_the_relay():
+    from aaw_core.encryption import decrypt, is_encrypted
+    from aaw_core.transport.base import encrypt_payload
+    key = base64.b64encode(b"k" * 32).decode()
+    stored = encrypt_payload("clipboard", {"content": "the post", "agent": "claude"}, key)
+    assert is_encrypted(stored["content"]) and decrypt(stored["content"], key) == "the post"
+    assert stored["agent"] == "claude"
 
 
 def test_user_prompt_filtering():
