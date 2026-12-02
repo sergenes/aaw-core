@@ -135,11 +135,16 @@ class Supervisor:
             # A newer scoot on PyPI (0.1.22), for the same picker. Encrypted: the update
             # command can name the path of the Python that holds scoot.
             update = sessions.scoot_update(self.settings) if scoot is not None else None
+            # A newer aaw-core on PyPI than this engine (0.1.28): `aaw status` says so, but
+            # nobody reads it on a headless machine. None inside the Mac app, which offers
+            # its own update. Encrypted for the same reason as scoot's.
+            engine = sessions.engine_update(self.settings)
             self.transport.update_computer(
                 status="online", platform=platform_name(), detected_agents=hooks_installer.detected_agents(),
                 scoot_models=scoot[0] if scoot is not None else [],
                 scoot_errors_enc=self.transport.encrypt_field(json.dumps(errors, sort_keys=True)) if errors else "",
-                scoot_update_enc=self.transport.encrypt_field(json.dumps(update, sort_keys=True)) if update else "")
+                scoot_update_enc=self.transport.encrypt_field(json.dumps(update, sort_keys=True)) if update else "",
+                engine_update_enc=self.transport.encrypt_field(json.dumps(engine, sort_keys=True)) if engine else "")
         except Exception as e:  # noqa: BLE001 - a heartbeat must never stop the loop
             self.log(f"heartbeat failed: {e}")
 

@@ -94,6 +94,7 @@ Merged field by field (`state` frames); the phone renders the session card from 
 | `scoot_models` | model ids scoot can serve |
 | `scoot_errors_enc` | since 0.1.18, why scoot has no models from a provider: an encrypted JSON object `{provider: message}` (Ollama not running, a rejected API key), `""` when every provider answered. `aaw status --json --agents` gives the same map in the clear as `scoot_errors` (`null` when scoot is not installed) |
 | `scoot_update_enc` | since 0.1.22, a newer scoot on PyPI than the one installed: an encrypted JSON object `{"installed", "latest", "command"}` (the command updates scoot the way it was installed, and is run on the computer), `""` when scoot is current, absent, a dev build, or the check is switched off (`AAW_NO_UPDATE_CHECK=1`). `aaw status --json --agents` gives the same object in the clear as `scoot_update` |
+| `engine_update_enc` | since 0.1.28, a newer aaw-core on PyPI than the engine running: an encrypted JSON object `{"installed", "latest", "command"}` (the command updates the engine the way it was installed, and is run on the computer), `""` when the engine is current, a dev build, the latest is not known, or the engine is the one inside the Mac app, which offers its own update. A phone shows it on the computer's row. |
 | `daemon_version` | the aaw-core version |
 | `session_pct`, `weekly_pct`, `extra_pct` | Claude usage after `/usage` |
 
