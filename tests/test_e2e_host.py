@@ -531,3 +531,45 @@ def test_starting_a_session_whose_agent_is_gone_replaces_the_dead_pane(host):
     assert _poll_until(lambda: len(_pane_children(session)) == 1, timeout=10)
     assert _pane_children(session) != [agent_pid]
     assert _poll_until(lambda: tmux.SESSION_ENDED_SENTINEL not in tmux.visible_pane(session), timeout=10)
+
+
+def test_a_prompt_is_typed_once_when_tmux_answers_late(host):
+    """2026-11-27: the Mac was out of memory, `tmux send-keys` for a prompt hit its 5 s
+    timeout, and the daemon typed the text again although the first send had reached the
+    server. The agent got "text!text!" as one prompt. A timeout is not a failure: the
+    server still delivers once it runs again."""
+    settings, ident, key, project, relay_url = host
+    sessions.start_session(settings, project, SESSION_ID, "claude")
+    session = tmux_session(SESSION_ID)
+    assert _poll_until(lambda: "fake claude ready" in tmux.visible_pane(session), timeout=15)
+    server_pid = int(tmux.tmux_run(["display-message", "-p", "#{pid}"], capture_output=True, text=True).stdout)
+
+    reader = RelayTransport(relay_url=relay_url, token=ident.token, computer_id=ident.computer_id,
+                            project_id="_test", sessions_dir=settings.sessions_dir, enc_key=key).start()
+    try:
+        assert reader.wait_connected(10)
+        assert _poll_until(lambda: (reader.list_projects().get(SESSION_ID) or {}).get("status")
+                           in ("running", "idle"), timeout=30)
+        phone = _phone_connect(relay_url, reader.register_phone_token())
+        phone.send(json.dumps({"type": "subscribe", "project_id": SESSION_ID}))
+        log = settings.logs_dir / f"daemon.{SESSION_ID}.log"
+        os.kill(server_pid, signal.SIGSTOP)
+        try:
+            cmd = make_command("slow hello!", key, source="phone")
+            phone.send(json.dumps({"type": "command", "project_id": SESSION_ID, "command": cmd}))
+            # hold the server until the daemon's first send has timed out
+            assert _poll_until(lambda: "TimeoutExpired" in log.read_text(), timeout=90)
+        finally:
+            os.kill(server_pid, signal.SIGCONT)
+        assert _poll_until(lambda: "you said: slow hello!" in tmux.visible_pane(session), timeout=40)
+        time.sleep(3)
+        pane = tmux.visible_pane(session)
+        assert "slow hello!slow hello!" not in pane, pane
+        assert pane.count("you said:") == 1, pane
+        local = (settings.sessions_dir / f"{SESSION_ID}.jsonl").read_text()
+        assert local.count('"content": "slow hello!"') == 1
+        assert "did not reach" not in local
+        phone.close()
+    finally:
+        os.kill(server_pid, signal.SIGCONT)
+        reader.stop(flush_timeout=0)
