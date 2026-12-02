@@ -592,16 +592,14 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
             continue
 
         try:
-            alive = tmux.has_session(session)
+            # Bounded: a tmux server that stopped answering (a Mac out of memory) must not
+            # hold the loop, and the commands it reads, for as long as the server is stuck.
+            alive = tmux.has_session(session, timeout=5)
             if not alive:
                 tmux_gone += 1
                 # has-session fails transiently; require a streak, then positive confirmation.
                 if tmux_gone >= 6:
-                    listed = tmux.tmux_run(["list-sessions", "-F", "#{session_name}"], capture_output=True, text=True)
-                    no_server = listed.returncode != 0 and ("no server running" in (listed.stderr or "")
-                                                             or "error connecting to" in (listed.stderr or ""))
-                    gone = no_server or (listed.returncode == 0 and session not in listed.stdout.splitlines())
-                    if gone:
+                    if tmux.session_confirmed_gone(session):
                         if not stopped_written:
                             try:
                                 update_subagents(settings, project_id, clear=True)

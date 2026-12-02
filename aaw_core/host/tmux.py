@@ -40,8 +40,13 @@ def tmux_run(args: list, **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run([_TMUX_BIN, *args], check=kwargs.pop("check", False), **kwargs)
 
 
-def has_session(session: str) -> bool:
-    return tmux_run(["has-session", "-t", session], capture_output=True).returncode == 0
+def has_session(session: str, timeout: float | None = None) -> bool:
+    """With a ``timeout``, a server that does not answer in time counts as "no": the
+    caller must treat that as transient (see ``session_confirmed_gone``)."""
+    try:
+        return tmux_run(["has-session", "-t", session], capture_output=True, timeout=timeout).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
 
 
 def session_confirmed_gone(session: str) -> bool:

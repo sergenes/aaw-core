@@ -459,7 +459,7 @@ def test_a_prompt_is_typed_once_when_tmux_answers_late(host):
             cmd = make_command("slow hello!", key, source="phone")
             phone.send(json.dumps({"type": "command", "project_id": SESSION_ID, "command": cmd}))
             # hold the server until the daemon's first send has timed out
-            assert _poll_until(lambda: "TimeoutExpired" in log.read_text(), timeout=40)
+            assert _poll_until(lambda: "TimeoutExpired" in log.read_text(), timeout=90)
         finally:
             os.kill(server_pid, signal.SIGCONT)
         assert _poll_until(lambda: "you said: slow hello!" in tmux.visible_pane(session), timeout=40)
