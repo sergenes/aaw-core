@@ -635,3 +635,17 @@ def test_cursor_transcript_skips_a_folder_recorded_for_another_path(tmp_path, mo
     monkeypatch.setattr(detect.Path, "home", lambda: tmp_path)
     _cursor_transcript(tmp_path, "a-b", "/a-b")
     assert detect.cursor_latest_transcript("/a/b") is None
+
+
+def test_a_pane_whose_agent_ended_is_not_at_the_idle_prompt():
+    """2026-11-28: a killed Claude left its last frame drawn, and the ❯ in it read as the
+    idle prompt for days. The start script's ended line under it says the agent is gone."""
+    frame = "⏺ All done.\n\n────\n❯ \n────\n  ? for shortcuts\n"
+    assert detect.detect_idle_prompt(frame)
+    ended = frame + "--- session ended ---\nPress Enter to close \n"
+    assert detect.session_ended(ended)
+    assert not detect.detect_idle_prompt(ended)
+    # the line quoted inside an answer, with the agent still running, is not the end
+    quoted = "⏺ The script prints --- session ended --- when it exits.\n\n" + frame
+    assert not detect.session_ended(quoted)
+    assert detect.detect_idle_prompt(quoted)
