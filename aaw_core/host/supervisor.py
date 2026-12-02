@@ -469,6 +469,8 @@ class Supervisor:
         path = self.decrypt(payload.get("path_enc") or "")
         if not path:
             return {"error": fs.ERR_DENIED, "total_chunks": 0}
+        if payload.get("download"):
+            return self._fs_download_part(path, payload, roots)
         # A phone that can take the file in parts (one response frame per chunk, see
         # response_parts) may have a larger file; an older phone gets one frame and the
         # single-frame cap.
@@ -483,6 +485,27 @@ class Supervisor:
             return {"error": res["error"], "total_chunks": 0}
         return {"mime": res["mime"], "size": res["size"], "total_chunks": len(res["chunks"]),
                 "chunks": [self.encrypt(c) for c in res["chunks"]], "error": ""}
+
+    def _fs_download_part(self, path: str, payload: dict, roots: list[str] | None) -> dict:
+        """One part of a download of any file (0.1.28): the phone pulls part after part
+        and writes them to disk, so a video does not have to fit in memory or in one
+        reply. ``download: true`` comes back in the reply; an older engine does not know
+        the flag and answers the old way, which is how the phone tells.
+
+        The owner's phones only. A guest of a shared session keeps the viewer's types:
+        a guest could otherwise take the folder's `.env` in one tap."""
+        if roots is not None:
+            return {"error": fs.ERR_DENIED, "total_chunks": 0, "download": True}
+        try:
+            part = int(payload.get("part") or 0)
+        except (TypeError, ValueError):
+            part = -1
+        res = fs.fetch_part(path, self.settings.browse_roots, part)
+        if res["error"]:
+            return {"error": res["error"], "total_chunks": 0, "download": True}
+        return {"mime": res["mime"], "size": res["size"], "mtime": res["mtime"],
+                "total_chunks": res["total_chunks"], "part": part, "download": True,
+                "chunks": [self.encrypt(res["chunk"])], "error": ""}
 
     @staticmethod
     def response_parts(reply: dict) -> list[dict]:
