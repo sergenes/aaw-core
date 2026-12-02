@@ -3,13 +3,98 @@
 Fires after each tool call completes and merges a "running" status with a short
 summary ("Wrote main.py", "Ran: npm test") into the project doc. No push. Never
 blocks: it always exits 0 so the agent continues whatever happens.
+
+When the command put text on the computer's clipboard (`pbcopy` and its Linux
+counterparts), that text is sent as a `clipboard` event: an agent that says "the post is
+on your clipboard" means this computer's, which is no use to someone reading on the
+phone. The phone shows it on a card with a Copy button.
 """
 
 from __future__ import annotations
 
+import os
+import re
+import shlex
+import shutil
+import subprocess
 import sys
 
-from aaw_core.hooks.common import open_transport, preamble, read_payload
+from aaw_core.hooks.common import hook_log, open_transport, preamble, read_payload
+
+# The largest clipboard text sent to the phone. An event is one relay frame (1 MiB), and
+# encryption plus base64 grow the text by about 1.8 times.
+CLIPBOARD_MAX_BYTES = 200_000
+_SEGMENTS = re.compile(r"\|\||&&|[|;&\n]")
+
+
+def copies_to_clipboard(command: str) -> bool:
+    """Whether a shell command line writes the clipboard: one of its commands is pbcopy,
+    wl-copy, or xclip / xsel used for input (their -o prints the clipboard instead)."""
+    for segment in _SEGMENTS.split(command):
+        try:
+            words = shlex.split(segment, comments=True)
+        except ValueError:
+            words = segment.split()
+        while words and (re.fullmatch(r"\w+=.*", words[0]) or words[0] in ("sudo", "command", "env", "exec")):
+            words = words[1:]
+        if not words:
+            continue
+        name, args = os.path.basename(words[0]), words[1:]
+        if name in ("pbcopy", "wl-copy"):
+            return True
+        if name == "xclip" and not any(a in ("-o", "-out") for a in args):
+            return True
+        if name == "xsel" and not any(a == "--output" or re.fullmatch(r"-[a-z]*o[a-z]*", a) for a in args):
+            return True
+    return False
+
+
+def read_clipboard() -> str:
+    """The computer's clipboard as text, or "" when there is none or no tool to read it.
+
+    LC_CTYPE is set for the read: an agent started by a desktop app has no LANG, and
+    then pbpaste answers in an old Mac encoding that turns every accent into "?"."""
+    if sys.platform == "darwin":
+        candidates = [["pbpaste"]]
+    else:
+        candidates = [["wl-paste", "--no-newline"], ["xclip", "-selection", "clipboard", "-o"],
+                      ["xsel", "--clipboard", "--output"]]
+    env = {**os.environ, "LC_CTYPE": "UTF-8"}
+    for cmd in candidates:
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=3, env=env, check=False)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0:
+            return r.stdout.decode("utf-8", errors="replace")
+    return ""
+
+
+def command_of(tool_input: dict) -> str:
+    """The shell command of a tool call, whatever the agent calls its shell tool. Codex
+    sends an argument list."""
+    cmd = tool_input.get("command") or ""
+    if isinstance(cmd, list):
+        cmd = " ".join(str(c) for c in cmd)
+    return cmd if isinstance(cmd, str) else ""
+
+
+def clipboard_event(agent: str, tool_input: dict, read=read_clipboard, log=lambda msg: None) -> dict | None:
+    """The payload of a `clipboard` event for this tool call, or None. The clipboard is
+    read only right after a command of the agent's own that wrote it, never otherwise:
+    what the user copies on the computer is not the agent's to send."""
+    if not copies_to_clipboard(command_of(tool_input)):
+        return None
+    text = read()
+    if not text.strip():
+        return None
+    size = len(text.encode("utf-8"))
+    if size > CLIPBOARD_MAX_BYTES:
+        log(f"clipboard: {size} bytes is over the {CLIPBOARD_MAX_BYTES} byte limit; not sent")
+        return None
+    return {"content": text, "agent": agent}
 
 
 def normalize(agent: str, payload: dict) -> dict:
@@ -47,7 +132,14 @@ def main() -> int:
     transport = open_transport(settings, project)
     if transport is not None:
         try:
-            transport.set_project_status("running", last_event_summary=summarize(tool_name, payload.get("tool_input") or {}))
+            tool_input = payload.get("tool_input") or {}
+            transport.set_project_status("running", last_event_summary=summarize(tool_name, tool_input))
+            def log(msg: str) -> None:
+                hook_log(settings, "post_tool", msg)
+            copied = clipboard_event(agent, tool_input, log=log)
+            if copied:
+                transport.write_event("clipboard", copied)
+                log(f"clipboard: sent {len(copied['content'])} characters to the phone")
         finally:
             transport.stop()
     return 0

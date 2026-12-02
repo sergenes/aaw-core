@@ -27,6 +27,7 @@ SENSITIVE_FIELDS: dict[str, tuple[str, ...]] = {
     "message": ("content", "from_label", "question"),
     "question": ("question", "context"),
     "notification": ("message",),
+    "clipboard": ("content",),
 }
 
 # Notification levels that trigger a push on the phone, and therefore get rate limited.
