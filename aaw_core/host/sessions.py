@@ -325,6 +325,12 @@ def start_session(settings: Settings, project_dir: Path, project: str, agent: st
         raise SessionError(f"the host is off: {service.start_hint()}")
     session = tmux_session(project)
     exists = tmux.has_session(session)
+    replaced = exists and tmux.agent_gone(session)
+    if replaced:
+        # The agent exited or was killed and the pane waits on "Press Enter to close":
+        # starting the session means a new agent, not that dead pane.
+        tmux.tmux_run(["kill-session", "-t", session], capture_output=True)
+        exists = False
     ollama_lines: list[str] = []
     if agent == "scoot" and not exists:
         # An Ollama model needs Ollama up before scoot starts (0.1.22): the model asked
@@ -344,7 +350,8 @@ def start_session(settings: Settings, project_dir: Path, project: str, agent: st
         ok, err = tmux.create_session(session, project_dir, agent, project, extra)
         if not ok:
             raise SessionError(f"could not create the tmux session: {err}")
-        out.append(f"  tmux session '{session}' started in {project_dir}")
+        out.append(f"  tmux session '{session}' {'replaced (its agent had ended)' if replaced else 'started'}"
+                   f" in {project_dir}")
         # A new agent process knows nothing yet: it is told about the other sessions again.
         (settings.state_dir / "peer" / "told" / f"{project}.json").unlink(missing_ok=True)
     out += start_daemon(settings, project_dir, project, agent)

@@ -17,16 +17,17 @@ import time
 from pathlib import Path
 
 from aaw_core.host.detect import (
+    SESSION_ENDED_SENTINEL,
     dialog_is_open,
     has_claude_history,
     has_scoot_history,
     pane_input_is_empty,
+    session_ended,
     strip_ansi,
 )
 
 _TMUX_BIN = shutil.which("tmux") or "tmux"
 SEND_ATTEMPTS = 5
-SESSION_ENDED_SENTINEL = "--- session ended ---"
 
 
 def tmux_run(args: list, **kwargs) -> subprocess.CompletedProcess:
@@ -57,6 +58,35 @@ def session_confirmed_gone(session: str) -> bool:
         return session not in r.stdout.splitlines()
     err = r.stderr or ""
     return "no server running" in err or "error connecting to" in err
+
+
+def _pane_has_child(session: str) -> bool | None:
+    """Whether the pane's shell has a child process, or None when that cannot be told.
+    `ps`, not `pgrep -P`: on macOS pgrep leaves out its own ancestors."""
+    try:
+        pane_pid = tmux_run(["list-panes", "-t", session, "-F", "#{pane_pid}"],
+                            capture_output=True, text=True, timeout=5).stdout.split()
+        if not pane_pid:
+            return None
+        ps = subprocess.run(["ps", "-axo", "ppid=,pid="], capture_output=True, text=True, timeout=5, check=False)
+        if ps.returncode != 0:
+            return None
+        return any(ln.split()[:1] == pane_pid[:1] for ln in ps.stdout.splitlines())
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def agent_gone(session: str, pane_text: str | None = None) -> bool:
+    """True only when the agent has certainly ended while its pane is still open: the
+    start script printed its ended line and the pane's shell has no child left.
+
+    Both, never one alone. A killed agent runs no hook and its last frame stays drawn,
+    so the pane alone reads as an idle prompt; a session the user made by hand
+    (`tmux new -s aaw-x claude`) has no shell and no child while the agent runs; and an
+    agent may print the ended line itself. Anything unclear counts as still running."""
+    if not session_ended(visible_pane(session) if pane_text is None else pane_text):
+        return False
+    return _pane_has_child(session) is False
 
 
 def send_keys(session: str, *keys: str) -> bool:
@@ -256,7 +286,9 @@ def create_session(session: str, project_dir, agent: str, project_id: str,
     exits, taking a crashing agent's error off screen with it. `printf` for the prompt plus
     a bare `read` holds in both bash and zsh."""
     cmd = agent_command(agent, project_dir)
-    full_cmd = (f"{cmd}; echo '{SESSION_ENDED_SENTINEL}'; "
+    # `stty sane`: an agent that was killed leaves the terminal raw, and then Enter is a
+    # bare carriage return that never ends the `read` (seen 2026-11-28).
+    full_cmd = (f"{cmd}; stty sane 2>/dev/null; echo '{SESSION_ENDED_SENTINEL}'; "
                 f"printf 'Press Enter to close '; read -r _aaw_done")
     env = {"AAW_PROJECT": project_id, "AAW_AGENT": agent, "PATH": os.environ.get("PATH", "")}
     env.update(extra_env or {})

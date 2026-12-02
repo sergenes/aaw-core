@@ -14,6 +14,7 @@ read-only, an extension allowlist, and a hard size cap.
 from __future__ import annotations
 
 import base64
+import mimetypes
 import os
 import re
 import shutil
@@ -241,6 +242,42 @@ def fetch_file(path: str, roots: list[str] | tuple[str, ...] | None = None,
 
     chunks = [base64.b64encode(data[i:i + RAW_CHUNK]).decode() for i in range(0, len(data), RAW_CHUNK)] or [""]
     return {"mime": mime, "size": size, "chunks": chunks, "error": ""}
+
+
+def fetch_part(path: str, roots: list[str] | tuple[str, ...] | None = None, part: int = 0) -> dict:
+    """One slice of a file the phone is downloading, of any type and any size::
+
+        {mime, size, mtime, total_chunks, chunk: base64-str, error}
+
+    The phone asks for part after part (0-based, RAW_CHUNK bytes each) and writes them
+    to disk, so neither side ever holds the file in memory: a video is hundreds of MB.
+    Nothing is kept between requests. ``size`` and ``mtime`` (whole seconds) let the
+    phone see that the file changed under a download and start over. An empty file is
+    one empty part. A type the viewer knows keeps its mime; anything else is guessed,
+    else ``application/octet-stream``."""
+    roots = [canon(r) for r in (roots or default_roots())]
+    target = canon(path)
+    if not within_roots(target, roots):
+        return _file_err(ERR_OUTSIDE_ROOTS)
+    if not os.path.exists(target):
+        return _file_err(ERR_NOT_FOUND)
+    if not os.path.isfile(target):
+        return _file_err(ERR_NOT_A_FILE)
+    try:
+        st = os.stat(target)
+        size = st.st_size
+        total = max(1, -(-size // RAW_CHUNK))
+        if not 0 <= part < total:
+            return _file_err(ERR_NOT_FOUND)
+        with open(target, "rb") as f:
+            f.seek(part * RAW_CHUNK)
+            data = f.read(RAW_CHUNK)
+    except OSError:
+        return _file_err(ERR_DENIED)
+    ext = os.path.splitext(target)[1].lower()
+    mime = ALLOWED.get(ext) or mimetypes.guess_type(target)[0] or "application/octet-stream"
+    return {"mime": mime, "size": size, "mtime": int(st.st_mtime), "total_chunks": total,
+            "chunk": base64.b64encode(data).decode(), "error": ""}
 
 
 def save_attachment(chunks_b64: list[str], suffix: str, dest_dir: str) -> dict:

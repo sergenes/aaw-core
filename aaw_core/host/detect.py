@@ -414,6 +414,17 @@ def _turn_running_in_narrow_pane(pane: str) -> bool:
     return False
 
 
+SESSION_ENDED_SENTINEL = "--- session ended ---"  # echoed by the start script once the agent exits
+
+
+def session_ended(pane: str) -> bool:
+    """The start script's ended line is the last thing in the pane (with its "Press Enter
+    to close" under it): the agent exited or was killed. The agent's last frame may still
+    be drawn above it, ❯ included."""
+    tail = [ln.strip() for ln in pane.split("\n") if ln.strip()][-3:]
+    return SESSION_ENDED_SENTINEL in tail
+
+
 def detect_idle_prompt(pane: str) -> bool:
     """Claude is at the ❯ input prompt and not processing (no spinner anywhere). The trust
     dialog's "❯ No, exit" is a cursor on an option, not the input prompt."""
@@ -421,7 +432,7 @@ def detect_idle_prompt(pane: str) -> bool:
     # glyphs changed, so the shortcut row is the reliable signal. It reads "esc to
     # interrupt" during the turn and "? for shortcuts" at the real idle prompt
     # (confirmed on 2.1.284 with pane captures).
-    if "esc to interrupt" in pane:
+    if "esc to interrupt" in pane or session_ended(pane):
         return False
     if any(c in SPINNERS for c in pane) or TRUST_YES in pane:
         return False
