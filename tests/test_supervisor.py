@@ -99,7 +99,12 @@ def test_any_file_downloads_part_by_part(sup, monkeypatch):
     for part in range(3):
         reply = sup.handle_request("fs_fetch", {"path_enc": encrypt(str(movie), KEY), "download": True, "part": part})
         assert reply["error"] == "" and reply["download"] is True
-        assert (reply["size"], reply["total_chunks"], reply["part"], reply["mime"]) == (10, 3, part, "video/mp4")
+        assert (reply["size"], reply["total_chunks"], reply["mime"]) == (10, 3, "video/mp4")
+        # A phone takes `part` with `total_chunks` over 1 for one frame of a reply sent in
+        # parts and waits for the others (seen 2026-12-01: the first download sat at
+        # "0 bytes" for good). Each download reply is a whole answer.
+        assert "part" not in reply
+        assert sup.response_parts(reply) == [reply]
         assert reply["mtime"] == int(movie.stat().st_mtime)
         assert len(reply["chunks"]) == 1
         got += base64.b64decode(decrypt(reply["chunks"][0], KEY))

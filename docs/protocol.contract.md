@@ -165,10 +165,11 @@ The phone's `request` frames the supervisor answers (`response {req, kind, paylo
 | `start_ollama` | none | since 0.1.22, `result`: `running` (it already answered) \| `started` \| `not_installed` \| `failed`. Starts Ollama on the computer when it is installed and not running; on `running` or `started` a computer update follows with the `scoot_models` scoot can serve now. A guest cannot ask. An older engine answers `unknown_request` |
 
 Downloading any file, since 0.1.28: `fs_fetch` with `download: true` and `part` (0-based, default 0) returns one slice of the file, whatever its type and size.
-The reply carries `download: true`, `mime` (guessed, else `application/octet-stream`), `size`, `mtime` (whole seconds), `total_chunks`, `part`, and `chunks` with that one slice (each slice is at most 384 KiB of the file; an empty file is one empty slice).
+The reply carries `download: true`, `mime` (guessed, else `application/octet-stream`), `size`, `mtime` (whole seconds), `total_chunks`, and `chunks` with that one slice (each slice is at most 384 KiB of the file; an empty file is one empty slice).
 The phone asks for part after part and writes them to disk, so neither side holds the file in memory; the computer keeps nothing between requests.
 `size` and `mtime` are the same in every reply for an unchanged file: a phone that sees either change during a download starts over.
 A `part` past the end answers `not_found`.
+The reply does not repeat `part`: with `total_chunks` it would read as one frame of a reply sent in parts.
 The viewer's type list does not apply to a download; the browse roots do.
 A guest of a shared session cannot download: `guest_fs_fetch` with `download: true` answers `denied`, so a guest keeps the viewer's types and cannot take a `.env` from the shared folder.
 An engine older than 0.1.28 ignores the flag and answers the old way, without `download` in the reply; the phone reads that as "the computer needs an update".
