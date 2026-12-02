@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -431,3 +433,101 @@ def test_a_guest_of_a_shared_session_is_named_and_fenced(host):
     finally:
         sup.running = False
         sup.transport.stop(flush_timeout=0)
+
+
+# Claude Code at its idle prompt, with the terminal in raw mode as a TUI leaves it. The
+# exec makes the pane shell's child one process, so one kill -9 is "the agent was killed".
+KILLED_AGENT = r"""#!/usr/bin/env bash
+RULE=$(printf '─%.0s' $(seq 1 60))
+stty raw -echo
+printf '⏺ All done.\r\n\r\n%s\r\n❯ \r\n%s\r\n  ? for shortcuts\r\n' "$RULE" "$RULE"
+exec cat > /dev/null
+"""
+
+
+def _pane_children(session: str) -> list[int]:
+    pane_pid = tmux.tmux_run(["list-panes", "-t", session, "-F", "#{pane_pid}"],
+                             capture_output=True, text=True).stdout.split()[0]
+    out = subprocess.run(["ps", "-axo", "ppid=,pid="], capture_output=True, text=True, check=True).stdout
+    return [int(pid) for ppid, pid in (ln.split() for ln in out.splitlines()) if ppid == pane_pid]
+
+
+def test_a_killed_agent_is_reported_stopped_and_a_prompt_is_refused_at_once(host):
+    """2026-11-28: seven sessions on one Mac had their agent killed (out of memory).
+    The pane stayed open on "Press Enter to close" with Claude's last frame still drawn,
+    so the daemon read its ❯ as the idle prompt: the phone showed the session as ready,
+    and two prompts were typed into the start script's `read` and lost, each reported
+    after five tries as "tmux was unresponsive". The killed agent also left the terminal
+    raw, so Enter never closed the pane.
+
+    A session whose agent is gone is stopped, says so once in the feed, refuses a prompt
+    at once with the real reason, and a start from the phone replaces the dead pane."""
+    settings, ident, key, project, relay_url = host
+    with open(shutil.which("claude"), "w") as f:
+        f.write(KILLED_AGENT)
+    sessions.start_session(settings, project, SESSION_ID, "claude")
+    session = tmux_session(SESSION_ID)
+    assert _poll_until(lambda: "? for shortcuts" in tmux.visible_pane(session), timeout=15)
+
+    reader = RelayTransport(relay_url=relay_url, token=ident.token, computer_id=ident.computer_id,
+                            project_id="_test", sessions_dir=settings.sessions_dir, enc_key=key).start()
+    try:
+        assert reader.wait_connected(10)
+
+        def status():
+            return (reader.list_projects().get(SESSION_ID) or {}).get("status")
+        assert _poll_until(lambda: status() == "idle", timeout=30)
+
+        (agent_pid,) = _pane_children(session)
+        os.kill(agent_pid, signal.SIGKILL)
+        assert _poll_until(lambda: tmux.SESSION_ENDED_SENTINEL in tmux.visible_pane(session), timeout=10)
+        assert tmux.has_session(session)  # the pane stays, so a crash stays readable
+
+        assert _poll_until(lambda: status() == "stopped", timeout=20), status()
+        local = settings.sessions_dir / f"{SESSION_ID}.jsonl"
+        assert _poll_until(lambda: "is no longer running" in local.read_text(), timeout=10)
+        time.sleep(4)  # it stays stopped: the stale ❯ is not read as the idle prompt again
+        assert status() == "stopped"
+        assert local.read_text().count("is no longer running") == 1
+        assert sessions.daemon_pid(settings, SESSION_ID)  # the daemon stays, to answer the phone
+
+        # a prompt is refused at once, with the reason, and is not typed into the dead pane
+        phone = _phone_connect(relay_url, reader.register_phone_token())
+        phone.send(json.dumps({"type": "subscribe", "project_id": SESSION_ID}))
+        cmd = make_command("are you there", key, source="phone")
+        sent = time.monotonic()
+        phone.send(json.dumps({"type": "command", "project_id": SESSION_ID, "command": cmd}))
+        note = _recv_until(phone, lambda f: f.get("type") == "event" and f["event"]["type"] == "notification",
+                           timeout=30)
+        assert "is no longer running" in decrypt(note["event"]["payload"]["message"], key)
+        assert time.monotonic() - sent < 8
+        assert "are you there" not in tmux.visible_pane(session)
+        assert "did not reach" not in local.read_text()
+        assert status() == "stopped"
+        phone.close()
+
+        # Enter closes the pane: the start script put the terminal back in order
+        tmux.send_keys(session, "Enter")
+        assert _poll_until(lambda: not tmux.has_session(session), timeout=10)
+    finally:
+        reader.stop(flush_timeout=0)
+
+
+def test_starting_a_session_whose_agent_is_gone_replaces_the_dead_pane(host):
+    """The phone's Start on a stopped session calls start_session; before, it found the
+    tmux session still there and left the dead pane "running"."""
+    settings, _ident, _key, project, _relay_url = host
+    with open(shutil.which("claude"), "w") as f:
+        f.write(KILLED_AGENT)
+    sessions.start_session(settings, project, SESSION_ID, "claude")
+    session = tmux_session(SESSION_ID)
+    assert _poll_until(lambda: "? for shortcuts" in tmux.visible_pane(session), timeout=15)
+    (agent_pid,) = _pane_children(session)
+    os.kill(agent_pid, signal.SIGKILL)
+    assert _poll_until(lambda: tmux.SESSION_ENDED_SENTINEL in tmux.visible_pane(session), timeout=10)
+
+    lines = sessions.start_session(settings, project, SESSION_ID, "claude")
+    assert any("replaced" in ln for ln in lines), lines
+    assert _poll_until(lambda: len(_pane_children(session)) == 1, timeout=10)
+    assert _pane_children(session) != [agent_pid]
+    assert _poll_until(lambda: tmux.SESSION_ENDED_SENTINEL not in tmux.visible_pane(session), timeout=10)
