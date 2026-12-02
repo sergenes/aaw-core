@@ -31,6 +31,7 @@ One document per feed item:
 | `question` | `question`, `context`, `options_enc` (each option encrypted; since 0.1.9 the plaintext `options` list is not sent, every relay-era app reads `options_enc`), `kind` (`permission` \| `choice` \| `ask_user` \| `multiselect` \| ...; a pane menu the user opened, such as Claude Code's `/model`, is a `choice` titled by its own header since 0.1.10, and since 0.1.12 its options are one line each, the menu's padded columns joined with " · " ("Fable 5.1 · For your toughest challenges"), which is also the answer text echoed to the feed), `timeout_at`, `agent`, and kind-specific extras | `question`, `context`, each of `options_enc` |
 | `notification` | `message`, `level` (`info` \| `success` \| `warning` \| `error`) | `message` |
 | `reminder` | `reset_at` (epoch s), `reset_label`, agent details | none |
+| `clipboard` | `content`, `agent`. Since 0.1.28: the text the agent put on the computer's clipboard (`pbcopy`, `wl-copy`, `xclip`, `xsel`), read by the post-tool hook right after that command and at no other time; at most 200,000 bytes, a larger text is not sent. The phone shows a card with a Copy button and never writes its own clipboard unasked. No push. A phone that does not know the type ignores it. | `content` |
 
 `SENSITIVE_FIELDS` in `aaw_core/transport/base.py` is the authority.
 Notifications at `success`, `warning`, and `error` are the ones that push; they are rate limited to 20 per minute per session, and the relay itself also caps pushes at 20 per minute per computer.
