@@ -503,8 +503,11 @@ class Supervisor:
         res = fs.fetch_part(path, self.settings.browse_roots, part)
         if res["error"]:
             return {"error": res["error"], "total_chunks": 0, "download": True}
+        # No `part` in the reply: a phone reads `part` with `total_chunks` over 1 as one
+        # frame of a reply sent in parts (response_parts) and waits for the rest, which
+        # never comes. The phone knows which part it asked for.
         return {"mime": res["mime"], "size": res["size"], "mtime": res["mtime"],
-                "total_chunks": res["total_chunks"], "part": part, "download": True,
+                "total_chunks": res["total_chunks"], "download": True,
                 "chunks": [self.encrypt(res["chunk"])], "error": ""}
 
     @staticmethod
