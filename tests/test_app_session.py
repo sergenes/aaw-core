@@ -53,6 +53,7 @@ out({{"type": "system", "subtype": "init", "session_id": conversation}})
 for line in sys.stdin:
     msg = json.loads(line)
     if msg["type"] == "control_request":
+        note({{"control": msg["request"]["subtype"]}})
         out({{"type": "control_response", "response": {{"subtype": "success", "request_id": msg["request_id"]}}}})
         continue
     if msg["type"] != "user":
@@ -271,6 +272,11 @@ def test_app_session_end_to_end(host):
         assert answered["behavior"] == "allow"
         assert answered["updatedInput"]["answers"] == {"Which color?": "Blue", "Which size?": "L"}
         assert _poll_until(lambda: status() == "idle", timeout=30)
+
+        # "/interrupt" reaches the agent as a control request, not as a prompt
+        send("/interrupt")
+        assert _poll_until(lambda: {"control": "interrupt"} in notes(), timeout=15)
+        assert {"prompt": "/interrupt"} not in notes()
 
         # a stop ends the agent and keeps the conversation for the next start
         sessions.stop_session(settings, SESSION_ID)

@@ -542,6 +542,13 @@ class AppSession:
             state = "running" if self.agent_proc.alive else "not running"
             self.transport.write_event("message", {"role": "assistant",
                                                    "content": f"Session '{self.project_id}' is {state}."})
+        elif command == "text" and args == "/interrupt":
+            # The turn ends where it is and the session stays usable. A card that was open
+            # is taken back by the agent itself (control_cancel_request).
+            log("/interrupt: asking the agent to stop its turn")
+            if not self.agent_proc.interrupt():
+                self.transport.write_notification("Claude Code is no longer running. Restart the session to continue.",
+                                                  level="error")
         elif command == "text" and args == "/usage":
             self.transport.write_notification("Usage is not shown for an app session yet.", level="info")
         elif command in ("text", "btw", "prompt") and args:

@@ -2,7 +2,7 @@
 
 It keeps the relay socket, watches the agent's tmux pane for prompts and idle
 states, forwards questions to the phone and types the answers back, and executes
-commands from the phone (text, /restart, /stop, /status, /usage), including
+commands from the phone (text, /restart, /stop, /status, /usage, /interrupt), including
 scheduled prompts once their time comes.
 
     python -m aaw_core.daemon --project-dir PATH [--project-id ID] [--agent NAME]
@@ -329,6 +329,11 @@ def handle_command(cmd: dict, transport: RelayTransport, settings: Settings, *, 
             stop()
         elif args == "/status":
             status()
+        elif args == "/interrupt" and agent == "claude":
+            # Escape ends Claude Code's turn where it is. For the other agents the key is
+            # not verified, so "/interrupt" stays a prompt there, as it was.
+            tmux.send_keys(session, "Escape")
+            log("/interrupt: sent Escape")
         elif args == "/usage":
             usage.fetch_usage(transport, project_dir, agent)
         else:

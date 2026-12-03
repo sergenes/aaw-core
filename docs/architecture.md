@@ -77,6 +77,8 @@ The session's daemon (`aaw_core/appdaemon.py`) starts the agent as a child proce
 - A tool the agent may not use without the user's word arrives as a request on that stream. The daemon turns it into the same question card a terminal session has, and returns the answer. A question the agent asks with options (AskUserQuestion) arrives the same way, with its options as data.
 - The agent's hooks run as they do in a terminal and write the feed: the prompt, the answer, the model, the end of a turn. One hook stays out, the pre-tool hook, since the daemon is the one asking here.
 - The session exists as a small record, `run/app.<id>.json`, where a terminal session exists as a tmux session. It holds the agent's conversation id, so a start after a stop, and a daemon restarted by the supervisor, continue the same conversation.
+- `/interrupt` ends the turn in progress through the agent's own interrupt request; the session stays usable.
+- A file the phone attaches is saved by the supervisor and named in the prompt by its path, as in a terminal session.
 - An engine restart ends the agent with its daemon. A turn in flight at that moment is lost; the conversation is not.
 
 The phone needs nothing new: the feed, the cards and the commands are the same for both kinds of session.
