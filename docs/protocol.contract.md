@@ -78,6 +78,7 @@ Merged field by field (`state` frames); the phone renders the session card from 
 | `last_event_ts`, `last_event_summary` | the card's subtitle and its "last touched" order; the summary is encrypted. `last_event_ts` moves with activity only (a message, a question, a tool-call summary, a notice, a session start or stop), never with a plain status change such as a restart or an idle check |
 | `pending_question_id` | the event id of the open question, or `""` |
 | `auto_approve` | phone-set: yes/no permission prompts are answered "yes" by the daemon |
+| `app` | `true` for an app session: the agent runs with no terminal, driven by `aaw_core.appdaemon` through its machine interface (Claude Code only, for now). Absent for a terminal session. A phone need not read it: the feed, the cards and the commands are the same. |
 | `pending_message` | a prompt queued while a dialog was open (encrypted by the writer; the daemon wrote its own in the clear until 0.1.16) |
 | `pending_command_id` | since 0.1.18, the id of the command that carried `pending_message`, so its echo names its command like any other prompt's |
 | `pending_from`, `pending_from_label_enc`, `pending_from_platform` | since 0.1.16, who queued `pending_message`: the relay stamps them when a guest sets it through `state` and empties them when the owner's phone does; the daemon writes them itself when it queues a command, and clears them once the message is typed |

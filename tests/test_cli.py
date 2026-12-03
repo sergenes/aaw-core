@@ -142,7 +142,7 @@ def test_status_json_reads_the_mirror_and_host_state(tmp_path, monkeypatch, caps
     a = cli.build_parser().parse_args(["status", "--json"])
     cli.cmd_status(a, settings)
     out = json.loads(capsys.readouterr().out)
-    assert out["sessions"] == [{"id": "proj", "agent": "claude", "path": "/p", "daemon_pid": 4242}]
+    assert out["sessions"] == [{"id": "proj", "agent": "claude", "path": "/p", "daemon_pid": 4242, "app": False}]
     assert out["projects"]["proj"]["status"] == "running"
     assert out["mobile_mode"] == "manual" and out["linked"] is False and out["relay_url"] == "wss://r/v1/ws"
     assert out["supervisor"] == {"enabled": False, "enabled_at": 0, "fresh": False}

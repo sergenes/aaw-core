@@ -222,6 +222,8 @@ def _attach(project: str, a) -> None:
     if a.porcelain:
         print(project)
         return
+    if sessions.app_record(project) is not None:
+        return  # an app session has no terminal to attach to; start_session said how to use it
     cmd = sessions.attach_command(project)
     if a.no_attach or not sys.stdout.isatty():
         print(f"Attach with: {cmd}")
@@ -266,7 +268,8 @@ def cmd_start(a, settings: Settings) -> None:
                 return
         project = res.id
     try:
-        lines = sessions.start_session(settings, path, project, agent, model=model)
+        lines = sessions.start_session(settings, path, project, agent, model=model,
+                                       app=True if a.app else False if a.terminal else None)
     except sessions.SessionError as e:
         die(f"start failed: {e}")
     if not a.porcelain:
@@ -328,7 +331,7 @@ def status_snapshot(settings: Settings) -> dict:
     for s in sessions.list_sessions():
         pid = sessions.daemon_pid(settings, s.project)
         live.append({"id": s.project, "agent": sessions.session_agent(s.project) or "", "path": s.path,
-                     "daemon_pid": pid or 0})
+                     "daemon_pid": pid or 0, "app": s.app})
     return {
         "sessions": live,
         "projects": state.read_projects(state.mirror_dir(settings.state_dir)),
@@ -370,7 +373,8 @@ def cmd_status(a, settings: Settings) -> None:
     for s in live:
         pid = sessions.daemon_pid(settings, s.project)
         daemon = f"pid {pid}" if pid else "MISSING"
-        print(f"  {s.project:24s} {sessions.session_agent(s.project) or '?':8s} daemon={daemon:12s} {s.path}")
+        kind = "  (app session)" if s.app else ""
+        print(f"  {s.project:24s} {sessions.session_agent(s.project) or '?':8s} daemon={daemon:12s} {s.path}{kind}")
     ident = load_identity(settings)
     mm = settings.mobile_mode_file.read_text().strip() if settings.mobile_mode_file.exists() else ""
     print(f"Supervisor: {'running (enabled flag present)' if settings.enabled_flag.exists() else 'not running'}")
@@ -1020,6 +1024,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--id", help="session id to use instead of the folder name")
     s.add_argument("--yes", "-y", action="store_true", help="do not ask before opening a second agent on a folder")
     s.add_argument("--no-attach", action="store_true", help="start without attaching to the tmux session")
+    kind = s.add_mutually_exclusive_group()
+    kind.add_argument("--app", action="store_true",
+                      help="an app session: the agent runs with no terminal (Claude Code only, for now)")
+    kind.add_argument("--terminal", action="store_true",
+                      help="a terminal session, also for a session that last ran as an app session")
     s.add_argument("--porcelain", action="store_true", help=argparse.SUPPRESS)  # shell integration: id only
     s.set_defaults(fn=cmd_start)
 

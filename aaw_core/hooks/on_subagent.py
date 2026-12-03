@@ -30,6 +30,7 @@ from pathlib import Path
 
 from aaw_core.config import Settings
 from aaw_core.hooks.common import hook_log, open_transport, preamble, read_payload, tmux_session
+from aaw_core.host import appsessions
 from aaw_core.host.tmux import session_confirmed_gone
 
 
@@ -141,7 +142,8 @@ def main() -> int:
         return 0
     transcript_path = str(payload.get("transcript_path") or "")
     if event == "SubagentStart":
-        if session_confirmed_gone(tmux_session(project)):
+        # An app session has no tmux session to be gone: its record says it lives.
+        if not appsessions.exists(settings, project) and session_confirmed_gone(tmux_session(project)):
             hook_log(settings, "on_subagent",
                      f"{event} {agent_id} dropped: the tmux session is gone")
             return 0

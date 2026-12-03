@@ -1077,8 +1077,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--project-id", metavar="ID", default=None,
                    help="session identity (feed id, tmux name minus 'aaw-'); defaults to the folder basename")
     p.add_argument("--agent", metavar="NAME", default="claude", help="claude, codex, gemini, grok, cursor, or scoot")
+    p.add_argument("--app", action="store_true",
+                   help="an app session: run the agent as a child process, with no terminal (appdaemon.py)")
     a = p.parse_args(argv)
-    return run_session(load_settings(), Path(a.project_dir).resolve(), agent=a.agent, project_id=a.project_id)
+    project_dir = Path(a.project_dir).resolve()
+    if a.app:
+        from aaw_core.appdaemon import run_app_session
+        return run_app_session(load_settings(), project_dir, a.agent, a.project_id or project_dir.name)
+    return run_session(load_settings(), project_dir, agent=a.agent, project_id=a.project_id)
 
 
 if __name__ == "__main__":

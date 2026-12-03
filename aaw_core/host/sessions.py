@@ -22,9 +22,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from aaw_core.config import Settings
+from aaw_core.config import Settings, load_settings
 from aaw_core.hooks.common import TMUX_PREFIX, tmux_session
-from aaw_core.host import tmux
+from aaw_core.host import appsessions, tmux
 from aaw_core.host.session_id import Known
 
 DAEMON_MODULE = "aaw_core.daemon"
@@ -46,6 +46,7 @@ class Session:
     project: str  # id without the prefix, e.g. articles
     path: str
     attached: bool
+    app: bool = False  # an app session: the agent runs with no terminal (host/appsessions.py)
 
 
 # ── processes ────────────────────────────────────────────────────────────────
@@ -122,10 +123,27 @@ def _read_pid(path: Path) -> int | None:
         return None
 
 
-# ── tmux sessions ─────────────────────────────────────────────────────────────
+# ── sessions: terminal (tmux) and app ────────────────────────────────────────
 
 
-def list_sessions() -> list[Session]:
+def app_record(project: str, settings: Settings | None = None) -> dict | None:
+    """The record of a live app session by this id, or None (a terminal session, or none)."""
+    settings = settings or load_settings()
+    return appsessions.read(settings, project) if appsessions.exists(settings, project) else None
+
+
+def list_sessions(settings: Settings | None = None) -> list[Session]:
+    """Every live session: the tmux sessions, then the app sessions that have no tmux
+    session of the same id."""
+    out = _tmux_sessions()
+    seen = {s.project for s in out}
+    for project, record in appsessions.all_records(settings or load_settings()).items():
+        if project not in seen:
+            out.append(Session(tmux_session(project), project, str(record.get("path") or ""), False, app=True))
+    return sorted(out, key=lambda s: s.project)
+
+
+def _tmux_sessions() -> list[Session]:
     r = tmux.tmux_run(["list-panes", "-a", "-F", "#{session_name}|#{session_attached}|#{pane_current_path}"],
                       capture_output=True, text=True, timeout=10)
     if r.returncode != 0:
@@ -137,16 +155,19 @@ def list_sessions() -> list[Session]:
             continue
         seen.add(parts[0])
         out.append(Session(parts[0], parts[0][len(TMUX_PREFIX):], parts[2], parts[1] not in ("", "0")))  # the count of attached clients
-    return sorted(out, key=lambda s: s.project)
+    return out
 
 
 def session_alive(project: str) -> bool:
-    return tmux.has_session(tmux_session(project))
+    return app_record(project) is not None or tmux.has_session(tmux_session(project))
 
 
 def session_agent(project: str) -> str | None:
     """The agent a live session was created for (its AAW_AGENT). A session with no
     recorded agent counts as claude."""
+    record = app_record(project)
+    if record is not None:
+        return str(record.get("agent") or "claude")
     r = tmux.tmux_run(["show-environment", "-t", tmux_session(project), "AAW_AGENT"], capture_output=True, text=True)
     if r.returncode == 0 and "=" in r.stdout:
         value = r.stdout.strip().split("=", 1)[1]
@@ -156,6 +177,9 @@ def session_agent(project: str) -> str | None:
 
 
 def session_path(project: str) -> str | None:
+    record = app_record(project)
+    if record is not None:
+        return str(record.get("path") or "") or None
     r = tmux.tmux_run(["display-message", "-p", "-t", tmux_session(project), "#{pane_current_path}"],
                       capture_output=True, text=True)
     return r.stdout.strip() or None if r.returncode == 0 else None
@@ -221,6 +245,8 @@ def start_daemon(settings: Settings, project_dir: Path, project: str, agent: str
     _rotate_log(log_file)
     cmd = [sys.executable, "-m", DAEMON_MODULE, "--project-dir", str(project_dir),
            "--project-id", project, "--agent", agent]
+    if appsessions.exists(settings, project):
+        cmd.append("--app")  # after --agent: daemons are found by "--project-id <id> --agent"
     with log_file.open("ab") as log:
         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                 start_new_session=True, close_fds=True)
@@ -308,16 +334,51 @@ def stop_keep_awake_if_idle(settings: Settings) -> str:
 # ── sessions ─────────────────────────────────────────────────────────────────
 
 
+def start_app_session(settings: Settings, project_dir: Path, project: str, agent: str) -> list[str]:
+    """Bring up one app session: keep-awake, its record, then the daemon that starts the
+    agent and drives it. No tmux. Starting a session that already runs changes nothing."""
+    if agent not in appsessions.AGENTS:
+        raise SessionError(f"an app session runs {', '.join(appsessions.AGENTS)} for now, not {agent}")
+    if not shutil.which(AGENT_BINARIES[agent]):
+        raise SessionError(f"{AGENT_BINARIES[agent]} is not installed, or not on PATH")
+    if not settings.enabled_flag.exists():
+        from aaw_core.host import service
+        raise SessionError(f"the host is off: {service.start_hint()}")
+    if tmux.has_session(tmux_session(project)):
+        raise SessionError(f"{project} already runs as a terminal session; stop it first (aaw stop {project})")
+    out = [start_keep_awake(settings)]
+    if appsessions.exists(settings, project) and daemon_pid(settings, project):
+        out.append(f"  app session '{project}' is already running; leaving it")
+    else:
+        # The conversation id of an earlier run stays, so the agent picks up where it was.
+        appsessions.write(settings, project, agent=agent, path=str(project_dir), stopped=False)
+        (settings.state_dir / "peer" / "told" / f"{project}.json").unlink(missing_ok=True)
+        out.append(f"  app session '{project}' recorded for {project_dir}")
+        out += start_daemon(settings, project_dir, project, agent)
+    out += ["", f"session ready: {project}", "  an app session: no terminal; use the phone or `aaw send`",
+            f"  stop with    : aaw stop {project}"]
+    return out
+
+
 def start_session(settings: Settings, project_dir: Path, project: str, agent: str, *,
-                  model: str | None = None) -> list[str]:
+                  model: str | None = None, app: bool | None = None) -> list[str]:
     """Bring up one session: keep-awake, the tmux session (left alone if it already
     exists), then its daemon, in that order so the daemon's first check never sees a
-    session that is not there yet. Returns the log lines; raises SessionError."""
+    session that is not there yet. Returns the log lines; raises SessionError.
+
+    ``app`` picks the kind: True an app session (the agent runs with no terminal), False a
+    terminal session, None whichever this session was the last time it ran."""
     if not project_dir.is_dir():
         raise SessionError(f"project folder not found: {project_dir}\n"
                            "  The folder was moved or deleted, or is not mounted.")
     if agent not in AGENTS:
         raise SessionError(f"agent must be one of {', '.join(AGENTS)}")
+    if app or (app is None and appsessions.read(settings, project) is not None):
+        # A session that ran as an app session starts as one again, in its conversation.
+        return start_app_session(settings, project_dir, project, agent)
+    if appsessions.exists(settings, project):
+        raise SessionError(f"{project} runs as an app session; stop it first (aaw stop {project})")
+    appsessions.remove(settings, project)  # a terminal session from here on
     if not shutil.which("tmux"):
         raise SessionError("tmux is not installed (brew install tmux / apt install tmux)")
     if not settings.enabled_flag.exists():
@@ -365,7 +426,10 @@ def stop_session(settings: Settings, project: str) -> list[str]:
     then the daemon, then the shared keep-awake if nothing is left."""
     session = tmux_session(project)
     out = [f"stopping session {project}"]
-    if tmux.has_session(session):
+    if appsessions.mark_stopped(settings, project):
+        # The daemon sees its record go, ends the agent and writes "stopped".
+        out.append(f"  app session '{project}' ended")
+    elif tmux.has_session(session):
         tmux.tmux_run(["kill-session", "-t", session], capture_output=True)
         out.append(f"  tmux session '{session}' killed")
     else:
