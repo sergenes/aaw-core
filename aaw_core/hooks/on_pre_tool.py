@@ -247,6 +247,11 @@ def decide(settings: Settings, project: str, agent: str, payload: dict) -> tuple
 
 def main() -> int:
     settings, project, agent = preamble()
+    if os.environ.get("AAW_APP_SESSION"):
+        # An app session has no desktop dialog to fall back to: the agent hands every
+        # request to its daemon, which asks once, in the agent's own terms (appdaemon.py).
+        # A card from here as well would ask twice about one tool.
+        return 0
     if not is_mobile_mode(settings):
         hook_log(settings, "on_pre_tool", "mobile_mode=OFF; exit (desktop shows its dialog)")
         return 0

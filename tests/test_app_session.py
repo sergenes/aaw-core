@@ -1,0 +1,314 @@
+"""App sessions: the agent runs with no terminal and the daemon speaks its JSON stream.
+
+The end-to-end test uses a real relay, the real daemon as a subprocess and a simulated
+phone, like test_e2e_host.py, with a fake `claude` that speaks the stream: it asks for
+permission, asks a question with options, answers, and can be told to die. No tmux."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+import pytest
+from test_relay import _phone_connect, _poll_until, _recv_until, live_relay  # noqa: F401 (fixture)
+
+from aaw_core import appdaemon
+from aaw_core.config import load_settings
+from aaw_core.encryption import decrypt, load_or_create_key
+from aaw_core.host import appsessions, sessions, tmux
+from aaw_core.host.identity import load_or_create_identity
+from aaw_core.transport.base import make_command
+from aaw_core.transport.relay import RelayTransport
+
+FAKE_CLAUDE = r'''#!{python}
+import json, os, sys, uuid
+
+args = sys.argv[1:]
+conversation = args[args.index("--resume") + 1] if "--resume" in args else "conv-" + uuid.uuid4().hex[:8]
+log = open(os.environ["FAKE_CLAUDE_LOG"], "a")
+
+
+def note(obj):
+    log.write(json.dumps(obj) + "\n")
+    log.flush()
+
+
+def out(obj):
+    print(json.dumps(obj), flush=True)
+
+
+def ask(tool, data):
+    out({{"type": "control_request", "request_id": "req-" + uuid.uuid4().hex[:6],
+          "request": {{"subtype": "can_use_tool", "tool_name": tool, "display_name": tool, "input": data}}}})
+    reply = json.loads(sys.stdin.readline())
+    note({{"reply": reply["response"]["response"]}})
+
+
+note({{"argv": args, "project": os.environ.get("AAW_PROJECT"), "agent": os.environ.get("AAW_AGENT"),
+      "tmux": os.environ.get("TMUX")}})
+if conversation == "conv-gone":
+    sys.exit(1)  # a conversation that cannot be opened
+out({{"type": "system", "subtype": "init", "session_id": conversation}})
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["type"] == "control_request":
+        note({{"control": msg["request"]["subtype"]}})
+        out({{"type": "control_response", "response": {{"subtype": "success", "request_id": msg["request_id"]}}}})
+        continue
+    if msg["type"] != "user":
+        continue
+    text = msg["message"]["content"][0]["text"]
+    note({{"prompt": text}})
+    if text.startswith("write"):
+        ask("Write", {{"file_path": "/tmp/notes.txt", "content": "x"}})
+    elif text.startswith("ask"):
+        ask("AskUserQuestion", {{"questions": [
+            {{"question": "Which color?", "header": "Color", "options": [{{"label": "Red"}}, {{"label": "Blue"}}]}},
+            {{"question": "Which size?", "header": "Size", "options": [{{"label": "S"}}, {{"label": "L"}}]}}]}})
+    elif text == "die":
+        sys.exit(3)
+    out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "done: " + text}}]}}}})
+    out({{"type": "result", "subtype": "success"}})
+'''
+SESSION_ID = "appe2e"
+
+
+# ── the record ───────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def settings(tmp_path, monkeypatch):
+    monkeypatch.setenv("AAW_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("AAW_KEEP_AWAKE", "false")
+    s = load_settings()
+    s.state_dir.mkdir()
+    return s
+
+
+def test_a_record_lives_until_it_is_stopped_and_keeps_its_conversation(settings):
+    assert appsessions.read(settings, "site") is None
+    assert not appsessions.exists(settings, "site")
+    appsessions.write(settings, "site", agent="claude", path="/p/site", stopped=False)
+    appsessions.write(settings, "site", conversation="abc")
+    assert appsessions.exists(settings, "site")
+    assert appsessions.all_records(settings) == {
+        "site": {"agent": "claude", "path": "/p/site", "conversation": "abc", "stopped": False}}
+
+    assert appsessions.mark_stopped(settings, "site")
+    assert not appsessions.exists(settings, "site")
+    assert appsessions.all_records(settings) == {}
+    assert appsessions.read(settings, "site")["conversation"] == "abc"  # kept for the next start
+    assert not appsessions.mark_stopped(settings, "site")  # already stopped
+
+    assert appsessions.remove(settings, "site")
+    assert appsessions.read(settings, "site") is None
+
+
+def test_an_app_session_is_a_live_session_without_tmux(settings, monkeypatch):
+    monkeypatch.setattr(sessions, "_tmux_sessions", list)
+    monkeypatch.setattr(tmux, "has_session", lambda *a, **k: False)
+    appsessions.write(settings, "site", agent="claude", path="/p/site", stopped=False)
+    live = sessions.list_sessions()
+    assert [(s.project, s.path, s.app) for s in live] == [("site", "/p/site", True)]
+    assert sessions.session_alive("site")
+    assert sessions.session_agent("site") == "claude"
+    assert sessions.session_path("site") == "/p/site"
+    appsessions.mark_stopped(settings, "site")
+    assert sessions.list_sessions() == []
+    assert not sessions.session_alive("site")
+
+
+def test_only_claude_runs_as_an_app_session(settings, tmp_path):
+    settings.enabled_flag.write_text("1")
+    with pytest.raises(sessions.SessionError, match="app session runs claude"):
+        sessions.start_session(settings, tmp_path, "site", "codex", app=True)
+    assert appsessions.read(settings, "site") is None
+
+
+# ── cards ────────────────────────────────────────────────────────────────────
+
+
+def test_a_tool_request_reads_as_a_terminal_card_does():
+    assert appdaemon.describe_tool({"tool_name": "Bash", "input": {"command": "npm test"}}) == "Run: npm test"
+    assert appdaemon.describe_tool({"tool_name": "Write", "input": {"file_path": "/p/a.txt"}}) \
+        == "Create / overwrite: /p/a.txt"
+    assert appdaemon.describe_tool({"tool_name": "Mystery", "input": {}}) == "Allow Mystery?"
+
+
+def test_the_engines_own_commands_are_not_asked_about():
+    assert appdaemon.own_command({"tool_name": "Bash", "input": {"command": "aaw tell site 'hello'"}})
+    assert not appdaemon.own_command({"tool_name": "Bash", "input": {"command": "aaw tell site hi; rm -rf /"}})
+    assert not appdaemon.own_command({"tool_name": "Write", "input": {"command": "aaw peers"}})
+
+
+def test_the_pre_tool_hook_stays_out_of_an_app_session(settings, monkeypatch):
+    from aaw_core.hooks import on_pre_tool
+    monkeypatch.setenv("AAW_PROJECT", "site")
+    monkeypatch.setenv("AAW_AGENT", "claude")
+    monkeypatch.setenv("AAW_APP_SESSION", "1")
+    settings.enabled_flag.write_text("1")
+    settings.mobile_mode_file.write_text("manual")
+    monkeypatch.setattr(on_pre_tool, "decide", lambda *a: pytest.fail("the hook asked"))
+    assert on_pre_tool.main() == 0
+
+
+def test_an_answer_names_an_option_by_text_or_by_index():
+    assert appdaemon.pick_option("No", ["Yes", "No"]) == "No"
+    assert appdaemon.pick_option("o1", ["Yes", "No"]) == "No"
+    assert appdaemon.pick_option("o7", ["Yes", "No"]) is None
+    assert appdaemon.pick_option("something else", ["Yes", "No"]) is None
+
+
+# ── end to end ───────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def host(tmp_path, monkeypatch, live_relay):  # noqa: F811 - the imported fixture
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "claude"
+    fake.write_text(FAKE_CLAUDE.format(python=sys.executable))
+    fake.chmod(0o755)
+    agent_log = tmp_path / "claude.log"
+    monkeypatch.setenv("FAKE_CLAUDE_LOG", str(agent_log))
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path))  # an empty ~/.claude: no --continue
+    monkeypatch.setenv("TMUX", "/tmp/someone-elses-tmux,1,0")  # must not reach the agent
+    monkeypatch.setenv("AAW_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("AAW_RELAY_URL", live_relay)
+    monkeypatch.setenv("AAW_KEEP_AWAKE", "false")
+    monkeypatch.setattr(tmux, "has_session", lambda *a, **k: False)  # no tmux in this test at all
+    monkeypatch.setattr(sessions, "_tmux_sessions", list)
+    settings = load_settings()
+    settings.state_dir.mkdir()
+    ident = load_or_create_identity(settings)
+    key = load_or_create_key(settings.session_key_file)
+    settings.enabled_flag.write_text("1")
+    project = tmp_path / "proj"
+    project.mkdir()
+
+    def notes() -> list[dict]:
+        return [json.loads(ln) for ln in agent_log.read_text().splitlines()] if agent_log.exists() else []
+
+    try:
+        yield settings, ident, key, project, live_relay, notes
+    finally:
+        appsessions.remove(settings, SESSION_ID)
+        sessions.stop_daemon(settings, SESSION_ID, grace=3)
+
+
+def test_app_session_end_to_end(host):
+    settings, ident, key, project, relay_url, notes = host
+    lines = sessions.start_session(settings, project, SESSION_ID, "claude", app=True)
+    assert any("daemon started" in ln for ln in lines), lines
+    assert [s.project for s in sessions.list_sessions() if s.app] == [SESSION_ID]
+
+    reader = RelayTransport(relay_url=relay_url, token=ident.token, computer_id=ident.computer_id,
+                            project_id=SESSION_ID, sessions_dir=settings.sessions_dir / "reader", enc_key=key).start()
+    try:
+        assert reader.wait_connected(10)
+
+        def status():
+            return (reader.list_projects().get(SESSION_ID) or {}).get("status")
+
+        # the agent starts with the session's identity and no terminal around it
+        start = _poll_until(lambda: next((n for n in notes() if "argv" in n), None), timeout=30)
+        assert start["project"] == SESSION_ID and start["agent"] == "claude" and start["tmux"] is None
+        assert "--resume" not in start["argv"] and "--continue" not in start["argv"]
+        assert {"-p", "stream-json", "--permission-prompt-tool", "stdio"} <= set(start["argv"])
+        assert _poll_until(lambda: status() == "idle", timeout=30)
+        doc = reader.list_projects()[SESSION_ID]
+        assert doc["agent"] == "claude" and doc["app"] is True
+        assert decrypt(doc["project_path"], key) == str(project)
+        conversation = _poll_until(lambda: (appsessions.read(settings, SESSION_ID) or {}).get("conversation"),
+                                   timeout=15)
+
+        phone = _phone_connect(relay_url, reader.register_phone_token())
+        phone.send(json.dumps({"type": "subscribe", "project_id": SESSION_ID}))
+
+        def send(text: str) -> dict:
+            cmd = make_command(text, key, source="phone")
+            phone.send(json.dumps({"type": "command", "project_id": SESSION_ID, "command": cmd}))
+            return cmd
+
+        def next_question() -> dict:
+            frame = _recv_until(phone, lambda f: f.get("type") == "event" and f["event"]["type"] == "question",
+                                timeout=30)
+            return frame["event"]
+
+        # a prompt reaches the agent, is echoed to the feed, and its command is consumed
+        cmd = send("write the notes")
+        ev = _recv_until(phone, lambda f: f.get("type") == "event" and f["event"]["type"] == "message", timeout=30)
+        assert decrypt(ev["event"]["payload"]["content"], key) == "write the notes"
+        assert _poll_until(lambda: {"prompt": "write the notes"} in notes(), timeout=15)
+
+        # the tool it wants to use is a card; "Yes" lets it go on
+        q = next_question()
+        assert decrypt(q["payload"]["question"], key) == "Create / overwrite: /tmp/notes.txt"
+        assert [decrypt(o, key) for o in q["payload"]["options_enc"]] == ["Yes", "Yes for this session", "No"]
+        assert _poll_until(lambda: status() == "waiting", timeout=15)
+        reader.write_answer(q["id"], "Yes")
+        reply = _poll_until(lambda: next((n["reply"] for n in notes() if "reply" in n), None), timeout=30)
+        assert reply == {"behavior": "allow", "updatedInput": {"file_path": "/tmp/notes.txt", "content": "x"}}
+        assert _poll_until(lambda: status() == "idle", timeout=30)
+        assert all(d.get("consumed") for d in reader.list_commands(SESSION_ID) if d.get("id") == cmd["id"])
+
+        # "No" refuses it
+        send("write it again")
+        reader.write_answer(next_question()["id"], "No")
+        assert _poll_until(lambda: [n["reply"] for n in notes() if "reply" in n][1:2]
+                           == [{"behavior": "deny", "message": appdaemon.DENIED}], timeout=30)
+
+        # a question with options, two of them in one request, asked one after the other
+        send("ask me")
+        q1 = next_question()
+        assert decrypt(q1["payload"]["question"], key) == "Which color?"
+        reader.write_answer(q1["id"], "Blue")
+        q2 = next_question()
+        assert decrypt(q2["payload"]["question"], key) == "Which size?"
+        reader.write_answer(q2["id"], "o1")  # by index
+        answered = _poll_until(lambda: [n["reply"] for n in notes() if "reply" in n][2:3], timeout=30)[0]
+        assert answered["behavior"] == "allow"
+        assert answered["updatedInput"]["answers"] == {"Which color?": "Blue", "Which size?": "L"}
+        assert _poll_until(lambda: status() == "idle", timeout=30)
+
+        # "/interrupt" reaches the agent as a control request, not as a prompt
+        send("/interrupt")
+        assert _poll_until(lambda: {"control": "interrupt"} in notes(), timeout=15)
+        assert {"prompt": "/interrupt"} not in notes()
+
+        # a stop ends the agent and keeps the conversation for the next start
+        sessions.stop_session(settings, SESSION_ID)
+        assert _poll_until(lambda: status() == "stopped", timeout=30)
+        assert _poll_until(lambda: sessions.daemon_pid(settings, SESSION_ID) is None, timeout=30)
+        assert sessions.list_sessions() == []
+        assert appsessions.read(settings, SESSION_ID)["conversation"] == conversation
+
+        # started again with no kind named: an app session again, inside that conversation
+        sessions.start_session(settings, project, SESSION_ID, "claude")
+        resumed = _poll_until(lambda: [n for n in notes() if "argv" in n][1:2], timeout=30)[0]
+        assert resumed["argv"][resumed["argv"].index("--resume") + 1] == conversation
+        assert _poll_until(lambda: status() == "idle", timeout=30)
+
+        # the agent dies by itself: the session says so and is stopped
+        send("die")
+        assert _poll_until(lambda: status() == "stopped", timeout=45)
+        assert _poll_until(lambda: sessions.daemon_pid(settings, SESSION_ID) is None, timeout=30)
+        assert not appsessions.exists(settings, SESSION_ID)
+        local = (settings.sessions_dir / f"{SESSION_ID}.jsonl").read_text()
+        assert "Claude Code ended (exit 3)" in local
+        phone.close()
+    finally:
+        reader.stop(flush_timeout=0)
+
+
+def test_a_conversation_that_cannot_be_opened_starts_fresh(host):
+    settings, _ident, _key, project, _relay_url, notes = host
+    appsessions.write(settings, SESSION_ID, agent="claude", path=str(project), conversation="conv-gone", stopped=True)
+    sessions.start_session(settings, project, SESSION_ID, "claude")
+    starts = _poll_until(lambda: [n for n in notes() if "argv" in n][1:2], timeout=40)
+    assert "--resume" not in starts[0]["argv"]
+    fresh = _poll_until(lambda: (appsessions.read(settings, SESSION_ID) or {}).get("conversation") or None, timeout=15)
+    assert fresh.startswith("conv-") and fresh != "conv-gone"
+    assert sessions.daemon_pid(settings, SESSION_ID)

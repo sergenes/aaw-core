@@ -47,6 +47,7 @@ The plaintext copy of every event is appended to `<state dir>/sessions/<session 
 - A prompt: `payload = {"command": "text", "args": "", "args_enc": <encrypted>, "source": "phone" | "cli"}`.
   The daemon reads `args_enc` when present, else `args`. A writer with a key sends `args_enc` only (since 0.1.9; `args` stays empty), so the relay and its backups never hold the prompt.
   Slash commands (`/restart`, `/stop`, `/usage`, `/approve` ...) travel the same way.
+  `/interrupt` (0.1.29) ends the turn in progress and leaves the session usable: for Claude Code only in a terminal session (Escape), and for every app session. Where it is not supported it reaches the agent as a prompt, as before.
 - An answer to a question: `type: "answer"`, `payload = {"question_id": "<event id>", "answer_enc": <encrypted>}` (`answer` in plaintext is accepted for old clients; a writer with a key sends `answer_enc` only).
   Since 0.1.17 a phone may add `question_enc`, the question's text as it showed it, encrypted like the answer: the computer quotes it in the answer's echo when it no longer holds the question itself (the daemon restarted in between). The relay stores it untouched.
 - A scheduled prompt carries `deliver_at`; the daemon leaves it queued until then and reports `scheduled_count` and `next_scheduled_at` on the project document.
@@ -78,6 +79,7 @@ Merged field by field (`state` frames); the phone renders the session card from 
 | `last_event_ts`, `last_event_summary` | the card's subtitle and its "last touched" order; the summary is encrypted. `last_event_ts` moves with activity only (a message, a question, a tool-call summary, a notice, a session start or stop), never with a plain status change such as a restart or an idle check |
 | `pending_question_id` | the event id of the open question, or `""` |
 | `auto_approve` | phone-set: yes/no permission prompts are answered "yes" by the daemon |
+| `app` | `true` for an app session: the agent runs with no terminal, driven by `aaw_core.appdaemon` through its machine interface (Claude Code only, for now). Absent for a terminal session. A phone need not read it: the feed, the cards and the commands are the same. |
 | `pending_message` | a prompt queued while a dialog was open (encrypted by the writer; the daemon wrote its own in the clear until 0.1.16) |
 | `pending_command_id` | since 0.1.18, the id of the command that carried `pending_message`, so its echo names its command like any other prompt's |
 | `pending_from`, `pending_from_label_enc`, `pending_from_platform` | since 0.1.16, who queued `pending_message`: the relay stamps them when a guest sets it through `state` and empties them when the owner's phone does; the daemon writes them itself when it queues a command, and clears them once the message is typed |

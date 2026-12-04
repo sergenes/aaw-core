@@ -2,7 +2,7 @@
 
 It keeps the relay socket, watches the agent's tmux pane for prompts and idle
 states, forwards questions to the phone and types the answers back, and executes
-commands from the phone (text, /restart, /stop, /status, /usage), including
+commands from the phone (text, /restart, /stop, /status, /usage, /interrupt), including
 scheduled prompts once their time comes.
 
     python -m aaw_core.daemon --project-dir PATH [--project-id ID] [--agent NAME]
@@ -329,6 +329,11 @@ def handle_command(cmd: dict, transport: RelayTransport, settings: Settings, *, 
             stop()
         elif args == "/status":
             status()
+        elif args == "/interrupt" and agent == "claude":
+            # Escape ends Claude Code's turn where it is. For the other agents the key is
+            # not verified, so "/interrupt" stays a prompt there, as it was.
+            tmux.send_keys(session, "Escape")
+            log("/interrupt: sent Escape")
         elif args == "/usage":
             usage.fetch_usage(transport, project_dir, agent)
         else:
@@ -1077,8 +1082,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--project-id", metavar="ID", default=None,
                    help="session identity (feed id, tmux name minus 'aaw-'); defaults to the folder basename")
     p.add_argument("--agent", metavar="NAME", default="claude", help="claude, codex, gemini, grok, cursor, or scoot")
+    p.add_argument("--app", action="store_true",
+                   help="an app session: run the agent as a child process, with no terminal (appdaemon.py)")
     a = p.parse_args(argv)
-    return run_session(load_settings(), Path(a.project_dir).resolve(), agent=a.agent, project_id=a.project_id)
+    project_dir = Path(a.project_dir).resolve()
+    if a.app:
+        from aaw_core.appdaemon import run_app_session
+        return run_app_session(load_settings(), project_dir, a.agent, a.project_id or project_dir.name)
+    return run_session(load_settings(), project_dir, agent=a.agent, project_id=a.project_id)
 
 
 if __name__ == "__main__":

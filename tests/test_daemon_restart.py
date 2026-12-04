@@ -93,3 +93,19 @@ def test_answer_keys_walk_the_cursor_past_option_nine():
     assert daemon.answer_keys(9, 11) == ["Up"] * 2 + ["Enter"]
     assert daemon.answer_keys(9, 9) == ["Enter"]
     assert daemon.answer_keys(9, None) == ["10"]  # no cursor seen: the digit is the best left
+
+
+def test_interrupt_presses_escape_for_claude_and_stays_a_prompt_for_the_others(monkeypatch, tmp_path):
+    keys, typed = [], []
+    monkeypatch.setattr(daemon.tmux, "send_keys", lambda session, *k: keys.append((session, *k)) or True)
+    monkeypatch.setattr(daemon.tmux, "agent_gone", lambda session: False)
+    monkeypatch.setattr(daemon, "forward_text", lambda t, s, agent, text, *a, **k: typed.append((agent, text)) or True)
+    settings = Settings(state_dir=tmp_path, relay_url=None, computer_name="box", keep_awake=False)
+    cmd = {"payload": {"command": "text", "args": "/interrupt", "source": "desktop"}}
+    daemon.handle_command(cmd, FakeTransport(), settings, session="aaw-p", agent="claude", project_dir=tmp_path,
+                          project_id="p")
+    assert keys == [("aaw-p", "Escape")] and typed == []
+    t = FakeTransport()
+    t.sender_of = lambda c: {}
+    daemon.handle_command(cmd, t, settings, session="aaw-p", agent="codex", project_dir=tmp_path, project_id="p")
+    assert keys == [("aaw-p", "Escape")] and typed == [("codex", "/interrupt")]
