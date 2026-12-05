@@ -561,11 +561,28 @@ def cmd_send(a, settings: Settings) -> None:
         print(f"note: no running session '{a.id}': it will only deliver once that session runs", file=sys.stderr)
     t = _transport(settings, a.id)
     try:
-        t.write_command(a.text)
+        # --desktop (0.1.30): typed at this computer, in an app. The daemon does not take
+        # it for phone activity, so it does not turn mobile mode on.
+        t.write_command(a.text, source="desktop" if a.desktop else "cli")
         t.flush()
     finally:
         t.stop()
     print(f"Sent to {a.id}.")
+
+
+def cmd_auto_approve(a, settings: Settings) -> None:
+    """Turn a session's auto-approve on or off from this computer (0.1.30). The phone sets
+    the same field of the session's document; with no state, print what it is."""
+    t = _transport(settings, a.id)
+    try:
+        if a.state is None:
+            print("on" if t.get_project().get("auto_approve") else "off")
+            return
+        t.update_project(auto_approve=a.state == "on")
+        t.flush()
+    finally:
+        t.stop()
+    print(f"Auto-approve is {a.state} for {a.id}.")
 
 
 def cmd_schedule(a, settings: Settings) -> None:
@@ -1052,7 +1069,13 @@ def build_parser() -> argparse.ArgumentParser:
     s = sp.add_parser("send", help="send a prompt to a running session now")
     s.add_argument("id")
     s.add_argument("text")
+    s.add_argument("--desktop", action="store_true",
+                   help="the prompt was typed at this computer: do not turn mobile mode on")
     s.set_defaults(fn=cmd_send)
+    s = sp.add_parser("auto-approve", help="turn a session's auto-approve on or off, or print it")
+    s.add_argument("id")
+    s.add_argument("state", nargs="?", choices=["on", "off"])
+    s.set_defaults(fn=cmd_auto_approve)
     s = sp.add_parser("schedule", help="queue a prompt to send later (e.g. when the token limit resets)")
     s.add_argument("id")
     s.add_argument("text", help="the prompt to send")

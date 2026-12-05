@@ -143,6 +143,14 @@ class AgentProcess:
         return self.send({"type": "control_request", "request_id": f"aaw-{uuid.uuid4().hex[:8]}",
                           "request": {"subtype": "interrupt"}})
 
+    def set_model(self, model: str) -> str | None:
+        """Ask the agent to use another model from its next turn on. The id of the request,
+        whose `control_response` says whether the agent took it; None when its input is closed."""
+        request_id = f"aaw-model-{uuid.uuid4().hex[:8]}"
+        sent = self.send({"type": "control_request", "request_id": request_id,
+                          "request": {"subtype": "set_model", "model": model}})
+        return request_id if sent else None
+
     def drain(self) -> list[dict]:
         out = []
         while True:
@@ -365,6 +373,11 @@ class AppSession:
         self.agent_proc: AgentProcess = None  # type: ignore[assignment]  # set by start_agent
         self.requests: deque[PendingRequest] = deque()
         self.current: PendingRequest | None = None
+        # 0.1.30, `/model`: what the agent offers (from its answer to `initialize`), the
+        # card that asks which one, and the changes asked of the agent and not yet answered.
+        self.models: list[dict] = []
+        self.model_card: str | None = None
+        self.model_asked: dict[str, dict] = {}
         self.finished = False  # the session is over: stopped, or its agent ended
         self.retried_fresh = False
 
@@ -421,6 +434,10 @@ class AppSession:
             answer = self.transport.poll_perm_answer_once(self.current.event_id)
             if answer is not None:
                 self.answered(self.current, answer)
+        elif self.model_card:
+            answer = self.transport.poll_perm_answer_once(self.model_card)
+            if answer is not None:
+                self.model_answered(answer)
 
     def on_message(self, msg: dict) -> None:
         kind = msg.get("type")
@@ -438,6 +455,8 @@ class AppSession:
             else:
                 # Nothing this host offers (a hook or MCP callback): say so, or the agent waits.
                 self.agent_proc.refuse(msg.get("request_id") or "", f"unsupported request: {request.get('subtype')}")
+        elif kind == "control_response":
+            self.on_control_response(msg.get("response") or {})
         elif kind == "control_cancel_request":
             self.cancel(str(msg.get("request_id") or ""))
         elif kind == "result" and self.current is None and not self.requests:
@@ -526,6 +545,70 @@ class AppSession:
             self.transport.set_project_status("running", pending_question_id="")
             log("the agent withdrew its request; the card is closed")
 
+    # ── the model ──────────────────────────────────────────────────────────
+
+    def on_control_response(self, response: dict) -> None:
+        """The agent's answer to a request of ours: the models it offers (in its answer to
+        `initialize`), or whether it took a model change."""
+        body = response.get("response") if isinstance(response.get("response"), dict) else {}
+        if isinstance(body.get("models"), list):
+            self.models = [m for m in body["models"] if isinstance(m, dict) and m.get("value")]
+        asked = self.model_asked.pop(str(response.get("request_id") or ""), None)
+        if asked is None:
+            return
+        if response.get("subtype") == "success":
+            resolved = str(asked.get("resolvedModel") or body.get("model") or asked.get("value") or "")
+            self.transport.update_project(model=resolved)
+            self.transport.write_notification(f"Model: {asked.get('displayName') or resolved}. It applies from the next prompt.",
+                                              level="info")
+            log(f"/model: now {resolved}")
+        else:
+            self.transport.write_notification(f"The model was not changed: {response.get('error') or 'the agent refused it'}",
+                                              level="error")
+
+    def model_choices(self) -> list[dict]:
+        """The models to offer on a card: the current ones, not the long tail of old versions."""
+        return [m for m in self.models if not m.get("overflow")] or self.models
+
+    def find_model(self, name: str) -> dict | None:
+        """A model by what a person may call it: its alias, its name on the card, or its id."""
+        wanted = name.strip().lower()
+        for m in self.models:
+            if wanted in (str(m.get("value") or "").lower(), str(m.get("displayName") or "").lower(),
+                          str(m.get("resolvedModel") or "").lower()):
+                return m
+        return None
+
+    def change_model(self, name: str) -> None:
+        """`/model` asks which one on a card; `/model <name>` changes to it."""
+        if not name:
+            choices = self.model_choices()
+            if not choices:
+                self.transport.write_notification("Claude Code has not said yet which models it offers. Try again in a moment.",
+                                                  level="info")
+                return
+            if self.current is not None:
+                self.transport.write_notification("Answer the open question first, then change the model.", level="info")
+                return
+            options = [str(m.get("displayName") or m.get("value")) for m in choices]
+            self.model_card = self._card("Which model should Claude Code use?", options, "choice", "Claude Code model")
+            return
+        # A name the agent did not list is passed on as it is: the agent says if it is none.
+        model = self.find_model(name) or {"value": name, "displayName": name}
+        request_id = self.agent_proc.set_model(str(model["value"]))
+        if request_id is None:
+            self.transport.write_notification("Claude Code is no longer running. Restart the session to continue.",
+                                              level="error")
+            return
+        self.model_asked[request_id] = model
+
+    def model_answered(self, answer: str) -> None:
+        options = [str(m.get("displayName") or m.get("value")) for m in self.model_choices()]
+        self.model_card = None
+        self.transport.set_project_status("running" if self.current is not None else "idle", pending_question_id="")
+        choice = pick_option(answer, options) or answer
+        self.change_model(choice)
+
     # ── commands from the phone ────────────────────────────────────────────
 
     def handle_command(self, cmd: dict) -> None:
@@ -549,6 +632,8 @@ class AppSession:
             if not self.agent_proc.interrupt():
                 self.transport.write_notification("Claude Code is no longer running. Restart the session to continue.",
                                                   level="error")
+        elif command == "text" and (args == "/model" or args.startswith("/model ")):
+            self.change_model(args[len("/model"):].strip())
         elif command == "text" and args == "/usage":
             self.transport.write_notification("Usage is not shown for an app session yet.", level="info")
         elif command in ("text", "btw", "prompt") and args:

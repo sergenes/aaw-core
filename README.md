@@ -100,6 +100,9 @@ It is off until you turn it on with `aaw peers on`.
 - `aaw peers` lists the running sessions. An agent proposes a message with `aaw tell <session> "<text>"`. You get one card with the sender, the receiver and the whole text: Send or Don't send.
 - An approved message arrives as a prompt that starts with `[from Claude in my-project, approved by the user]`. The answer returns to the sender on its own, as a prompt that starts with `[answer from ...]`. One card covers one message and its one answer.
 - Answer a card on the phone, or on the computer with `aaw answer <session> <option>`.
+- Turn a session's auto-approve on or off on the computer with `aaw auto-approve <session> on|off`.
+- `aaw send --desktop <session> <text>` sends a prompt typed at the computer: unlike a plain `aaw send`, it does not turn mobile mode on.
+- In an app session (Claude Code with no terminal), `/model` asks which model on a card, and `/model <name>` changes to it.
 
 Every agent learns the commands by itself. Claude Code, Codex and scoot are told by a hook when a session starts.
 Gemini, Grok and Cursor have no hook that can, so `aaw peers on` writes the same words where each reads its global instructions, and `aaw peers off` removes them: a file of its own in `~/.grok/rules` and `~/.cursor/rules`, and a marked block in `~/.gemini/GEMINI.md` (the rest of that file is yours and is not touched).
