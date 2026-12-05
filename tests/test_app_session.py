@@ -312,3 +312,101 @@ def test_a_conversation_that_cannot_be_opened_starts_fresh(host):
     fresh = _poll_until(lambda: (appsessions.read(settings, SESSION_ID) or {}).get("conversation") or None, timeout=15)
     assert fresh.startswith("conv-") and fresh != "conv-gone"
     assert sessions.daemon_pid(settings, SESSION_ID)
+
+
+# ── /model (0.1.30) ──────────────────────────────────────────────────────────
+
+
+class _ModelTransport:
+    def __init__(self):
+        self.cards, self.notes, self.fields, self.status, self.answers = [], [], [], [], {}
+
+    def write_event(self, kind, payload, **kw):
+        self.cards.append(payload)
+        return f"card-{len(self.cards)}"
+
+    def set_project_status(self, status, **kw):
+        self.status.append((status, kw))
+
+    def update_project(self, **fields):
+        self.fields.append(fields)
+
+    def write_notification(self, text, level="info"):
+        self.notes.append((level, text))
+
+    def poll_perm_answer_once(self, event_id):
+        return self.answers.pop(event_id, None)
+
+
+class _ModelAgent:
+    def __init__(self):
+        self.asked = []
+
+    def set_model(self, model):
+        self.asked.append(model)
+        return f"req-{len(self.asked)}"
+
+    def drain(self):
+        return []
+
+
+MODELS = [{"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default (recommended)"},
+          {"value": "sonnet", "resolvedModel": "claude-sonnet-5-5", "displayName": "Sonnet 5.5"},
+          {"value": "claude-opus-4-6", "resolvedModel": "claude-opus-4-6", "displayName": "Opus 4.6", "overflow": True}]
+
+
+def _model_session():
+    from collections import deque
+    s = appdaemon.AppSession.__new__(appdaemon.AppSession)
+    s.settings, s.agent, s.project_id = None, "claude", "proj"
+    s.transport, s.agent_proc = _ModelTransport(), _ModelAgent()
+    s.requests, s.current, s.finished = deque(), None, False
+    s.models, s.model_card, s.model_asked = [], None, {}
+    return s
+
+
+def test_model_asks_on_a_card_and_changes_to_the_answer():
+    s = _model_session()
+    s.change_model("")
+    assert "has not said yet" in s.transport.notes[-1][1]  # before the agent listed its models
+
+    s.on_control_response({"subtype": "success", "request_id": "init", "response": {"models": MODELS}})
+    s.change_model("")
+    card = s.transport.cards[-1]
+    # The old versions are not on the card.
+    assert card["options"] == ["Default (recommended)", "Sonnet 5.5"] and card["kind"] == "choice"
+    assert s.transport.status[-1] == ("waiting", {"pending_question_id": "card-1"})
+
+    s.transport.answers["card-1"] = "Sonnet 5.5"
+    s.tick()
+    assert s.agent_proc.asked == ["sonnet"] and s.model_card is None
+    assert s.transport.status[-1] == ("idle", {"pending_question_id": ""})
+
+    s.on_control_response({"subtype": "success", "request_id": "req-1", "response": {"model": "claude-sonnet-5-5"}})
+    assert s.transport.fields[-1] == {"model": "claude-sonnet-5-5"}
+    assert s.transport.notes[-1][1].startswith("Model: Sonnet 5.5")
+
+
+def test_model_by_name_and_a_name_the_agent_refuses():
+    s = _model_session()
+    s.on_control_response({"subtype": "success", "request_id": "init", "response": {"models": MODELS}})
+    s.change_model("claude-opus-4-6")  # by id, and one that is not on the card
+    s.change_model("SONNET")           # by alias, any case
+    s.change_model("no-such")          # passed on as it is
+    assert s.agent_proc.asked == ["claude-opus-4-6", "sonnet", "no-such"]
+    s.on_control_response({"subtype": "error", "request_id": "req-3", "error": "Model 'no-such' not found"})
+    assert s.transport.notes[-1] == ("error", "The model was not changed: Model 'no-such' not found")
+    assert s.transport.fields == []  # nothing was recorded as changed
+
+
+def test_model_is_a_command_of_the_session_not_a_prompt(monkeypatch):
+    monkeypatch.setattr(appdaemon, "set_mobile_mode", lambda settings: None)
+    s = _model_session()
+    s.on_control_response({"subtype": "success", "request_id": "init", "response": {"models": MODELS}})
+    delivered = []
+    monkeypatch.setattr(appdaemon.AppSession, "deliver", lambda self, text, cmd: delivered.append(text))
+    s.handle_command({"payload": {"command": "text", "args": "/model sonnet"}})
+    s.handle_command({"payload": {"command": "text", "args": "/model"}})
+    s.handle_command({"payload": {"command": "text", "args": "/models are fun"}})
+    assert s.agent_proc.asked == ["sonnet"] and len(s.transport.cards) == 1
+    assert delivered == ["/models are fun"]
