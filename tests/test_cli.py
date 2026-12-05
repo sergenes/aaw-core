@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from aaw_core.config import Settings
-from aaw_core.host import cli
+from aaw_core.host import cli, sessions
 from aaw_core.host.identity import load_identity
 
 TZ = timezone(timedelta(hours=-4))
@@ -323,3 +323,64 @@ def test_status_offers_a_newer_scoot(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sessions, "engine_update", lambda settings: None)
     assert cli.main(["status", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["update"] is None
+
+
+class _RecordingTransport:
+    """Stands in for the relay connection of one `aaw` command."""
+
+    def __init__(self, doc=None):
+        self.doc = doc or {}
+        self.commands = []
+        self.fields = []
+
+    def write_command(self, text, **kw):
+        self.commands.append((text, kw))
+
+    def update_project(self, **fields):
+        self.fields.append(fields)
+        self.doc.update(fields)
+
+    def get_project(self):
+        return self.doc
+
+    def flush(self, *a):
+        return True
+
+    def stop(self, **kw):
+        pass
+
+
+def test_send_marks_a_prompt_typed_at_the_computer(tmp_path, monkeypatch):
+    monkeypatch.setenv("AAW_STATE_DIR", str(tmp_path))
+    t = _RecordingTransport()
+    monkeypatch.setattr(cli, "_transport", lambda s, p: t)
+    monkeypatch.setattr(sessions, "session_alive", lambda p: True)
+    assert cli.main(["send", "proj", "hello"]) == 0
+    assert cli.main(["send", "--desktop", "proj", "from the app"]) == 0
+    assert t.commands == [("hello", {"source": "cli"}), ("from the app", {"source": "desktop"})]
+
+
+def test_a_desktop_command_does_not_turn_mobile_mode_on(monkeypatch):
+    """What --desktop is for: the daemon takes any other command for phone activity."""
+    from aaw_core import appdaemon
+    seen = []
+    monkeypatch.setattr(appdaemon, "set_mobile_mode", lambda s: seen.append("mobile"))
+    session = appdaemon.AppSession.__new__(appdaemon.AppSession)
+    session.settings = None
+    monkeypatch.setattr(appdaemon.AppSession, "stop", lambda self: seen.append("stop"))
+    session.handle_command({"payload": {"command": "stop", "source": "desktop"}})
+    assert seen == ["stop"]
+    session.handle_command({"payload": {"command": "stop", "source": "cli"}})
+    assert seen == ["stop", "mobile", "stop"]
+
+
+def test_auto_approve_reads_and_sets_the_session_field(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("AAW_STATE_DIR", str(tmp_path))
+    t = _RecordingTransport({"auto_approve": True})
+    monkeypatch.setattr(cli, "_transport", lambda s, p: t)
+    assert cli.main(["auto-approve", "proj"]) == 0
+    assert capsys.readouterr().out.strip() == "on"
+    assert cli.main(["auto-approve", "proj", "off"]) == 0
+    assert t.fields == [{"auto_approve": False}]
+    assert cli.main(["auto-approve", "proj"]) == 0
+    assert capsys.readouterr().out.strip().endswith("off")

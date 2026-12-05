@@ -100,9 +100,11 @@ def test_log_rotation(settings):
     assert not log.exists() and log.with_suffix(".log.1").exists()
 
 
-def test_list_sessions_counts_any_number_of_windows_as_attached(monkeypatch):
+def test_list_sessions_counts_any_number_of_windows_as_attached(monkeypatch, tmp_path):
     """#{session_attached} is the number of clients, not a flag: until 0.1.20 a session
     open in two terminal windows read as detached."""
+    # A state dir of its own: the app sessions of the machine running the tests are not these.
+    monkeypatch.setenv("AAW_STATE_DIR", str(tmp_path))
     out = "aaw-one|1|/p/one\naaw-two|2|/p/two\naaw-none|0|/p/none\nother|1|/p/other\n"
     monkeypatch.setattr(sessions.tmux, "tmux_run",
                         lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=out, stderr=""))
