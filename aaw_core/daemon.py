@@ -479,10 +479,12 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
     # daemon is reconnecting (orphan recovery, host restart) and the history must survive.
     # A changed agent on the same folder counts as a new session.
     is_reconnect = tmux.has_session(session)
+    agent_changed = False
     if is_reconnect:
         stored_agent = project_doc(transport).get("agent", agent)
         if stored_agent != agent:
             is_reconnect = False
+            agent_changed = True
             log(f"agent changed {stored_agent!r} to {agent!r}; treating as a new session")
     log(f"session {project_id} ({agent}), reconnect={is_reconnect}, aaw-core {__version__}")
     try:
@@ -495,6 +497,12 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
             # "Claude is waiting for your input" on its new Gemini or Scoot session for
             # as long as it lives (those agents never write a summary of their own).
             transport.update_project(background_agents=[], last_event_summary="", last_event_ts=int(time.time()))
+            # The model of the agent that ran here before is not this one's. Cursor and
+            # Gemini name theirs only after a first answer, so it would show until then
+            # (a Cursor session read "codestral:22b", Scoot's, 2026-12-05). The others name
+            # theirs as they start, and Scoot's hook may already have: they are left alone.
+            if agent_changed and agent in ("cursor", "gemini"):
+                transport.update_project(model="")
         transport.init_local_log(is_reconnect)
         transport.set_project_status("running", pending_question_id="" if not is_reconnect else None)
         transport.update_computer(status="running", daemon_version=__version__)
@@ -903,6 +911,12 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                                         transport.write_event("message", {"role": "assistant", "content": response,
                                                                           "agent": "cursor"})
                                         log(f"Cursor response captured via the idle fallback ({len(response)} chars)")
+                                        # A new answer is the end of a turn. "idle" is written
+                                        # once per stay at the prompt, and a quick turn can
+                                        # start and end with the prompt still on screen: the
+                                        # session then read "running" after its answer
+                                        # (2026-12-05, the second answer of a Cursor session).
+                                        transport.set_project_status("idle", pending_question_id="")
                                         return_owed_answer(settings, project_id, "cursor", response)
                                     # The model sits in the session's own store; no hook is
                                     # needed, and a /model switch shows at the next idle prompt.
