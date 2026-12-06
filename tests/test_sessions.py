@@ -254,7 +254,9 @@ UP = (["ollama/qwen:7b"], {})
 
 def test_ollama_is_left_alone_unless_an_ollama_model_is_asked_for(monkeypatch, tmp_path):
     ollama, calls = _ollama(monkeypatch)
-    never = lambda: 1 / 0
+    def never():
+        return 1 / 0
+
     assert ollama.ready_for(None, never, tmp_path / "o.log") == []
     assert ollama.ready_for("openai/gpt-5", never, tmp_path / "o.log") == []
     assert ollama.ready_for("ollama/qwen:7b", lambda: UP, tmp_path / "o.log") == []

@@ -31,9 +31,12 @@ def test_linux_psi_thresholds(tmp_path, monkeypatch):
         import builtins
         real_open = builtins.open
         monkeypatch.setattr(mempressure, "open", lambda *a, **k: real_open(p), raising=False)
-    psi("0.50");  assert mempressure._sample_linux() == mempressure.NORMAL
-    psi("15.0");  assert mempressure._sample_linux() == mempressure.WARN
-    psi("45.0");  assert mempressure._sample_linux() == mempressure.CRITICAL
+    psi("0.50")
+    assert mempressure._sample_linux() == mempressure.NORMAL
+    psi("15.0")
+    assert mempressure._sample_linux() == mempressure.WARN
+    psi("45.0")
+    assert mempressure._sample_linux() == mempressure.CRITICAL
 
 
 def test_monitor_sustains_before_warning():
@@ -63,7 +66,8 @@ def test_monitor_repeats_only_after_the_interval():
 def test_monitor_clears_once_on_recovery():
     levels = iter(["critical", "critical", "normal", "normal"])
     m = mempressure.PressureMonitor(sampler=lambda: next(levels), now=lambda: 0.0)
-    m.tick(); m.tick()
+    m.tick()
+    m.tick()
     assert m.is_warned
     _warn, crit, clear = m.tick()
     assert clear and not crit and not m.is_warned  # fires once
@@ -74,6 +78,7 @@ def test_monitor_clears_once_on_recovery():
 def test_monitor_unknown_does_not_clear_a_warning():
     levels = iter(["critical", "critical", "unknown"])
     m = mempressure.PressureMonitor(sampler=lambda: next(levels), now=lambda: 0.0)
-    m.tick(); m.tick()
+    m.tick()
+    m.tick()
     _warn, crit, clear = m.tick()  # a flaky unknown sample must not clear the badge
     assert not clear and m.is_warned and not crit
