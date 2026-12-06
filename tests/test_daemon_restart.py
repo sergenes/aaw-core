@@ -109,3 +109,37 @@ def test_interrupt_presses_escape_for_claude_and_stays_a_prompt_for_the_others(m
     t.sender_of = lambda c: {}
     daemon.handle_command(cmd, t, settings, session="aaw-p", agent="codex", project_dir=tmp_path, project_id="p")
     assert keys == [("aaw-p", "Escape")] and typed == [("codex", "/interrupt")]
+
+
+# ── the status a session starts in ───────────────────────────────────────────
+
+
+def test_a_new_agent_starts_idle():
+    # A new Codex or Scoot session read "Working" until its first answer (2026-12-05).
+    assert daemon.start_status(new_agent=True, stored=None) == "idle"
+    assert daemon.start_status(new_agent=True, stored="running") == "idle"  # the folder's last session
+
+
+def test_a_reconnect_keeps_an_idle_session_idle():
+    # A service restart must not turn every idle session into "Working".
+    assert daemon.start_status(new_agent=False, stored="idle") == "idle"
+    assert daemon.start_status(new_agent=False, stored="running") == "running"
+    assert daemon.start_status(new_agent=False, stored="waiting") == "running"
+    assert daemon.start_status(new_agent=False, stored=None) == "running"
+
+
+def test_start_session_tells_the_daemon_its_agent_is_new(monkeypatch, tmp_path):
+    from aaw_core.host import sessions
+    launched: list[list[str]] = []
+
+    class Proc:
+        pid = 4242
+
+    monkeypatch.setattr(sessions.subprocess, "Popen", lambda cmd, **kw: launched.append(cmd) or Proc())
+    monkeypatch.setattr(sessions, "_daemon_processes", lambda project: [])
+    settings = Settings(state_dir=tmp_path, relay_url=None, computer_name="box", keep_awake=False)
+    sessions.start_daemon(settings, tmp_path, "p", "codex", new_agent=True)
+    sessions.start_daemon(settings, tmp_path, "p", "codex")
+    assert launched[0][-1] == "--new-agent"
+    assert "--new-agent" not in launched[1]
+    assert launched[0][launched[0].index("--project-id") + 2] == "--agent"  # how daemons are found
