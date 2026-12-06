@@ -410,3 +410,60 @@ def test_model_is_a_command_of_the_session_not_a_prompt(monkeypatch):
     s.handle_command({"payload": {"command": "text", "args": "/models are fun"}})
     assert s.agent_proc.asked == ["sonnet"] and len(s.transport.cards) == 1
     assert delivered == ["/models are fun"]
+
+
+# ── slash commands answered by the agent itself (0.1.32) ─────────────────────
+
+
+class _CommandTransport(_ModelTransport):
+    def __init__(self):
+        super().__init__()
+        self.messages = []
+
+    def write_event(self, kind, payload, **kw):
+        if kind == "message":
+            self.messages.append(payload)
+            return "m"
+        return super().write_event(kind, payload, **kw)
+
+
+def _command_session(tmp_path):
+    from types import SimpleNamespace
+    s = _model_session()
+    s.transport = _CommandTransport()
+    s.settings = SimpleNamespace(sessions_dir=tmp_path)
+    s.local_command = None
+    return s
+
+
+def test_a_slash_commands_answer_reaches_the_conversation(tmp_path):
+    s = _command_session(tmp_path)
+    s.local_command = "/context"
+    s.on_message({"type": "result", "subtype": "success", "result": "## Context Usage\n18.1k / 1m"})
+    assert s.transport.messages == [{"role": "assistant", "content": "## Context Usage\n18.1k / 1m", "agent": "claude"}]
+    assert s.local_command is None and s.transport.status[-1][0] == "idle"
+
+
+def test_an_ordinary_answer_is_left_to_the_stop_hook(tmp_path):
+    s = _command_session(tmp_path)
+    s.on_message({"type": "result", "subtype": "success", "result": "Done."})
+    assert s.transport.messages == []
+
+
+def test_an_empty_answer_or_one_already_written_is_not_written_again(tmp_path):
+    s = _command_session(tmp_path)
+    s.local_command = "/clear"
+    s.on_message({"type": "result", "subtype": "success", "result": ""})
+    (tmp_path / "proj.jsonl").write_text('{"type": "message", "role": "assistant", "content": "Usage: 4%"}\n')
+    s.local_command = "/usage"
+    s.on_message({"type": "result", "subtype": "success", "result": "Usage: 4%"})
+    assert s.transport.messages == []
+
+
+def test_usage_goes_to_the_agent(monkeypatch):
+    monkeypatch.setattr(appdaemon, "set_mobile_mode", lambda settings: None)
+    s = _model_session()
+    delivered = []
+    monkeypatch.setattr(appdaemon.AppSession, "deliver", lambda self, text, cmd: delivered.append(text))
+    s.handle_command({"payload": {"command": "text", "args": "/usage"}})
+    assert delivered == ["/usage"] and s.transport.notes == []

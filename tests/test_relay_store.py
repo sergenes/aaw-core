@@ -96,7 +96,8 @@ def test_v2_store_gets_scoped_keys_and_loses_its_plaintext(tmp_path):
                 (json.dumps({"id": "k1", "type": "command", "payload": {"command": "text", "args": "secret", "args_enc": "e"}}), far))
     con.execute("INSERT INTO commands VALUES ('k2','c1','p',1,?,0,?)",
                 (json.dumps({"id": "k2", "type": "answer", "payload": {"question_id": "q1", "answer": "Yes", "answer_enc": "e"}}), far))
-    con.commit(); con.close()
+    con.commit()
+    con.close()
 
     with TestClient(create_app(str(db))) as client, client.websocket_connect("/v1/ws") as ws:
         assert _connect(ws)["type"] == "welcome"
@@ -114,3 +115,30 @@ def test_v2_store_gets_scoped_keys_and_loses_its_plaintext(tmp_path):
     assert (tmp_path / f"relay.sqlite.pre-v{STORE_VERSION}").exists()
     old = sqlite3.connect(tmp_path / f"relay.sqlite.pre-v{STORE_VERSION}")
     assert "secret" in old.execute("SELECT doc FROM commands WHERE id='k1'").fetchone()[0]  # the rollback copy is as it was
+
+
+
+def test_two_merges_of_one_document_at_once_keep_both_fields(tmp_path):
+    """A phone's auto_approve and the daemon's status, merged in the same moment: both
+    stay. Before 0.1.32 each read the old document and the second write dropped the
+    first's field (an end-to-end test lost auto_approve on a slow CI runner)."""
+    import asyncio
+
+    from aaw_core.relay.server import Relay
+
+    async def run():
+        relay = Relay(db_path=str(tmp_path / "r.sqlite"))
+        await relay.startup()
+        key = ("computer", "proj")
+        where = "computer_id=? AND project_id=?"
+        insert = "INSERT OR REPLACE INTO projects(computer_id, project_id, doc) VALUES(?,?,?)"
+        await relay._merge_doc("projects", where, key, {"status": "idle"}, insert)
+        await asyncio.gather(*[relay._merge_doc("projects", where, key, {f"field{i}": i}, insert) for i in range(20)],
+                             relay._merge_doc("projects", where, key, {"auto_approve": True}, insert))
+        row = await relay._fetchone(f"SELECT doc FROM projects WHERE {where}", key)
+        await relay.shutdown()
+        return json.loads(row["doc"])
+
+    doc = asyncio.run(run())
+    assert doc["auto_approve"] is True and doc["status"] == "idle"
+    assert all(doc[f"field{i}"] == i for i in range(20))

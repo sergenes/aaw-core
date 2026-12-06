@@ -15,7 +15,8 @@ def test_connect_uses_the_slow_host_limits(tmp_path, monkeypatch):
 
     class _Connect:
         def __init__(self, url, **kwargs):
-            seen.update(kwargs); seen["url"] = url
+            seen.update(kwargs)
+            seen["url"] = url
 
         async def __aenter__(self):
             raise ConnectionError("not today")

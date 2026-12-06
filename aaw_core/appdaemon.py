@@ -376,6 +376,10 @@ class AppSession:
         # 0.1.30, `/model`: what the agent offers (from its answer to `initialize`), the
         # card that asks which one, and the changes asked of the agent and not yet answered.
         self.models: list[dict] = []
+        # 0.1.32: a slash command sent as a prompt (/context, /usage, /clear, /compact).
+        # The agent answers it itself, and its Stop hook does not run, so the answer is
+        # written to the conversation from the turn's result.
+        self.local_command: str | None = None
         self.model_card: str | None = None
         self.model_asked: dict[str, dict] = {}
         self.finished = False  # the session is over: stopped, or its agent ended
@@ -462,6 +466,7 @@ class AppSession:
         elif kind == "result" and self.current is None and not self.requests:
             # The turn is over. The Stop hook has written the answer and its summary; the
             # status is written here too, for a turn whose hook did not run.
+            self.command_answered(str(msg.get("result") or ""))
             self.transport.set_project_status("idle")
 
     def on_agent_exit(self) -> None:
@@ -634,10 +639,20 @@ class AppSession:
                                                   level="error")
         elif command == "text" and (args == "/model" or args.startswith("/model ")):
             self.change_model(args[len("/model"):].strip())
-        elif command == "text" and args == "/usage":
-            self.transport.write_notification("Usage is not shown for an app session yet.", level="info")
         elif command in ("text", "btw", "prompt") and args:
             self.deliver(args, cmd)
+
+    def command_answered(self, result: str) -> None:
+        """The answer to a slash command, into the conversation, once."""
+        command, self.local_command = self.local_command, None
+        if not command or not result.strip():
+            return
+        from aaw_core.host import detect
+        log_path = self.settings.sessions_dir / f"{self.project_id}.jsonl"
+        if result.strip() == detect.last_logged_assistant_message(log_path).strip():
+            return  # a hook wrote it already
+        self.transport.write_event("message", {"role": "assistant", "content": result, "agent": self.agent})
+        log(f"{command}: its answer written ({len(result)} chars)")
 
     def deliver(self, text: str, cmd: dict) -> None:
         sender = self.transport.sender_of(cmd)
@@ -655,6 +670,7 @@ class AppSession:
             return
         self.transport.write_event("message", payload, via="daemon", typed=typed)
         self.transport.set_project_status("running")
+        self.local_command = text.split()[0] if text.startswith("/") and len(text) > 1 else None
 
     def restart(self) -> None:
         """End the agent and start it again in the same conversation."""

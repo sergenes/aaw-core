@@ -342,6 +342,10 @@ class Relay:
         self.push: PushSender = push or NullPushSender()
         self.db: aiosqlite.Connection | None = None
         self.write_lock = asyncio.Lock()
+        # Held across a document's read, merge and write (0.1.32). Without it two merges
+        # of one document (the daemon's status and a phone's auto_approve, in the same
+        # moment) each read the old document and the second write lost the first's field.
+        self.merge_lock = asyncio.Lock()
         self.live: dict[str, dict[str, Conn]] = {}  # computer_id -> connection id -> Conn
         self._ack_waiters: dict[tuple[str, str], list[_AckWaiter]] = {}  # (computer, project) -> events in flight
         self._tasks: set[asyncio.Task] = set()
@@ -417,9 +421,11 @@ class Relay:
             payload = doc.get("payload") or {}
             changed = False
             if payload.get("args_enc") and payload.get("args"):
-                payload["args"] = ""; changed = True
+                payload["args"] = ""
+                changed = True
             if payload.get("answer_enc") and payload.get("answer"):
-                payload["answer"] = ""; changed = True
+                payload["answer"] = ""
+                changed = True
             if changed:
                 purged += 1
                 await self.db.execute("UPDATE commands SET doc=? WHERE computer_id=? AND id=?",
@@ -911,11 +917,12 @@ class Relay:
                 print(f"[relay] push failed: {e}", file=sys.stderr, flush=True)
 
     async def _merge_doc(self, table: str, key_sql: str, key: tuple, fields: dict, insert_sql: str) -> dict:
-        row = await self._fetchone(f"SELECT doc FROM {table} WHERE {key_sql}", key)
-        doc = json.loads(row["doc"]) if row else {}
-        doc.update(fields)
-        await self._exec(insert_sql, (*key, json.dumps(doc)))
-        return doc
+        async with self.merge_lock:
+            row = await self._fetchone(f"SELECT doc FROM {table} WHERE {key_sql}", key)
+            doc = json.loads(row["doc"]) if row else {}
+            doc.update(fields)
+            await self._exec(insert_sql, (*key, json.dumps(doc)))
+            return doc
 
     async def _on_state(self, conn: Conn, frame: dict) -> None:
         """A project document merge. The computer writes anything; a phone only the fields
