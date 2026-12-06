@@ -455,7 +455,19 @@ def claude_session_status(pid: int) -> dict | None:
 # ── the session loop ────────────────────────────────────────────────────────
 
 
-def run_session(settings: Settings, project_dir: Path, agent: str = "claude", project_id: str | None = None) -> int:
+def start_status(new_agent: bool, stored: str | None) -> str:
+    """The status a daemon writes as it starts. An agent that was just started waits for
+    its first prompt: idle (before 0.1.33 it read "running", so a new Codex or Scoot
+    session showed "Working" until its first answer, 2026-12-05). A daemon that reconnects
+    to an agent already running (a service restart) keeps an idle session idle; anything
+    else it cannot know, so it reads running until the agent's next hook or answer."""
+    if new_agent or stored == "idle":
+        return "idle"
+    return "running"
+
+
+def run_session(settings: Settings, project_dir: Path, agent: str = "claude", project_id: str | None = None,
+                new_agent: bool = False) -> int:
     if not settings.enabled_flag.exists():
         return 0  # the host is off; skip silently
     project_id = project_id or project_dir.name
@@ -480,8 +492,10 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
     # A changed agent on the same folder counts as a new session.
     is_reconnect = tmux.has_session(session)
     agent_changed = False
+    stored: dict = {}
     if is_reconnect:
-        stored_agent = project_doc(transport).get("agent", agent)
+        stored = project_doc(transport)
+        stored_agent = stored.get("agent", agent)
         if stored_agent != agent:
             is_reconnect = False
             agent_changed = True
@@ -504,7 +518,8 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
             if agent_changed and agent in ("cursor", "gemini"):
                 transport.update_project(model="")
         transport.init_local_log(is_reconnect)
-        transport.set_project_status("running", pending_question_id="" if not is_reconnect else None)
+        status = start_status(new_agent or not is_reconnect, stored.get("status"))
+        transport.set_project_status(status, pending_question_id="" if not is_reconnect else None)
         transport.update_computer(status="running", daemon_version=__version__)
         transport.update_project(project_path=transport.encrypt_field(str(project_dir)), agent=agent)
     except Exception as e:  # noqa: BLE001
@@ -1098,12 +1113,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--agent", metavar="NAME", default="claude", help="claude, codex, gemini, grok, cursor, or scoot")
     p.add_argument("--app", action="store_true",
                    help="an app session: run the agent as a child process, with no terminal (appdaemon.py)")
+    p.add_argument("--new-agent", action="store_true",
+                   help="the agent was started just now (aaw start), so it waits for its first prompt")
     a = p.parse_args(argv)
     project_dir = Path(a.project_dir).resolve()
     if a.app:
         from aaw_core.appdaemon import run_app_session
         return run_app_session(load_settings(), project_dir, a.agent, a.project_id or project_dir.name)
-    return run_session(load_settings(), project_dir, agent=a.agent, project_id=a.project_id)
+    return run_session(load_settings(), project_dir, agent=a.agent, project_id=a.project_id, new_agent=a.new_agent)
 
 
 if __name__ == "__main__":
