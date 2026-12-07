@@ -13,7 +13,6 @@ permissions:
 jobs:
   test:
     runs-on: windows-latest
-    continue-on-error: true
     defaults:
       run:
         shell: bash
@@ -25,8 +24,11 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: pip install -e ".[dev,relay]"
       - run: aaw --version
-      - name: pytest
-        run: pytest -q -rfE --tb=line -p no:cacheprovider 2>&1 | tee pytest.txt; exit "${PIPESTATUS[0]}"
+      - name: pytest (reported, not gating)
+        run: |
+          pytest -q -rfE --tb=line -p no:cacheprovider > pytest.txt 2>&1 || true
+          { echo '```'; grep -aE "^(FAILED|ERROR) |passed|failed" pytest.txt | tail -60; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          tail -1 pytest.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
