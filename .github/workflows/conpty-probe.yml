@@ -1,0 +1,38 @@
+# W3c probe: agents' terminal UIs in a Windows pseudo-console (ConPTY), no tmux.
+# CI only, on this branch only. No agent is logged in; no secrets are used.
+name: conpty-probe
+
+on:
+  push:
+    branches: [ci/windows-probe]
+    paths: [probes/**, .github/workflows/conpty-probe.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: the agents, from npm, not logged in
+        shell: bash
+        run: |
+          npm install -g @anthropic-ai/claude-code @openai/codex @google/gemini-cli
+          for a in claude codex gemini; do echo "$a: $(command -v $a)"; $a --version || true; done
+      - run: pip install pywinpty pyte
+      - name: probe
+        run: python probes/conpty_probe.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conpty-probe
+          path: probe-out/
