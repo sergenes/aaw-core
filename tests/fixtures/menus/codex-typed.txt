@@ -1,0 +1,40 @@
+
+  >_ OpenAI Codex (v0.162.1)
+     ~/proj
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+› /model  choose what model and reasoning effort to use
+
+› /model
+
+  GPT-6-Luna medium · ~/proj
+

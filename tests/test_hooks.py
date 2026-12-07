@@ -873,3 +873,68 @@ def test_a_hook_orphaned_to_init_never_becomes_the_owner(settings):
     assert not owner.owner_file(settings, "g").exists()
     assert owner.nested_agent(settings, "g", "gemini", {"session_id": "s1"}, table=table, pid=19910) == ""
     assert json.loads(owner.owner_file(settings, "g").read_text())["pid"] == 19072
+
+
+def test_geminis_prompt_from_its_stop_hook_is_matched_with_the_daemons_echo(settings, monkeypatch):
+    """2026-12-06: Gemini's feed showed each prompt twice. The AfterAgent hook carries the
+    prompt, and on_stop wrote it as a new entry; written as the hook's, the transport
+    matches it with the entry the daemon wrote when it typed the prompt."""
+    from aaw_core.hooks import on_stop
+
+    writes = []
+
+    class _Transport:
+        def write_event(self, kind, payload, via=None, **kw):
+            writes.append((kind, payload.get("role"), via))
+
+        def set_project_status(self, *a, **k):
+            pass
+
+        def write_notification(self, *a, **k):
+            pass
+
+        def update_project(self, **k):
+            pass
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(on_stop, "preamble", lambda: (settings, "p", "gemini"))
+    monkeypatch.setattr(on_stop, "read_payload",
+                        lambda: {"hook_event_name": "AfterAgent", "prompt": "Reply ALPHA.", "prompt_response": "ALPHA"})
+    monkeypatch.setattr(on_stop, "open_transport", lambda s, p: _Transport())
+    on_stop.main()
+    assert ("message", "user", "hook") in writes
+    assert ("message", "assistant", None) in writes
+
+
+def test_an_answer_that_is_no_option_refuses(settings, monkeypatch):
+    """Review, 2026-12-06: anything but "No" approved, so an answer the computer could not
+    decrypt (it comes back as its ciphertext) ran the tool."""
+    for agent in ("claude", "codex"):
+        transport = _AnsweringTransport(answer="v1:Zm9vYmFy")  # not decrypted
+        monkeypatch.setattr(on_pre_tool, "open_transport", lambda s, p, t=transport: t)
+        out, _ = on_pre_tool.decide(settings, "p", agent, {"tool_name": "Bash", "tool_input": {"command": "rm -rf x"}})
+        decision = json.loads(out)
+        assert decision.get("decision") == "block" or \
+            decision.get("hookSpecificOutput", {}).get("permissionDecision") == "deny", (agent, out)
+        assert "could not be read" in out
+    yes = _AnsweringTransport(answer="Yes")
+    monkeypatch.setattr(on_pre_tool, "open_transport", lambda s, p: yes)
+    out, _ = on_pre_tool.decide(settings, "p", "claude", {"tool_name": "Bash", "tool_input": {"command": "ls"}})
+    assert json.loads(out) == {"decision": "approve"}
+
+
+def test_a_linked_computer_without_a_valid_key_sends_nothing(settings, monkeypatch):
+    """Review, 2026-12-06: with the key file missing, empty or damaged, the transport sent
+    prompts and answers to the relay in plaintext. Now nothing connects."""
+    from aaw_core.hooks import common
+    monkeypatch.setattr("aaw_core.host.identity.load_identity", lambda s: object())
+    settings.session_key_file.parent.mkdir(parents=True, exist_ok=True)
+    for content in (None, "", "not base64!", "c2hvcnQ="):
+        if content is None:
+            settings.session_key_file.unlink(missing_ok=True)
+        else:
+            settings.session_key_file.write_text(content)
+        assert common.read_key(settings) is None, content
+        assert common.open_transport(settings, "p") is None, content

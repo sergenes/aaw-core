@@ -343,6 +343,10 @@ class RelayTransport:
     def has_local_log(self) -> bool:
         return self._log.exists()
 
+    def local_events(self) -> list[dict]:
+        """This computer's copy of the feed, oldest first (what every writer recorded)."""
+        return self._log.read()
+
     def init_local_log(self, is_reconnect: bool = False) -> None:
         self._log.init(is_reconnect)
 
@@ -422,7 +426,8 @@ class RelayTransport:
 
     # ── events ────────────────────────────────────────────────────────────────
 
-    def write_event(self, event_type: str, payload: dict, via: str | None = None, typed: str | None = None) -> str:
+    def write_event(self, event_type: str, payload: dict, via: str | None = None, typed: str | None = None,
+                    source: str | None = None) -> str:
         """Record an event in the local log and send it to the relay. ``via`` names the
         writer of a user message (``daemon`` or ``hook``) so a prompt both report lands in
         the feed once; see ``LocalLog.append_user_message_once``. ``typed`` is the text
@@ -448,6 +453,8 @@ class RelayTransport:
             if not self._log.append_user_message_once(entry, via):
                 return ""  # the other writer already recorded this prompt
         else:
+            if source:
+                entry["source"] = source  # local only: which writer an answer came from
             self._log.append(entry)  # local log first: the feed must work even if the relay is down
         self._send({"type": "event", "project_id": self.project_id, "event": stored})
         if event_type in ("message", "question"):

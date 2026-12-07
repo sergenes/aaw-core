@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from pathlib import Path
 
 from aaw_core.host import detect
 
@@ -649,3 +650,113 @@ def test_a_pane_whose_agent_ended_is_not_at_the_idle_prompt():
     quoted = "⏺ The script prints --- session ended --- when it exits.\n\n" + frame
     assert not detect.session_ended(quoted)
     assert detect.detect_idle_prompt(quoted)
+
+
+def test_views_that_swallow_typed_text_are_closed_first():
+    """Captured 2026-12-06: Claude Code's transcript view and Codex's /diff pager."""
+    claude = ("❯ Reply with just the word ONE.\n\n⏺ ONE\n✻ Worked for 2s · done 12:38 PM\n"
+              + "─" * 60 + "\n  Showing detailed transcript · ctrl+o to toggle · ctrl+e to show all\n")
+    assert detect.blocking_view_key(claude, "claude") == "C-o"
+    assert detect.blocking_view_key(claude, "codex") is None
+    codex = ("~\n~\n" + "─" * 60 + "\n ↑/↓ to scroll · pgup/pgdn to page · home/end to jump\n q close\n")
+    assert detect.blocking_view_key(codex, "codex") == "q"
+    idle_codex = "› Ask Codex to do anything\n  GPT-6-Luna medium · ~/proj\n  ← for agents · ? for shortcuts\n"
+    assert detect.blocking_view_key(idle_codex, "codex") is None
+    # an answer that merely mentions the words is not the view
+    assert detect.blocking_view_key("⏺ Press q close to quit the pager.\n❯ \n", "codex") is None
+
+
+def _menu_screen(name: str) -> str:
+    return (Path(__file__).parent / "fixtures" / "menus" / f"{name}.txt").read_text()
+
+
+def test_codex_menus_become_cards():
+    """Captured 2026-12-06 from Codex 0.162.1: /model, then its reasoning level."""
+    m = detect.detect_agent_menu(_menu_screen("codex-open"), "codex")
+    assert m["question"] == "Select Model and Effort" and m["menu"] and m["arrows"]
+    assert m["options"][0] == "GPT-6.2-Sol · Fast, go-to model for coding and everyday work."
+    assert len(m["options"]) == 8 and m["cursor"] == 6 and m["options"][6].startswith("GPT-6-Luna (current)")
+    level = detect.detect_agent_menu(_menu_screen("codex-second"), "codex")
+    assert level["question"] == "Select Reasoning Level for GPT-5.6-Sol"
+    assert level["options"][0].startswith("Low (default)") and level["cursor"] == 0
+    assert detect.detect_agent_menu(_menu_screen("codex-typed"), "codex") is None
+    # moving the cursor is the same menu
+    moved = _menu_screen("codex-open").replace("› 7.", "  7.").replace("  2. GPT-6.2-Astra", "› 2. GPT-6.2-Astra")
+    assert detect.detect_agent_menu(moved, "codex")["hash"] == m["hash"]
+
+
+def test_codex_approvals_are_not_menus():
+    """The PreToolUse hook sends the card for an approval; a second one would replace it."""
+    approval = ("  Would you like to run the following command?\n\n  $ rm -rf build\n\n"
+                "› 1. Yes, proceed (y)\n  2. Yes, and don't ask again for this command (p)\n"
+                "  3. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n")
+    assert detect.detect_agent_menu(approval, "codex") is None
+
+
+def test_gemini_menus_become_cards():
+    m = detect.detect_agent_menu(_menu_screen("gemini-open"), "gemini")
+    assert m["question"] == "Select Model" and m["options"] == ["Auto", "Manual"] and m["cursor"] == 0
+    assert detect.detect_agent_menu(_menu_screen("gemini-down"), "gemini")["cursor"] == 1
+    assert detect.detect_agent_menu(_menu_screen("gemini-typed"), "gemini") is None
+    assert detect.detect_agent_menu(_menu_screen("gemini-open"), "codex") is None
+    approval = ("│ Allow execution of: 'ls'?   │\n│ ● 1. Allow once │\n│   2. Allow for this session │\n"
+                "│   3. No, suggest changes (esc) │\n│ (Press Esc to close) │\n")
+    assert detect.detect_agent_menu(approval, "gemini") is None
+
+
+def test_grok_build_pickers_become_cards_and_command_lists_do_not():
+    m = detect.detect_agent_menu(_menu_screen("grok-open"), "grok")
+    assert m["question"] == "/model: choose one" and m["cursor"] == 0
+    assert m["options"][0].startswith("Grok 4.7 (current)")
+    assert detect.detect_agent_menu(_menu_screen("grok-open"), "cursor") == m  # cursor-agent is Grok Build too
+    assert detect.detect_agent_menu(_menu_screen("grok-typed"), "grok") is None  # "/" commands while typing
+    assert detect.detect_agent_menu(_menu_screen("grok-closed"), "grok") is None
+
+
+def test_menus_of_other_agents_are_answered_with_arrows():
+    from aaw_core import daemon
+    assert daemon.answer_keys(1, 6, arrows=True) == ["Up"] * 5 + ["Enter"]
+    assert daemon.answer_keys(7, 6, arrows=True) == ["Down", "Enter"]
+    assert daemon.answer_keys(0, 0, arrows=True) == ["Enter"]
+    assert daemon.answer_keys(1, None, arrows=True) == ["Down", "Enter"]
+
+
+def test_each_agent_at_its_prompt_is_idle():
+    """2026-12-06: after picking a model Codex, Gemini and Grok Build stayed "working":
+    no hook reports a command that runs no turn, and only Claude's prompt was known."""
+    codex_idle = ("• Model changed to gpt-6-luna medium\n\n› Ask Codex to do anything\n\n"
+                  "  GPT-6-Luna medium · ~/proj\n  ← for agents · ? for shortcuts\n")
+    assert detect.detect_idle_prompt(codex_idle, "codex")
+    assert not detect.detect_idle_prompt(_menu_screen("codex-typed"), "codex")  # its command list is open
+    codex_busy = "• Working (1s • esc to interrupt)\n› Ask Codex to do anything\n  ? for shortcuts\n"
+    assert not detect.detect_idle_prompt(codex_busy, "codex")
+    assert detect.detect_idle_prompt(_menu_screen("work-gemini-idle"), "gemini")
+    assert detect.detect_idle_prompt(_menu_screen("work-gemini-done"), "gemini")
+    assert not detect.detect_idle_prompt(_menu_screen("work-gemini-busy1"), "gemini")
+    assert detect.detect_idle_prompt(_menu_screen("grok-closed"), "grok")
+    grok_busy = ("   ⠸ Waiting for response… 2.0s   [stop]\n  ╭────╮\n  │ ❯   │\n  ╰────╯\n"
+                 "  Shift+Tab:mode  │  Ctrl+c:cancel  │  Ctrl+x:shortcuts   [unified]\n")
+    assert not detect.detect_idle_prompt(grok_busy, "grok")
+    assert not detect.detect_idle_prompt(_menu_screen("scoot-after"), "scoot")  # left to its hooks
+
+
+def test_scoots_model_list_is_a_card_answered_by_a_command():
+    m = detect.detect_agent_menu(_menu_screen("scoot-open"), "scoot")
+    assert m["question"] == "Which model should scoot use?" and m["answer_text"] == "/model {}"
+    assert m["options"][0] == "openai/chat-latest (current)" and "ollama/qwen2.5:latest" in m["options"]
+    assert not any("more" in o for o in m["options"])
+    assert detect.detect_agent_menu(_menu_screen("scoot-after"), "scoot") is None  # set: the list scrolled up
+    assert detect.scoot_status_model(_menu_screen("scoot-after")) == "openai/chat-latest"
+    assert detect.scoot_status_model("no status bar\n") == ""
+    assert detect.scoot_status_model(" ╭o o╮  │  ⏻ openai  │  ⚙ openai/gpt-5.4·m  │  ◈ yolo\n") == "openai/gpt-5.4"
+
+
+def test_a_quoted_cancel_legend_is_not_a_running_grok_turn():
+    """Review, 2026-12-06: "Ctrl+c:cancel" anywhere in the pane sent Ctrl+C, and Ctrl+C at
+    an empty prompt quits Grok Build."""
+    from pathlib import Path
+    rest = (Path(__file__).parent / "fixtures" / "menus" / "grok-closed.txt").read_text()
+    quoted = "   The footer shows Ctrl+c:cancel while a turn runs.\n" + rest
+    assert detect.interrupt_key(quoted, "grok") is None
+    working = rest.rsplit("\n", 2)[0] + "\n  Ctrl+c:cancel  │  Shift+Tab:mode\n"
+    assert detect.interrupt_key(working, "grok") == "C-c"

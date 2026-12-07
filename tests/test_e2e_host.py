@@ -573,3 +573,80 @@ def test_a_prompt_is_typed_once_when_tmux_answers_late(host):
     finally:
         os.kill(server_pid, signal.SIGCONT)
         reader.stop(flush_timeout=0)
+
+
+# Claude Code with its transcript view open (ctrl+o): the input box is hidden and typed
+# text goes nowhere. The fake shows the view's footer until it reads ctrl+o (0x0f), then
+# echoes like the plain fake.
+TRANSCRIPT_VIEW_AGENT = r"""#!/usr/bin/env bash
+echo "fake claude ready"
+echo "  Showing detailed transcript · ctrl+o to toggle · ctrl+e to show all"
+stty raw -echo -iexten discard undef
+while IFS= read -rsn1 c; do
+  [ "$c" = $'\x0f' ] && break
+done
+stty sane
+clear
+echo "fake claude ready again"
+while IFS= read -r line; do
+  echo "you said: $line"
+done
+"""
+
+# An agent whose input never shows typed text (a view or menu that swallows keys).
+SWALLOWING_AGENT = r"""#!/usr/bin/env bash
+echo "fake claude ready"
+stty -echo
+while IFS= read -r line; do :; done
+"""
+
+
+def _start_with(host, script: str, ready: str):
+    settings, ident, key, project, relay_url = host
+    with open(shutil.which("claude"), "w") as f:
+        f.write(script)
+    sessions.start_session(settings, project, SESSION_ID, "claude")
+    session = tmux_session(SESSION_ID)
+    assert _poll_until(lambda: ready in tmux.visible_pane(session), timeout=15)
+    reader = RelayTransport(relay_url=relay_url, token=ident.token, computer_id=ident.computer_id,
+                            project_id="_test", sessions_dir=settings.sessions_dir, enc_key=key).start()
+    assert reader.wait_connected(10)
+    assert _poll_until(lambda: (reader.list_projects().get(SESSION_ID) or {}).get("status")
+                       in ("running", "idle"), timeout=30)
+    phone = _phone_connect(relay_url, reader.register_phone_token())
+    phone.send(json.dumps({"type": "subscribe", "project_id": SESSION_ID}))
+    return settings, key, session, reader, phone
+
+
+def test_a_prompt_sent_while_the_transcript_view_is_open_is_delivered(host):
+    """2026-12-06: two prompts from the Mac app showed as sent and never reached Claude
+    Code, whose transcript view (ctrl+o) was open. The view is closed, then the prompt typed."""
+    settings, key, session, reader, phone = _start_with(host, TRANSCRIPT_VIEW_AGENT, "Showing detailed transcript")
+    try:
+        cmd = make_command("hello through the view", key, source="phone")
+        phone.send(json.dumps({"type": "command", "project_id": SESSION_ID, "command": cmd}))
+        assert _poll_until(lambda: "you said: hello through the view" in tmux.visible_pane(session), timeout=30)
+        feed = settings.sessions_dir / f"{SESSION_ID}.jsonl"
+        assert _poll_until(lambda: feed.exists() and '"content": "hello through the view"' in feed.read_text(), timeout=30)
+        time.sleep(2)
+        local = feed.read_text()
+        assert local.count('"content": "hello through the view"') == 1
+        assert "did not reach" not in local
+        phone.close()
+    finally:
+        reader.stop(flush_timeout=0)
+
+
+def test_text_that_never_shows_in_the_input_is_reported_not_sent(host):
+    """The keys went somewhere the input box is not: the feed must not show the prompt as
+    sent, and the phone is told to send it again."""
+    settings, key, _session, reader, phone = _start_with(host, SWALLOWING_AGENT, "fake claude ready")
+    try:
+        cmd = make_command("lost in a view", key, source="phone")
+        phone.send(json.dumps({"type": "command", "project_id": SESSION_ID, "command": cmd}))
+        feed = settings.sessions_dir / f"{SESSION_ID}.jsonl"
+        assert _poll_until(lambda: feed.exists() and "did not reach" in feed.read_text(), timeout=60)
+        assert '"content": "lost in a view"' not in feed.read_text()
+        phone.close()
+    finally:
+        reader.stop(flush_timeout=0)

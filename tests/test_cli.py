@@ -252,15 +252,45 @@ def test_a_wrapper_without_its_helper_reaches_the_real_binary(shell, tmp_path):
     script = Path(cli.__file__).parent / "scripts" / "shell_integration.sh"
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    for name in ("claude", "codex", "gemini", "grok", "cursor-agent", "scoot"):
+    for name in ("claude", "codex", "gemini", "grok", "cursor-agent", "scoot", "agent"):
         (bindir / name).write_text(f'#!/bin/sh\necho "real {name} $*"\n')
         (bindir / name).chmod(0o755)
     run = (f'. "{script}"; unset -f _aaw_run _aaw_interactive; PATH="{bindir}:$PATH"; '
-           'claude a; codex b; gemini c; grok d; cursor-agent e; scoot f')
+           'claude a; codex b; gemini c; grok d; cursor-agent e; scoot f; agent; agent g')
     r = subprocess.run([shell, "-c", run], capture_output=True, text=True, timeout=20, check=False)
-    assert r.stdout.split("\n")[:6] == ["real claude a", "real codex b", "real gemini c", "real grok d",
-                                        "real cursor-agent e", "real scoot f"], r.stderr
+    assert r.stdout.split("\n")[:8] == ["real claude a", "real codex b", "real gemini c", "real grok d",
+                                        "real cursor-agent e", "real scoot f", "real agent ", "real agent g"], r.stderr
     assert "_aaw_run" not in r.stderr
+
+
+@pytest.mark.parametrize("shell", ["bash", "zsh"])
+def test_agent_is_bridged_as_the_program_it_really_is(shell, tmp_path):
+    """2026-12-06: a session started as `agent` was not bridged. Grok Build owns `agent`
+    now (a link to agent-host); the Cursor CLI and the old Grok CLI installed one too."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+    if not shutil.which(shell):
+        pytest.skip(f"{shell} is not installed")
+    script = Path(cli.__file__).parent / "scripts" / "shell_integration.sh"
+
+    def bridged_as(target_name: str, args: str = "") -> str:
+        root = tmp_path / target_name.replace("/", "_")
+        real = root / target_name
+        real.parent.mkdir(parents=True)
+        real.write_text('#!/bin/sh\necho "real $*"\n')
+        real.chmod(0o755)
+        bindir = root / "bin"
+        bindir.mkdir()
+        (bindir / "agent").symlink_to(real)
+        run = (f'. "{script}"; _aaw_run() {{ echo "bridged $1 $2"; }}; PATH="{bindir}:$PATH"; agent {args}')
+        r = subprocess.run([shell, "-c", run], capture_output=True, text=True, timeout=20, check=False)
+        return r.stdout.strip()
+
+    assert bridged_as(".grok/downloads/agent-host-2.0.13-macos-aarch64") == "bridged grok agent"
+    assert bridged_as(".local/share/cursor-agent/versions/1/cursor-agent") == "bridged cursor agent"
+    assert bridged_as("tools/agent") == "real"  # some other program: untouched
+    assert bridged_as(".grok/bin/agent-host", "login") == "real login"  # arguments: untouched
 
 
 def test_status_json_says_why_scoot_has_no_models(tmp_path, monkeypatch, capsys):
@@ -384,3 +414,35 @@ def test_auto_approve_reads_and_sets_the_session_field(tmp_path, monkeypatch, ca
     assert t.fields == [{"auto_approve": False}]
     assert cli.main(["auto-approve", "proj"]) == 0
     assert capsys.readouterr().out.strip().endswith("off")
+
+
+@pytest.mark.parametrize("shell", ["bash", "zsh"])
+def test_a_call_with_arguments_reaches_the_agent_with_them(shell, tmp_path):
+    """Review, 2026-12-06: `claude --model opus` was bridged, and `aaw start` dropped the
+    arguments, so the default model started. Only a bare call is bridged now."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+    if not shutil.which(shell):
+        pytest.skip(f"{shell} is not installed")
+    script = Path(cli.__file__).parent / "scripts" / "shell_integration.sh"
+    bindir, state = tmp_path / "bin", tmp_path / "state"
+    bindir.mkdir()
+    state.mkdir()
+    (state / "enabled").write_text("")
+    (bindir / "claude").write_text('#!/bin/sh\necho "real claude $*"\n')
+    calls = tmp_path / "aaw-calls"
+    (bindir / "aaw").write_text(f'#!/bin/sh\necho "aaw $*" >> "{calls}"\n')
+    (bindir / "tmux").write_text("#!/bin/sh\nexit 1\n")
+    for f in bindir.iterdir():
+        f.chmod(0o755)
+
+    def run(args: str) -> subprocess.CompletedProcess:
+        line = (f'. "{script}"; _aaw_interactive() {{ return 0; }}; unset TMUX; '
+                f'AAW_STATE_DIR="{state}"; PATH="{bindir}:$PATH"; claude {args}')
+        return subprocess.run([shell, "-c", line], capture_output=True, text=True, timeout=20, check=False)
+
+    r = run("--model opus")
+    assert r.stdout.strip() == "real claude --model opus" and not calls.exists()
+    run("")
+    assert "aaw start" in calls.read_text()  # a bare call is still bridged

@@ -28,8 +28,8 @@ from pathlib import Path
 from cryptography.exceptions import InvalidTag
 
 from aaw_core import encryption
-from aaw_core.config import Settings, load_settings
-from aaw_core.hooks.common import desktop_banner, read_key, set_mobile_mode
+from aaw_core.config import Settings, load_settings, make_private
+from aaw_core.hooks.common import NO_KEY_MESSAGE, desktop_banner, read_key, set_mobile_mode
 from aaw_core.host import fs, hooks_installer, mempressure, sessions
 from aaw_core.host.identity import load_identity
 from aaw_core.host.session_id import resolve
@@ -92,7 +92,11 @@ class Supervisor:
         warned = 0.0
         while self.running:
             ident = load_identity(self.settings)
-            if self.settings.relay_url and ident is not None:
+            if self.settings.relay_url and ident is not None and read_key(self.settings) is None:
+                if time.time() - warned > 60:
+                    self.log(NO_KEY_MESSAGE.format(path=self.settings.session_key_file))
+                    warned = time.time()
+            elif self.settings.relay_url and ident is not None:
                 self.computer_name = ident.computer_name
                 self.enc_key = read_key(self.settings)
                 self.transport = RelayTransport(
@@ -577,7 +581,7 @@ class Supervisor:
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
 
-        self.settings.state_dir.mkdir(parents=True, exist_ok=True)
+        make_private(self.settings.state_dir)
         hooks_installer.extend_path()  # a service's PATH lacks ~/.local/bin and friends
         self.settings.enabled_flag.write_text(str(int(time.time())))
         self.log(f"supervisor starting (state dir {self.settings.state_dir})")

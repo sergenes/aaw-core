@@ -18,6 +18,7 @@ from pathlib import Path
 
 from aaw_core.host.detect import (
     SESSION_ENDED_SENTINEL,
+    blocking_view_key,
     dialog_is_open,
     has_claude_history,
     has_scoot_history,
@@ -29,6 +30,12 @@ from aaw_core.host.detect import (
 _TMUX_BIN = shutil.which("tmux") or "tmux"
 SEND_ATTEMPTS = 5
 
+
+
+def sh_quote(text: str) -> str:
+    """Always in single quotes. shlex.quote leaves "=aaw-x" bare, and zsh reads a word
+    that starts with "=" as a command's path ("zsh: aaw-x not found", 2026-12-06)."""
+    return "'" + text.replace("'", "'\"'\"'") + "'"
 
 def tmux_run(args: list, **kwargs) -> subprocess.CompletedProcess:
     """Run one tmux command with exact-match session targets. close_fds=False plus an
@@ -231,6 +238,28 @@ def _text_landed(before: tuple[int, bool | None], after: tuple[int, bool | None]
     return after[0] > before[0] or (before[1] is True and after[1] is False)
 
 
+def _probe_in_input(session: str, probe: str) -> bool:
+    """The text shows in the bottom rows of the pane, where every agent draws its input.
+    The count in _text_landed misses it when the pane is full and the typed text pushed an
+    older copy of the same words off the top."""
+    if not probe:
+        return False
+    rows = [ln for ln in visible_pane(session).splitlines() if ln.strip()]
+    return any(probe in ln for ln in rows[-10:])
+
+
+def _landing_is_checkable(agent: str, probe: str, use_paste: bool, before: tuple[int, bool | None]) -> bool:
+    """Whether the pane can show that typed text reached the agent's input: the text has a
+    probe the pane would show, or Claude's input box was seen empty (a paste shows there
+    as a placeholder). Scoot hides its input line while it works, and other agents show a
+    paste as a placeholder of their own, so those cannot be checked."""
+    if agent == "scoot":
+        return False
+    if agent == "claude" and before[1] is True:
+        return True
+    return bool(probe) and not use_paste
+
+
 def send_text(text: str, session: str, agent: str = "claude") -> bool:
     """Type a message into the agent and submit it. True on success.
 
@@ -253,6 +282,13 @@ def send_text(text: str, session: str, agent: str = "claude") -> bool:
         except (OSError, subprocess.SubprocessError) as e:
             return False, f"{type(e).__name__}: {e}"
 
+    for _ in range(2):  # a view that swallows typed text: close it, then type
+        key = blocking_view_key(visible_pane(session), agent)
+        if not key:
+            break
+        print(f"[daemon] closing a view that hides the input ({key}) before typing", flush=True)
+        run(["send-keys", "-t", session, key])
+        time.sleep(0.5)
     if dialog_is_open(dialog_pane(session), agent):
         print("[daemon] not typing: a dialog is open in the pane", flush=True)
         return False
@@ -283,6 +319,18 @@ def send_text(text: str, session: str, agent: str = "claude") -> bool:
     if not typed:
         return False
     time.sleep(min(2.0, 0.2 + len(text) / 1000.0))  # let the TUI absorb the text before Enter
+    if _landing_is_checkable(agent, probe, use_paste, before):
+        landed = False
+        for _ in range(6):
+            if _text_landed(before, _input_state(session, agent, probe)) or _probe_in_input(session, probe):
+                landed = True
+                break
+            time.sleep(0.3)
+        if not landed:
+            # The keys went somewhere that is not the input (a view, a menu, a pager): Enter
+            # there could pick something, and the prompt is not in the agent. Say so.
+            print("[daemon] the text never showed in the agent's input; not pressing Enter", file=sys.stderr, flush=True)
+            return False
     for attempt in range(1, SEND_ATTEMPTS + 1):
         unsent = visible_pane(session)
         ok, err = run(["send-keys", "-t", session, "Enter"])
@@ -395,10 +443,14 @@ def restart_agent(session: str, project_dir, agent: str, project_id: str) -> boo
     print(f"[daemon] /restart: new session started ({agent_command(agent, project_dir)})", flush=True)
     if sys.platform == "darwin":  # best effort: show it in Terminal.app
         try:
-            subprocess.run(["osascript", "-e", f'tell application "Terminal" to do script "tmux attach -t ={session}"'],
+            # The session name goes in as an argument and is quoted by AppleScript itself,
+            # never pasted into the script's text (review, 2026-12-06).
+            subprocess.run(["osascript", "-e", "on run argv",
+                            "-e", 'tell application "Terminal" to do script "tmux attach -t " & quoted form of (item 1 of argv)',
+                            "-e", "end run", f"={session}"],
                            capture_output=True, timeout=5, check=False)
         except (OSError, subprocess.SubprocessError):
             pass
     else:
-        print(f"[daemon] /restart: attach with: tmux attach -t ={session}", flush=True)
+        print(f"[daemon] /restart: attach with: tmux attach -t {sh_quote('=' + session)}", flush=True)
     return True

@@ -4,10 +4,16 @@ Grok fires several Stop events per turn (one per tool step plus one at turn end)
 and a separate session_end event. The handler deduplicates by hashing the
 captured response and skipping the same content within 60 seconds.
 
-Primary source: ~/.grok/sessions/{cwd}/{session_id}/chat_history.jsonl, which Grok
-writes before firing the hook, so the full text is available without pane
-truncation (Grok Composer is an alternate-screen TUI: tmux capture-pane only sees
-the viewport). Fallback: the tmux pane.
+Sources, best first:
+1. The hook input's `last_assistant_message` (`lastAssistantMessage`), the turn's final
+   answer, which Grok sends with every stop (clipped at 32,768 characters).
+2. The transcript the hook input names (`transcript_path`). Grok Build, the program
+   that replaced the Grok CLI and the Cursor CLI in December 2026, writes it as
+   ~/.grok/agent-host/projects/{folder}/agent-transcripts/{session id}/{session id}.jsonl,
+   in Cursor's format.
+3. ~/.grok/sessions/{cwd}/{session_id}/chat_history.jsonl, which the Grok CLI writes
+   before firing the hook (Grok Build does not).
+4. The tmux pane (Grok is an alternate-screen TUI: capture-pane only sees the viewport).
 """
 
 from __future__ import annotations
@@ -16,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import time
 import urllib.parse
@@ -29,6 +36,12 @@ from aaw_core.hooks.common import hook_log, tmux_session
 _GROK_BLOCK = re.compile(r"[▀-▟]")
 _SPINNER_CHARS = set("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷")
 _BOX_CHARS = "─│╭╮╰╯├┤┬┴┼▶◀● "
+# Grok Build's header line, "/p/t/c/-/1/s/agenttest/t-grok": the folder it runs in, with
+# every parent but the last cut to one character. Seen 2026-12-06 as the "answer" in the
+# feed, when no history file was found and the pane was read.
+_GROK_BUILD_HEADER = re.compile(r"^(?:/[^/\s]){2,}(?:/[^/\s]+){0,2}/?$")
+# How Grok marks a free-text field it clipped: "… [+1234 chars]".
+_CLIPPED = re.compile(r"…\s*\[\+\d+ chars\]\s*$")
 
 
 def grok_clean(s: str) -> str:
@@ -50,6 +63,8 @@ def is_chrome(c: str) -> bool:
     if c.startswith(("\u2014", "\u2013", "✓", "⎿", "↳")):  # em dash / en dash: Grok's own separator lines
         return True
     if c.startswith("~/") or bool(re.match(r"^\d+K\s*/\s*\d+K", c)):  # header bar: path, context usage
+        return True
+    if _GROK_BUILD_HEADER.match(c):  # Grok Build's header: the folder, each parent cut to a letter
         return True
     lc = c.lower()
     return (
@@ -137,16 +152,119 @@ def session_dir(payload: dict) -> Path | None:
 
 def session_model(payload: dict) -> str:
     """The model this Grok session answers with: `current_model_id` in the session's own
-    summary.json, which follows a /model switch. Grok's hook input names no model. "" when
-    the summary is not written yet (a session that has not answered) or names none."""
+    summary.json (the Grok CLI), else Grok Build's agent-host store. Both follow a /model
+    switch. Grok's hook input names no model. "" when neither names one yet."""
     folder = session_dir(payload)
-    if folder is None:
+    model = None
+    if folder is not None:
+        try:
+            model = json.loads((folder / "summary.json").read_text(encoding="utf-8")).get("current_model_id")
+        except (OSError, ValueError, AttributeError):
+            model = None
+    if isinstance(model, str) and model.strip():
+        return model.strip()
+    # Grok Build keeps no summary.json. Its store is keyed by the id its transcript is named
+    # after; the hook's own session id is tried first and is the same id where checked.
+    transcript = str(payload.get("transcript_path") or "")
+    for sid in dict.fromkeys((session_id_of(payload), Path(transcript).stem if transcript else "")):
+        model = agent_host_model(sid)
+        if model:
+            return model
+    return ""
+
+
+def session_id_of(payload: dict) -> str:
+    """The session the hook fired in: the environment, the hook input, or the name of the
+    transcript (Grok Build names it after the session)."""
+    sid = os.environ.get("GROK_SESSION_ID") or payload.get("sessionId") or payload.get("session_id") or ""
+    if not sid:
+        transcript = str(payload.get("transcript_path") or "")
+        sid = Path(transcript).stem if transcript else ""
+    return str(sid)
+
+
+def _protobuf_first_string(blob: bytes) -> str:
+    """Field 1 of a protobuf message when it is a string ("\\n" <length> <bytes>), else ""."""
+    if len(blob) < 2 or blob[0] != 0x0A:
+        return ""
+    length, shift, i = 0, 0, 1
+    while i < len(blob):
+        byte = blob[i]
+        length |= (byte & 0x7F) << shift
+        i += 1
+        if not byte & 0x80:
+            break
+        shift += 7
+    raw = blob[i:i + length]
+    if len(raw) != length:
         return ""
     try:
-        model = json.loads((folder / "summary.json").read_text(encoding="utf-8")).get("current_model_id")
-    except (OSError, ValueError, AttributeError):
+        return raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
         return ""
-    return model.strip() if isinstance(model, str) else ""
+
+
+def agent_host_model(session_id: str) -> str:
+    """The model a Grok Build session runs on: ~/.grok/agent-host/data.sqlite, table
+    cursorDiskKV, key agentHostDaemon:requestedModel:{session id}, a protobuf message
+    whose first field is the model id ("grok-4.7"). It follows a /model switch. ""
+    when the store or the key is missing."""
+    if not session_id:
+        return ""
+    store = Path.home() / ".grok" / "agent-host" / "data.sqlite"
+    if not store.exists():
+        return ""
+    try:
+        conn = sqlite3.connect(f"file:{store}?mode=ro", uri=True, timeout=1)
+        try:
+            row = conn.execute("SELECT value FROM cursorDiskKV WHERE key = ?",
+                               (f"agentHostDaemon:requestedModel:{session_id}",)).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return ""
+    if not row or row[0] is None:
+        return ""
+    value = row[0] if isinstance(row[0], bytes) else str(row[0]).encode("utf-8", errors="replace")
+    return _protobuf_first_string(value)
+
+
+def response_from_payload(payload: dict) -> str:
+    """The turn's final answer as the hook input carries it, "" when there is none or Grok
+    clipped it (the transcript then has it whole)."""
+    text = payload.get("last_assistant_message") or payload.get("lastAssistantMessage") or ""
+    text = text.strip() if isinstance(text, str) else ""
+    return "" if _CLIPPED.search(text) else text
+
+
+def own_transcript(payload: dict) -> str:
+    """The transcript the hook input names, if it is one of Grok Build's (or the Cursor
+    CLI's) and belongs to this hook's session: a path elsewhere could put another
+    project's answer into this feed (review, 2026-12-06). "" otherwise."""
+    raw = payload.get("transcript_path")
+    if not isinstance(raw, str) or not raw.endswith(".jsonl"):
+        return ""
+    try:
+        path = Path(raw).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return ""
+    home = Path.home()
+    roots = [(home / ".grok" / "agent-host" / "projects").resolve(), (home / ".cursor" / "projects").resolve()]
+    if not any(path.is_relative_to(root) for root in roots) or path.parent.parent.name != "agent-transcripts":
+        return ""
+    # The hook input's own id (GROK_SESSION_ID can be in another format, see session_model).
+    sid = str(payload.get("session_id") or payload.get("sessionId") or "")
+    if sid and path.stem != sid and path.parent.name != sid:
+        return ""
+    return str(path)
+
+
+def response_from_transcript(payload: dict) -> str:
+    """The last answer in the transcript the hook input names (Grok Build's, in Cursor's
+    format)."""
+    from aaw_core.hooks.on_stop_cursor import response_from_transcript as from_transcript
+    path = own_transcript(payload)
+    return from_transcript(path).strip() if path else ""
 
 
 def response_from_chat_history(payload: dict, settings: Settings) -> str:
@@ -203,11 +321,14 @@ def run(payload: dict, settings: Settings, project: str) -> tuple[str, str, bool
     if hook_event == "session_end":
         return "", "", True, ""
 
-    raw = response_from_chat_history(payload, settings)
-    source = "chat_history"
+    hook_log(settings, "on_stop", f"grok stop input keys: {sorted(payload)}")
+    raw, source = response_from_payload(payload), "hook_input"
     if not raw:
-        raw = capture_response(tmux_session(project))
-        source = "pane_capture"
+        raw, source = response_from_transcript(payload), "transcript"
+    if not raw:
+        raw, source = response_from_chat_history(payload, settings), "chat_history"
+    if not raw:
+        raw, source = capture_response(tmux_session(project)), "pane_capture"
     if not raw:
         return "", "", False, ""
 
