@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -45,13 +46,27 @@ class AnsweringScreen(pyte.Screen):
             self.reply(data)
 
 
-# Queries pyte does not answer, with the answers tmux gives.
+# Queries pyte does not answer, with the answers a terminal like tmux gives.
 EXTRA_ANSWERS = {
+    "\x1b]10;?": "\x1b]10;rgb:ffff/ffff/ffff\x1b\\",  # foreground colour: light
     "\x1b]11;?": "\x1b]11;rgb:0000/0000/0000\x1b\\",  # background colour: dark
     "\x1b[?u": "\x1b[?0u",                              # kitty keyboard flags: none
     "\x1b[>q": "\x1bP>|tmux 3.5a\x1b\\",               # XTVERSION
     "\x1b[>0q": "\x1bP>|tmux 3.5a\x1b\\",
+    "\x1b[?996n": "\x1b[?997;1n",                        # colour scheme: dark
+    "\x1b[14t": "\x1b[4;800;1200t",                      # window size in pixels
+    "\x1b[16t": "\x1b[6;20;10t",                         # cell size in pixels
+    "\x1b[18t": "\x1b[8;40;120t",                        # text area in cells
 }
+_DECRQM = re.compile(r"\x1b\[(\??)(\d+)\$p")                # is mode N set?
+_PALETTE = re.compile(r"\x1b\]4;(\d+);\?(?:\x1b\\|\x07)")    # palette colour N
+
+
+def answers(data: str) -> list[str]:
+    out = [a for q, a in EXTRA_ANSWERS.items() if q in data]
+    out += [f"\x1b[{m.group(1)}{m.group(2)};2$y" for m in _DECRQM.finditer(data)]  # 2: reset
+    out += [f"\x1b]4;{m.group(1)};rgb:8080/8080/8080\x1b\\" for m in _PALETTE.finditer(data)]
+    return out
 
 
 class Term:
@@ -81,9 +96,8 @@ class Term:
                 with self.lock:
                     self.raw.append(data)
                     self.stream.feed(data)
-                for query, answer in EXTRA_ANSWERS.items():
-                    if query in data:
-                        self.proc.write(answer)
+                for answer in answers(data):
+                    self.proc.write(answer)
 
     def lines(self) -> list[str]:
         with self.lock:
@@ -175,7 +189,7 @@ def probe_agent(name: str, argv: list[str]) -> dict:
         term.proc.terminate(force=True)
         time.sleep(1)
     report["alive_after_terminate"] = term.proc.isalive()
-    tree = subprocess.run(["tasklist", "/FI", f"PID eq {report['pid']}"], capture_output=True, text=True).stdout
+    tree = subprocess.run(["tasklist", "/FI", f"PID eq {report['pid']}"], capture_output=True, text=True, check=False).stdout
     report["pid_in_tasklist_after"] = str(report["pid"]) in tree
     report["raw_bytes"] = sum(len(r) for r in term.raw)
     (OUT / f"{name}-raw.txt").write_text("".join(term.raw), encoding="utf-8", errors="replace")
@@ -198,10 +212,10 @@ def probe_survival() -> dict:
     pidfile = Path("holder.pid").resolve()
     script = Path("holder.py").resolve()
     script.write_text(HOLDER, encoding="utf-8")
-    subprocess.run([sys.executable, str(script), str(pidfile)], timeout=60)
+    subprocess.run([sys.executable, str(script), str(pidfile)], timeout=60, check=False)
     pid = pidfile.read_text().strip()
     time.sleep(2)
-    out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}"], capture_output=True, text=True).stdout
+    out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}"], capture_output=True, text=True, check=False).stdout
     alive = pid in out
     print(f"\n===== survival: child pid {pid} alive after its console's owner exited: {alive}\n{out}")
     return {"child_alive_after_owner_exit": alive}
