@@ -62,6 +62,21 @@ def log(msg: str, *, err: bool = False) -> None:
     print(f"[daemon] {msg}", file=sys.stderr if err else sys.stdout, flush=True)
 
 
+def trust_answer_keys(pane: str, agent: str, dialog_hash: str | None, answer: str) -> list[str]:
+    """The keys for a phone's answer to a trust dialog, from the dialog as the screen shows
+    it now: the keys worked out when the card went out moved from where the cursor was then,
+    so a cursor moved on the Mac meanwhile chose another row, "Trust parent folder" for
+    "Trust folder" (review, 2026-12-06). [] when the dialog is gone or is another one. An
+    answer that is no option chooses the last, the safe "no"."""
+    trust = detect.detect_trust_dialog(pane, agent)
+    if not trust or trust["hash"] != dialog_hash:
+        return []
+    keys = trust["keys"].get(answer)
+    if keys is None:
+        keys = list(trust["keys"].values())[-1]
+    return keys
+
+
 def retire_card(transport: RelayTransport, question_id: str | None) -> None:
     """The card this daemon posted is over: clear it, unless a newer card (a hook's) took
     its place meanwhile; clearing that one too left the agent waiting with no card on the
@@ -195,26 +210,29 @@ def report_undelivered(transport: RelayTransport) -> None:
 PENDING_SENDER = ("pending_from", "pending_from_label_enc", "pending_from_platform")
 
 
-def flush_pending_message(transport: RelayTransport, session: str, agent: str) -> None:
+def flush_pending_message(transport: RelayTransport, session: str, agent: str) -> bool:
     """Send a message queued while a dialog was open (opportunistic takeover). Called
-    after every answer path; a failed send leaves it queued for the next flush point."""
+    after every answer path; a failed send leaves it queued for the next flush point.
+    True when a queued message was typed."""
     try:
         doc = project_doc(transport)
         # Fail-soft: a daemon before 0.1.16 queued it in the clear.
         queued = transport.decrypt_field(doc.get("pending_message", "") or "")
         if not queued:
-            return
+            return False
         time.sleep(0.3)  # let the prompt clear from the pane
         # With the id of the command that carried it (0.1.18): the echo then names its
         # prompt like any other, for the phone's row and for whose turn this is.
         if not forward_text(transport, session, agent, queued, command_id=doc.get("pending_command_id") or None,
                             sender=transport.sender_of(doc, "pending_from")):
             log(f"pending message not delivered, keeping it queued: {queued[:50]}", err=True)
-            return
+            return False
         transport.update_project(pending_message="", pending_command_id="", **dict.fromkeys(PENDING_SENDER, ""))
         log(f"flushed the pending message: {queued[:50]}")
+        return True
     except Exception as e:  # noqa: BLE001
         log(f"pending message flush failed: {e}", err=True)
+        return False
 
 
 # How long a delivered prompt is watched for a refusal. A refusal renders within a
@@ -649,7 +667,19 @@ def claude_session_status(pid: int) -> dict | None:
 # ── the session loop ────────────────────────────────────────────────────────
 
 
-def run_session(settings: Settings, project_dir: Path, agent: str = "claude", project_id: str | None = None) -> int:
+def start_status(new_agent: bool, stored: str | None) -> str:
+    """The status a daemon writes as it starts. An agent that was just started waits for
+    its first prompt: idle (before 0.1.33 it read "running", so a new Codex or Scoot
+    session showed "Working" until its first answer, 2026-12-05). A daemon that reconnects
+    to an agent already running (a service restart) keeps an idle session idle; anything
+    else it cannot know, so it reads running until the agent's next hook or answer."""
+    if new_agent or stored == "idle":
+        return "idle"
+    return "running"
+
+
+def run_session(settings: Settings, project_dir: Path, agent: str = "claude", project_id: str | None = None,
+                new_agent: bool = False) -> int:
     if not settings.enabled_flag.exists():
         return 0  # the host is off; skip silently
     project_id = project_id or project_dir.name
@@ -674,8 +704,10 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
     # A changed agent on the same folder counts as a new session.
     is_reconnect = tmux.has_session(session)
     agent_changed = False
+    stored: dict = {}
     if is_reconnect:
-        stored_agent = project_doc(transport).get("agent", agent)
+        stored = project_doc(transport)
+        stored_agent = stored.get("agent", agent)
         if stored_agent != agent:
             is_reconnect = False
             agent_changed = True
@@ -698,7 +730,8 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
             if agent_changed and agent in ("cursor", "gemini"):
                 transport.update_project(model="")
         transport.init_local_log(is_reconnect)
-        transport.set_project_status("running", pending_question_id="" if not is_reconnect else None)
+        status = start_status(new_agent or not is_reconnect, stored.get("status"))
+        transport.set_project_status(status, pending_question_id="" if not is_reconnect else None)
         transport.update_computer(status="running", daemon_version=__version__)
         transport.update_project(project_path=transport.encrypt_field(str(project_dir)), agent=agent)
     except Exception as e:  # noqa: BLE001
@@ -719,7 +752,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
     perm_arrows = False  # another agent's menu: answered by walking the cursor
     perm_answer_text = ""  # a list answered by typing a command ("/model {}", scoot)
     scoot_model_seen = ""  # the model scoot's status bar showed last
-    # Claude's "trust this folder" dialog (first open of a folder)
+    # The agent's "trust this folder" dialog (first open of a folder: Claude, Gemini, Grok)
     trust_question_id: str | None = None
     trust_hash: str | None = None
     # Claude's dialog for the MCP servers a repository's .mcp.json declares
@@ -883,23 +916,32 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                 if agent == "scoot":
                     scoot_model_seen = watch_scoot(transport, pane, turn_watch, scoot_model_seen)
 
-                # ── Claude Code "trust this folder" dialog ─────────────────
-                trust = detect.detect_claude_trust_dialog(pane) if agent == "claude" else None
+                # ── the agent's "trust this folder" dialog ─────────────────
+                trust = detect.detect_trust_dialog(pane, agent)
                 if trust and trust["hash"] != trust_hash:
                     trust_hash = trust["hash"]
                     if is_mobile_mode(settings):
                         trust_question_id = send_question(trust["question"], trust["options"], "permission",
-                                                          "Claude Code trust dialog")
+                                                          f"{agent} trust dialog")
                         log(f"trust dialog sent to the phone ({trust_question_id[:8]})")
                     else:
                         trust_question_id = None
                         log("trust dialog detected (desktop mode; not forwarding)")
-                elif not trust and trust_hash:
+                elif not trust and trust_hash and (agent != "gemini" or detect.gemini_input_ready(pane)):
+                    # Gone, and for Gemini (which restarts after a folder is trusted) back at
+                    # its input box: a held prompt typed during the restart would be lost.
                     if trust_question_id:
-                        retire_card(transport, trust_question_id)
                         log("trust dialog gone (answered on the desktop)")
+                    own_card = trust_question_id
                     trust_question_id, trust_hash = None, None
-                    flush_pending_message(transport, session, agent)
+                    flushed = flush_pending_message(transport, session, agent)
+                    # Its own card only, and only while it is the one waiting: with none
+                    # sent, or a newer one posted meanwhile, a hook's card may be waiting
+                    # (review, 2026-12-06).
+                    waiting = project_doc(transport).get("pending_question_id") if own_card else None
+                    clear = bool(own_card) and (not waiting or waiting == own_card)
+                    transport.set_project_status("running" if flushed else "idle",
+                                                 pending_question_id="" if clear else None)
 
                 # ── Claude Code dialog for a repository's MCP servers ──────
                 mcp = detect.detect_claude_mcp_dialog(pane) if agent == "claude" else None
@@ -1193,15 +1235,15 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
             if trust_question_id:
                 answer = transport.poll_perm_answer_once(trust_question_id)
                 if answer is not None:
-                    if answer.lower().startswith("yes"):
-                        tmux.send_keys(session, "Down")  # "No, exit" is preselected; move to "Yes"
+                    keys = trust_answer_keys(tmux.visible_pane(session), agent, trust_hash, answer)
+                    for key in keys:
+                        tmux.send_keys(session, key)
                         time.sleep(0.2)
-                    tmux.send_keys(session, "Enter")
                     transport.set_project_status("running", pending_question_id="")
                     set_mobile_mode(settings)
-                    log(f"phone answered the trust dialog {answer!r}")
-                    trust_question_id = None  # trust_hash stays until the dialog is gone
-                    flush_pending_message(transport, session, agent)
+                    log(f"phone answered the trust dialog {answer!r}: sent {' '.join(keys)!r}")
+                    # trust_hash stays until the dialog is gone; the held prompt is typed then.
+                    trust_question_id = None
 
             if mcp_question_id:
                 answer = transport.poll_perm_answer_once(mcp_question_id)
@@ -1323,12 +1365,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--agent", metavar="NAME", default="claude", help="claude, codex, gemini, grok, cursor, or scoot")
     p.add_argument("--app", action="store_true",
                    help="an app session: run the agent as a child process, with no terminal (appdaemon.py)")
+    p.add_argument("--new-agent", action="store_true",
+                   help="the agent was started just now (aaw start), so it waits for its first prompt")
     a = p.parse_args(argv)
     project_dir = Path(a.project_dir).resolve()
     if a.app:
         from aaw_core.appdaemon import run_app_session
         return run_app_session(load_settings(), project_dir, a.agent, a.project_id or project_dir.name)
-    return run_session(load_settings(), project_dir, agent=a.agent, project_id=a.project_id)
+    return run_session(load_settings(), project_dir, agent=a.agent, project_id=a.project_id, new_agent=a.new_agent)
 
 
 if __name__ == "__main__":

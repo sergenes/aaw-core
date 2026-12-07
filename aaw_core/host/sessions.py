@@ -228,9 +228,11 @@ def _rotate_log(path: Path) -> None:
         pass
 
 
-def start_daemon(settings: Settings, project_dir: Path, project: str, agent: str) -> list[str]:
+def start_daemon(settings: Settings, project_dir: Path, project: str, agent: str,
+                 new_agent: bool = False) -> list[str]:
     """Kill any daemon for this id (pid file, then any process with the id on its command
-    line) and start a fresh one. Returns the log lines."""
+    line) and start a fresh one. Returns the log lines. ``new_agent``: the agent's tmux
+    session was created just now, so the session starts idle."""
     out = [f"starting daemon for {project}"]
     settings.run_dir.mkdir(parents=True, exist_ok=True)
     settings.logs_dir.mkdir(parents=True, exist_ok=True)
@@ -249,6 +251,8 @@ def start_daemon(settings: Settings, project_dir: Path, project: str, agent: str
            "--project-id", project, "--agent", agent]
     if appsessions.exists(settings, project):
         cmd.append("--app")  # after --agent: daemons are found by "--project-id <id> --agent"
+    if new_agent:
+        cmd.append("--new-agent")
     with log_file.open("ab") as log:
         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                 start_new_session=True, close_fds=True)
@@ -417,7 +421,7 @@ def start_session(settings: Settings, project_dir: Path, project: str, agent: st
                    f" in {project_dir}")
         # A new agent process knows nothing yet: it is told about the other sessions again.
         (settings.state_dir / "peer" / "told" / f"{project}.json").unlink(missing_ok=True)
-    out += start_daemon(settings, project_dir, project, agent)
+    out += start_daemon(settings, project_dir, project, agent, new_agent=not exists)
     out += ["", f"session ready: {project}", f"  tmux session : {session}",
             f"  attach with  : {attach_command(project)}", f"  stop with    : aaw stop {project}"]
     return out

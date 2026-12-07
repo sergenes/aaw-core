@@ -478,7 +478,98 @@ def detect_claude_trust_dialog(pane: str) -> dict | None:
     where = f" {folder}" if folder else ""
     question = f"Claude Code asks whether to trust this folder before it reads, edits and runs files there:{where}"
     return {"question": question, "options": [TRUST_YES, TRUST_NO], "folder": folder,
-            "hash": hashlib.sha1(f"trust:{folder}".encode()).hexdigest()}
+            "hash": hashlib.sha1(f"trust:{folder}".encode()).hexdigest(),
+            # "No, exit" is preselected: Down moves to "Yes".
+            "keys": {TRUST_YES: ["Down", "Enter"], TRUST_NO: ["Enter"]}}
+
+
+GEMINI_TRUST_QUESTION = "Do you trust the files in this folder?"
+_GEMINI_TRUST_ROW = re.compile(r"^(?P<cursor>●\s*)?(?P<n>\d)\.\s+(?P<text>.+?)$")
+
+
+def detect_gemini_trust_dialog(pane: str) -> dict | None:
+    """Gemini CLI's question on the first open of a folder: a numbered menu in a box
+    (Trust folder, Trust parent folder, Don't trust), ● on the selected row, arrow keys
+    and Enter. A prompt typed into it is lost, and Gemini restarts once a folder is
+    trusted (seen with 0.72.0, 2026-12-05). Returns the same shape as the Claude one."""
+    pane = _after_gemini_restart(pane)
+    if GEMINI_TRUST_QUESTION not in pane:
+        return None
+    rows, selected = [], 0
+    for ln in pane.split("\n"):
+        m = _GEMINI_TRUST_ROW.match(ln.strip().strip("│").strip())
+        if m and int(m.group("n")) == len(rows) + 1:
+            if m.group("cursor"):
+                selected = len(rows)
+            rows.append(m.group("text").strip())
+    if len(rows) < 2:
+        return None
+    folder = ""
+    m = re.match(r"^Trust folder \((.+)\)$", rows[0])
+    if m:
+        folder = m.group(1)
+    where = f": {folder}" if folder else ""
+    question = ("Gemini asks whether to trust the files in this folder"
+                f"{where}. A trusted folder's own commands, hooks, MCP servers and settings load and can run code.")
+    keys = {}
+    for i, row in enumerate(rows):
+        move = "Down" if i > selected else "Up"
+        keys[row] = [move] * abs(i - selected) + ["Enter"]
+    return {"question": question, "options": rows, "folder": folder,
+            "hash": hashlib.sha1(f"trust:gemini:{'|'.join(rows)}".encode()).hexdigest(), "keys": keys}
+
+
+GROK_TRUST_QUESTION = "Do you trust the contents of this directory?"
+GROK_TRUST_YES = "Yes, proceed"
+GROK_TRUST_NO = "No, quit"
+
+
+def detect_grok_trust_dialog(pane: str) -> dict | None:
+    """Grok Build's question on the first open of a folder: "Yes, proceed" (key y) or
+    "No, quit" (key n). Any y or n in a typed prompt answers it ("say hi" said yes,
+    2026-12-05). Returns the same shape as the Claude one."""
+    if GROK_TRUST_QUESTION not in pane or GROK_TRUST_YES not in pane:
+        return None
+    lines = [ln.strip() for ln in pane.split("\n")]
+    folder = ""
+    for i, ln in enumerate(lines):
+        if ln == GROK_TRUST_QUESTION and i + 1 < len(lines):
+            folder = lines[i + 1]
+            break
+    where = f": {folder}" if folder else ""
+    question = f"Grok asks whether to trust this folder before it runs or changes anything in it{where}"
+    return {"question": question, "options": [GROK_TRUST_YES, GROK_TRUST_NO], "folder": folder,
+            "hash": hashlib.sha1(f"trust:grok:{folder}".encode()).hexdigest(),
+            "keys": {GROK_TRUST_YES: ["y"], GROK_TRUST_NO: ["n"]}}
+
+
+def detect_trust_dialog(pane: str, agent: str) -> dict | None:
+    """The agent's own "trust this folder" question, for the agents that ask one (Codex
+    and Cursor are started trusting; scoot does not ask). {question, options, folder,
+    hash, keys}: ``keys`` maps each option to the keys that choose it."""
+    if agent == "claude":
+        return detect_claude_trust_dialog(pane)
+    if agent == "gemini":
+        return detect_gemini_trust_dialog(pane)
+    if agent == "grok":
+        return detect_grok_trust_dialog(pane)
+    return None
+
+
+GEMINI_RESTARTING = "is restarting to apply the trust changes"
+
+
+def _after_gemini_restart(pane: str) -> str:
+    """The part of the pane after Gemini's last restart: the answered trust question
+    stays above it in the scrollback the daemon reads."""
+    at = pane.rfind(GEMINI_RESTARTING)
+    return pane if at < 0 else pane[at + len(GEMINI_RESTARTING):]
+
+
+def gemini_input_ready(pane: str) -> bool:
+    """Gemini's input box is on screen with no trust question since its last restart."""
+    rest = _after_gemini_restart(pane)
+    return "Type your message" in rest and GEMINI_TRUST_QUESTION not in rest
 
 
 MCP_ENABLE_ALL = "Enable all"
@@ -929,7 +1020,8 @@ def dialog_is_open(pane: str, agent: str) -> bool:
         detect_permission_prompt(pane)
         or detect_ask_user_question(pane)
         or detect_multiselect_prompt(pane)
-        or (agent == "claude" and (detect_claude_trust_dialog(pane) or detect_claude_mcp_dialog(pane)))
+        or detect_trust_dialog(pane, agent)
+        or (agent == "claude" and detect_claude_mcp_dialog(pane))
         or (agent == "cursor" and detect_cursor_native_prompt(pane))
         or (agent == "codex" and detect_codex_update_dialog(pane))
     )
