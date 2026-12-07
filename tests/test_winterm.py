@@ -6,6 +6,8 @@ the daemon does on Windows."""
 from __future__ import annotations
 
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,6 +21,8 @@ pyte = pytest.importorskip("pyte")
 from aaw_core.host import tmux
 from aaw_core.host.detect import SESSION_ENDED_SENTINEL, session_ended
 from aaw_core.host.winterm import cli, keys, screen
+
+PASTED = re.compile(r"you said: (<paste>)?pasted words(</paste>)?")
 
 FAKE_AGENT = r'''
 import sys
@@ -104,8 +108,12 @@ def term(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[1]
     monkeypatch.setenv("PYTHONPATH", f"{root}{os.pathsep}{os.environ.get('PYTHONPATH', '')}")
     if sys.platform == "win32":
-        shim = tmp_path / "aaw-term.cmd"
-        shim.write_text(f'@"{sys.executable}" -m aaw_core.host.winterm %*\r\n', encoding="utf-8")
+        # The console script pip installs, as the engine runs it. Not a .cmd wrapper: cmd.exe
+        # would read the "|" in a -F format as a pipe.
+        exe = shutil.which("aaw-term")
+        if not exe:
+            pytest.skip("aaw-term is not installed (pip install -e .)")
+        shim = Path(exe)
     else:
         shim = tmp_path / "aaw-term"
         shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" -m aaw_core.host.winterm "$@"\n', encoding="utf-8")
@@ -115,8 +123,6 @@ def term(tmp_path, monkeypatch):
     agent.write_text(FAKE_AGENT, encoding="utf-8")
     yield f'"{sys.executable}" "{agent}"' if sys.platform == "win32" else f"{sys.executable} {agent}"
     tmux.tmux_run(["kill-server"], capture_output=True)
-    import shutil
-
     shutil.rmtree(base, ignore_errors=True)
 
 
@@ -163,7 +169,9 @@ def test_a_session_runs_reads_types_and_ends(term, tmp_path):
     assert run("load-buffer", "-b", "b1", "-", input="pasted words").returncode == 0
     assert run("paste-buffer", "-p", "-d", "-b", "b1", "-t", "aaw-t").returncode == 0
     assert tmux.send_keys("aaw-t", "Enter")
-    assert wait_for(lambda: "you said: <paste>pasted words</paste>" in tmux.visible_pane("aaw-t"))
+    # (Windows' console takes the brackets off before a line-reading program sees them;
+    # agents that read raw input, as Claude Code does, get them.)
+    assert wait_for(lambda: PASTED.search(tmux.visible_pane("aaw-t")))
 
     # resize, and back to the size it was set to
     run("resize-window", "-t", "aaw-t", "-x", "120", "-y", "40")
@@ -196,7 +204,7 @@ def test_the_engine_starts_and_drives_a_session(term, tmp_path, monkeypatch):
     assert tmux.send_text("hello from the phone", "aaw-e", agent="codex")
     assert wait_for(lambda: "you said: hello from the phone" in tmux.visible_pane("aaw-e"))
     assert tmux.send_text("two\nlines", "aaw-e", agent="codex")
-    assert wait_for(lambda: "you said: <paste>two" in tmux.pane("aaw-e"))
+    assert wait_for(lambda: re.search(r"you said: (<paste>)?two", tmux.pane("aaw-e")))
     assert run("kill-session", "-t", "aaw-e").returncode == 0
     assert not tmux.has_session("aaw-e")
 
