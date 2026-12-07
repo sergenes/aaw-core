@@ -45,6 +45,16 @@ class AnsweringScreen(pyte.Screen):
         if self.reply:
             self.reply(data)
 
+    # pyte raises TypeError on private forms it does not know (Copilot's `ESC[?996n`,
+    # Gemini's `ESC[>4;?m`), which killed the reader thread and froze the screen.
+    def report_device_status(self, mode: int, **kwargs) -> None:
+        if not kwargs.get("private"):
+            super().report_device_status(mode)
+
+    def select_graphic_rendition(self, *attrs, **kwargs) -> None:
+        if not kwargs.get("private"):
+            super().select_graphic_rendition(*attrs)
+
 
 # Queries pyte does not answer, with the answers a terminal like tmux gives.
 EXTRA_ANSWERS = {
@@ -95,7 +105,10 @@ class Term:
             if data:
                 with self.lock:
                     self.raw.append(data)
-                    self.stream.feed(data)
+                    try:
+                        self.stream.feed(data)
+                    except Exception as e:  # noqa: BLE001 - one bad sequence must not stop the reader
+                        self.raw.append(f"<feed error {e!r}>")
                 for answer in answers(data):
                     self.proc.write(answer)
 
