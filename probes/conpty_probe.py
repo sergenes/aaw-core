@@ -32,16 +32,32 @@ def _agent_env() -> dict:
     return env
 
 
+class AnsweringScreen(pyte.Screen):
+    """A real terminal answers queries (cursor position, device attributes): tmux does.
+    Gemini CLI waits for those answers before it draws anything."""
+
+    reply = None
+
+    def write_process_input(self, data: str) -> None:
+        if self.reply:
+            self.reply(data)
+
+
+OSC_BG_QUERY = "\x1b]11;?"
+OSC_BG_ANSWER = "\x1b]11;rgb:0000/0000/0000\x1b\\"
+
+
 class Term:
     """One agent in a pseudo-console, with a rendered screen."""
 
     def __init__(self, argv: list[str], cwd: str):
-        self.screen = pyte.Screen(COLS, ROWS)
+        self.screen = AnsweringScreen(COLS, ROWS)
         self.stream = pyte.Stream(self.screen)
         self.raw = []
         self.lock = threading.Lock()
         self.proc = PtyProcess.spawn(argv, cwd=cwd, dimensions=(ROWS, COLS),
                                      env=_agent_env())
+        self.screen.reply = self.proc.write
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
 
@@ -58,6 +74,8 @@ class Term:
                 with self.lock:
                     self.raw.append(data)
                     self.stream.feed(data)
+                if OSC_BG_QUERY in data:  # pyte has no OSC 11: answer "a dark background"
+                    self.proc.write(OSC_BG_ANSWER)
 
     def lines(self) -> list[str]:
         with self.lock:
@@ -67,7 +85,8 @@ class Term:
         return "\n".join(self.lines()).rstrip()
 
     def type(self, s: str):
-        self.proc.write(s)
+        if self.proc.isalive():
+            self.proc.write(s)
 
     def resize(self, rows: int, cols: int):
         self.proc.setwinsize(rows, cols)
