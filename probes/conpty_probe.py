@@ -25,10 +25,12 @@ OUT.mkdir(exist_ok=True)
 KEYS = {"down": "\x1b[B", "up": "\x1b[A", "enter": "\r", "esc": "\x1b", "ctrl_c": "\x03"}
 
 
-def _agent_env() -> dict:
+def _agent_env(name: str = "") -> dict:
     """The runner's environment without the CI markers: an agent may skip its TUI in CI."""
     env = {k: v for k, v in os.environ.items() if k not in ("CI", "GITHUB_ACTIONS")}
     env["TERM"] = "xterm-256color"
+    if name == "gemini-norelaunch":
+        env["GEMINI_CLI_NO_RELAUNCH"] = "true"  # Gemini restarts itself in a child by default
     return env
 
 
@@ -50,13 +52,13 @@ OSC_BG_ANSWER = "\x1b]11;rgb:0000/0000/0000\x1b\\"
 class Term:
     """One agent in a pseudo-console, with a rendered screen."""
 
-    def __init__(self, argv: list[str], cwd: str):
+    def __init__(self, argv: list[str], cwd: str, name: str = ""):
         self.screen = AnsweringScreen(COLS, ROWS)
         self.stream = pyte.Stream(self.screen)
         self.raw = []
         self.lock = threading.Lock()
         self.proc = PtyProcess.spawn(argv, cwd=cwd, dimensions=(ROWS, COLS),
-                                     env=_agent_env())
+                                     env=_agent_env(name))
         self.screen.reply = self.proc.write
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
@@ -132,7 +134,7 @@ def probe_agent(name: str, argv: list[str]) -> dict:
     work = Path("work-" + name).resolve()
     work.mkdir(exist_ok=True)
     t0 = time.time()
-    term = Term(argv, str(work))
+    term = Term(argv, str(work), name)
     report["pid"] = term.proc.pid
     report["first_output"] = term.wait_for(lambda s: s.strip() != "", 60)
     report["first_output_s"] = round(time.time() - t0, 1)
@@ -204,6 +206,7 @@ def main() -> int:
         "claude": ["claude"],
         "codex": ["codex"],
         "gemini": ["gemini"],
+        "gemini-norelaunch": ["gemini"],
         "python-repl": [sys.executable, "-q"],
     }
     only = sys.argv[1:] or list(agents)

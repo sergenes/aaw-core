@@ -7,6 +7,10 @@ on:
     branches: [ci/windows-probe]
     paths: [probes/**, .github/workflows/conpty-probe.yml]
   workflow_dispatch:
+    inputs:
+      agents:
+        description: agents to probe (empty = all)
+        default: ""
 
 permissions:
   contents: read
@@ -33,7 +37,7 @@ jobs:
         env:
           PYTHONUTF8: "1"
           PYTHONIOENCODING: utf-8
-        run: python probes/conpty_probe.py
+        run: python probes/conpty_probe.py ${{ inputs.agents }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
