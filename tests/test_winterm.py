@@ -55,6 +55,13 @@ def test_arguments_parse_as_tmux_does():
     assert cli._target("=aaw-ideas:") == "aaw-ideas" and cli._target("aaw-ideas") == "aaw-ideas"
 
 
+def test_windows_command_lines_split_without_their_quotes(monkeypatch):
+    monkeypatch.setattr(cli.registry, "WINDOWS", True)
+    line = r'"C:\Program Files\Py\python.exe" "C:\Temp\fake agent.py" --continue'
+    assert cli.split_command(line) == [r"C:\Program Files\Py\python.exe", r"C:\Temp\fake agent.py", "--continue"]
+    assert cli.split_command("claude --continue") == ["claude", "--continue"]
+
+
 def test_formats_expand_like_tmux():
     info = {"name": "aaw-x", "attached": 0, "cwd": "/p", "pid": 7, "cols": 120, "rows": 40, "agent_alive": True}
     assert cli._expand("#{session_name}|#{session_attached}|#{pane_current_path}", info) == "aaw-x|0|/p"

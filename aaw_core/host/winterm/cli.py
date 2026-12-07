@@ -130,7 +130,7 @@ def new_session(args: list[str]) -> int:
     env.pop("TMUX", None)
     command = " ".join(rest).strip()
     if command:
-        argv = shlex.split(command, posix=not registry.WINDOWS)
+        argv = split_command(command)
     else:
         argv = [os.environ.get("COMSPEC", "cmd.exe")] if registry.WINDOWS else [os.environ.get("SHELL", "/bin/sh")]
     spec = {"name": name, "cwd": str(cwd), "env": env, "session_env": session_env, "argv": argv,
@@ -140,14 +140,28 @@ def new_session(args: list[str]) -> int:
     if not registry.WINDOWS:
         spec_path.chmod(0o600)
     _spawn_host(spec_path)
-    end = time.monotonic() + 10
+    end = time.monotonic() + 8  # inside the 10 s create_session gives the whole command
     while time.monotonic() < end:
         if registry.request(name, "info"):
             return 0
         time.sleep(0.05)
     spec_path.unlink(missing_ok=True)
     print(f"aaw-term: the host for {name} did not start", file=sys.stderr)
+    try:
+        log = (registry.base_dir() / "host.log").read_text(encoding="utf-8", errors="replace")
+        print("\n".join(log.splitlines()[-15:]), file=sys.stderr)
+    except OSError:
+        pass
     return 1
+
+
+def split_command(command: str) -> list[str]:
+    """The words of a command line. Windows paths keep their backslashes there, and the
+    quotes around a path with spaces come off ("C:\\Program Files\\x.exe" is one word)."""
+    if not registry.WINDOWS:
+        return shlex.split(command)
+    words = shlex.split(command, posix=False)
+    return [w[1:-1] if len(w) >= 2 and w[0] == w[-1] == '"' else w for w in words]
 
 
 def _spawn_host(spec_path: Path) -> None:
