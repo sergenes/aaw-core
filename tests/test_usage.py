@@ -48,7 +48,7 @@ def test_gemini_counts_the_users_messages_in_its_compact_json(home):
             {"$set": {"lastUpdated": now}},
             {"id": "2", "type": "user", "content": [{"text": "Reply with just the word HI."}]},
             {"id": "3", "type": "gemini", "content": "HI"}]
-    (chats / "session-1.jsonl").write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
+    (chats / "session-1.jsonl").write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows), encoding="utf-8")
     report = _report("gemini", home / "w" / "proj")
     assert "Today: 1 message\n" in report and "1 message · 1 session" in report
 
@@ -60,7 +60,7 @@ def test_scoot_reports_its_own_sessions_and_tokens(home):
                "model": "ollama/qwen2.5:latest", "usage_by_model": {"ollama/qwen2.5:latest":
                                                                     {"prompt": 2369, "completion": 3, "calls": 1}},
                "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]}
-    (state / "a.json").write_text(json.dumps(session))
+    (state / "a.json").write_text(json.dumps(session), encoding="utf-8")
     report = _report("scoot", Path("/w/proj"))
     assert report.startswith("📊 scoot Usage") and "Project (proj):" in report
     assert "ollama/qwen2.5:latest: 2K" in report and "Claude" not in report
@@ -73,7 +73,7 @@ def test_grok_build_and_cursor_read_their_transcripts(home, monkeypatch):
         line = {"role": "user", "message": {"content": [{"type": "text", "text": "<user_query>\nhi\n</user_query>"}]}}
         answer = {"role": "assistant", "message": {"content": [{"type": "text", "text": "hello"}]}}
         (d / f"{sid}.jsonl").write_text("".join(json.dumps(x, separators=(",", ":")) + "\n"
-                                                for _ in range(prompts) for x in (line, answer)))
+                                                for _ in range(prompts) for x in (line, answer)), encoding="utf-8")
 
     transcript(home / ".grok" / "agent-host" / "projects", "w-my-proj", "g1", 3)
     transcript(home / ".cursor" / "projects", "w-other", "c1", 2)
@@ -98,6 +98,6 @@ def test_counts_dated_by_session_say_so(home):
     state.mkdir(parents=True)
     old = {"version": 1, "id": "a", "root": "/w/proj", "created": time.time() - 40 * 86400, "updated": time.time(),
            "messages": [{"role": "user", "content": "hi"}] * 30}
-    (state / "a.json").write_text(json.dumps(old))
+    (state / "a.json").write_text(json.dumps(old), encoding="utf-8")
     report = _report("scoot", Path("/w/proj"))
     assert "In sessions used today: 30 messages" in report and "Today:" not in report

@@ -49,7 +49,7 @@ def host(tmp_path, monkeypatch, live_relay):  # noqa: F811 - the imported fixtur
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     fake = bin_dir / "claude"
-    fake.write_text(FAKE_AGENT)
+    fake.write_text(FAKE_AGENT, encoding="utf-8")
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("HOME", str(tmp_path))  # an empty ~/.claude: no --continue
@@ -60,7 +60,7 @@ def host(tmp_path, monkeypatch, live_relay):  # noqa: F811 - the imported fixtur
     settings.state_dir.mkdir()
     ident = load_or_create_identity(settings)
     key = load_or_create_key(settings.session_key_file)
-    settings.enabled_flag.write_text("1")
+    settings.enabled_flag.write_text("1", encoding="utf-8")
     project = tmp_path / "proj"
     project.mkdir()
     try:
@@ -107,7 +107,7 @@ def test_session_bridges_prompts_and_reports_stop(host):
         upd = _recv_until(phone, lambda f: f.get("type") == "command_update" and f["command_id"] == cmd["id"],
                           timeout=30)
         assert upd["fields"]["consumed"] is True
-        local = (settings.sessions_dir / f"{SESSION_ID}.jsonl").read_text()
+        local = (settings.sessions_dir / f"{SESSION_ID}.jsonl").read_text(encoding="utf-8")
         assert '"content": "hello from the phone"' in local  # plaintext stays on the computer
 
         # the agent goes away: the daemon writes "stopped" on its own and exits
@@ -218,9 +218,9 @@ def test_a_menu_replaced_by_an_auto_approved_prompt_leaves_no_card(host):
     the menu it belongs to is replaced."""
     settings, ident, key, project, relay_url = host
     fake = shutil.which("claude")
-    with open(fake, "w") as f:
+    with open(fake, "w", encoding="utf-8") as f:
         f.write(MENU_THEN_PROMPT_AGENT)
-    settings.mobile_mode_file.write_text("manual")
+    settings.mobile_mode_file.write_text("manual", encoding="utf-8")
     sessions.start_session(settings, project, SESSION_ID, "claude")
     session = tmux_session(SESSION_ID)
     assert _poll_until(lambda: "fake claude ready" in tmux.visible_pane(session), timeout=15)
@@ -277,7 +277,7 @@ def test_a_prompt_sent_during_an_api_retry_is_delivered_not_reported_lost(host):
     daemon read the queued-prompt placeholder as text left in the input box. A queued
     prompt is delivered: echoed to the feed once, and no undelivered notice."""
     settings, ident, key, project, relay_url = host
-    with open(shutil.which("claude"), "w") as f:
+    with open(shutil.which("claude"), "w", encoding="utf-8") as f:
         f.write(RETRY_QUEUE_AGENT)
     sessions.start_session(settings, project, SESSION_ID, "claude")
     session = tmux_session(SESSION_ID)
@@ -299,7 +299,7 @@ def test_a_prompt_sent_during_an_api_retry_is_delivered_not_reported_lost(host):
         assert decrypt(ev["event"]["payload"]["content"], key) == "Status"
         # the old code re-sent Enter five times (about 8 s) before reporting it lost
         time.sleep(10)
-        local = (settings.sessions_dir / f"{SESSION_ID}.jsonl").read_text()
+        local = (settings.sessions_dir / f"{SESSION_ID}.jsonl").read_text(encoding="utf-8")
         assert "did not reach" not in local
         assert '"content": "Status"' in local
         phone.close()
@@ -325,7 +325,7 @@ def test_a_turn_that_dies_on_an_expired_login_tells_the_phone_once(host):
     an API error through StopFailure, which nothing listened to. The phone must get one
     push saying to sign in again, and each failed prompt still shows in the feed."""
     settings, ident, key, project, relay_url = host
-    with open(shutil.which("claude"), "w") as f:
+    with open(shutil.which("claude"), "w", encoding="utf-8") as f:
         f.write(STOP_FAILURE_AGENT.replace("__PYTHON__", sys.executable))
     sessions.start_session(settings, project, SESSION_ID, "claude")
     session = tmux_session(SESSION_ID)
@@ -345,8 +345,8 @@ def test_a_turn_that_dies_on_an_expired_login_tells_the_phone_once(host):
             assert _poll_until(lambda n=n: tmux.visible_pane(session).count("401 Invalid bearer token") == n,
                                timeout=30)
         log = settings.sessions_dir / f"{SESSION_ID}.jsonl"
-        assert _poll_until(lambda: log.read_text().count("sign back in") >= 3, timeout=30)
-        events = [json.loads(ln) for ln in log.read_text().splitlines()]
+        assert _poll_until(lambda: log.read_text(encoding="utf-8").count("sign back in") >= 3, timeout=30)
+        events = [json.loads(ln) for ln in log.read_text(encoding="utf-8").splitlines()]
         pushes = [e for e in events if e["type"] == "notification" and "sign back in" in e["message"]]
         feed = [e for e in events if e["type"] == "message" and "sign back in" in e.get("content", "")]
         assert len(pushes) == 1 and pushes[0]["level"] == "error"
@@ -368,8 +368,8 @@ def test_a_guest_of_a_shared_session_is_named_and_fenced(host):
     from aaw_core.host.supervisor import Supervisor
 
     settings, _ident, key, project, relay_url = host
-    (project / "notes.md").write_text("shared notes")
-    (project.parent / "private.md").write_text("the owner's")
+    (project / "notes.md").write_text("shared notes", encoding="utf-8")
+    (project.parent / "private.md").write_text("the owner's", encoding="utf-8")
     sessions.start_session(settings, project, SESSION_ID, "claude")
     session = tmux_session(SESSION_ID)
     assert _poll_until(lambda: "fake claude ready" in tmux.visible_pane(session), timeout=15)
@@ -463,7 +463,7 @@ def test_a_killed_agent_is_reported_stopped_and_a_prompt_is_refused_at_once(host
     A session whose agent is gone is stopped, says so once in the feed, refuses a prompt
     at once with the real reason, and a start from the phone replaces the dead pane."""
     settings, ident, key, project, relay_url = host
-    with open(shutil.which("claude"), "w") as f:
+    with open(shutil.which("claude"), "w", encoding="utf-8") as f:
         f.write(KILLED_AGENT)
     sessions.start_session(settings, project, SESSION_ID, "claude")
     session = tmux_session(SESSION_ID)
@@ -485,10 +485,10 @@ def test_a_killed_agent_is_reported_stopped_and_a_prompt_is_refused_at_once(host
 
         assert _poll_until(lambda: status() == "stopped", timeout=20), status()
         local = settings.sessions_dir / f"{SESSION_ID}.jsonl"
-        assert _poll_until(lambda: "is no longer running" in local.read_text(), timeout=10)
+        assert _poll_until(lambda: "is no longer running" in local.read_text(encoding="utf-8"), timeout=10)
         time.sleep(4)  # it stays stopped: the stale ❯ is not read as the idle prompt again
         assert status() == "stopped"
-        assert local.read_text().count("is no longer running") == 1
+        assert local.read_text(encoding="utf-8").count("is no longer running") == 1
         assert sessions.daemon_pid(settings, SESSION_ID)  # the daemon stays, to answer the phone
 
         # a prompt is refused at once, with the reason, and is not typed into the dead pane
@@ -502,7 +502,7 @@ def test_a_killed_agent_is_reported_stopped_and_a_prompt_is_refused_at_once(host
         assert "is no longer running" in decrypt(note["event"]["payload"]["message"], key)
         assert time.monotonic() - sent < 8
         assert "are you there" not in tmux.visible_pane(session)
-        assert "did not reach" not in local.read_text()
+        assert "did not reach" not in local.read_text(encoding="utf-8")
         assert status() == "stopped"
         phone.close()
 
@@ -517,7 +517,7 @@ def test_starting_a_session_whose_agent_is_gone_replaces_the_dead_pane(host):
     """The phone's Start on a stopped session calls start_session; before, it found the
     tmux session still there and left the dead pane "running"."""
     settings, _ident, _key, project, _relay_url = host
-    with open(shutil.which("claude"), "w") as f:
+    with open(shutil.which("claude"), "w", encoding="utf-8") as f:
         f.write(KILLED_AGENT)
     sessions.start_session(settings, project, SESSION_ID, "claude")
     session = tmux_session(SESSION_ID)
@@ -558,7 +558,7 @@ def test_a_prompt_is_typed_once_when_tmux_answers_late(host):
             cmd = make_command("slow hello!", key, source="phone")
             phone.send(json.dumps({"type": "command", "project_id": SESSION_ID, "command": cmd}))
             # hold the server until the daemon's first send has timed out
-            assert _poll_until(lambda: "TimeoutExpired" in log.read_text(), timeout=90)
+            assert _poll_until(lambda: "TimeoutExpired" in log.read_text(encoding="utf-8"), timeout=90)
         finally:
             os.kill(server_pid, signal.SIGCONT)
         assert _poll_until(lambda: "you said: slow hello!" in tmux.visible_pane(session), timeout=40)
@@ -566,7 +566,7 @@ def test_a_prompt_is_typed_once_when_tmux_answers_late(host):
         pane = tmux.visible_pane(session)
         assert "slow hello!slow hello!" not in pane, pane
         assert pane.count("you said:") == 1, pane
-        local = (settings.sessions_dir / f"{SESSION_ID}.jsonl").read_text()
+        local = (settings.sessions_dir / f"{SESSION_ID}.jsonl").read_text(encoding="utf-8")
         assert local.count('"content": "slow hello!"') == 1
         assert "did not reach" not in local
         phone.close()
@@ -603,7 +603,7 @@ while IFS= read -r line; do :; done
 
 def _start_with(host, script: str, ready: str):
     settings, ident, key, project, relay_url = host
-    with open(shutil.which("claude"), "w") as f:
+    with open(shutil.which("claude"), "w", encoding="utf-8") as f:
         f.write(script)
     sessions.start_session(settings, project, SESSION_ID, "claude")
     session = tmux_session(SESSION_ID)
@@ -627,9 +627,9 @@ def test_a_prompt_sent_while_the_transcript_view_is_open_is_delivered(host):
         phone.send(json.dumps({"type": "command", "project_id": SESSION_ID, "command": cmd}))
         assert _poll_until(lambda: "you said: hello through the view" in tmux.visible_pane(session), timeout=30)
         feed = settings.sessions_dir / f"{SESSION_ID}.jsonl"
-        assert _poll_until(lambda: feed.exists() and '"content": "hello through the view"' in feed.read_text(), timeout=30)
+        assert _poll_until(lambda: feed.exists() and '"content": "hello through the view"' in feed.read_text(encoding="utf-8"), timeout=30)
         time.sleep(2)
-        local = feed.read_text()
+        local = feed.read_text(encoding="utf-8")
         assert local.count('"content": "hello through the view"') == 1
         assert "did not reach" not in local
         phone.close()
@@ -645,8 +645,8 @@ def test_text_that_never_shows_in_the_input_is_reported_not_sent(host):
         cmd = make_command("lost in a view", key, source="phone")
         phone.send(json.dumps({"type": "command", "project_id": SESSION_ID, "command": cmd}))
         feed = settings.sessions_dir / f"{SESSION_ID}.jsonl"
-        assert _poll_until(lambda: feed.exists() and "did not reach" in feed.read_text(), timeout=60)
-        assert '"content": "lost in a view"' not in feed.read_text()
+        assert _poll_until(lambda: feed.exists() and "did not reach" in feed.read_text(encoding="utf-8"), timeout=60)
+        assert '"content": "lost in a view"' not in feed.read_text(encoding="utf-8")
         phone.close()
     finally:
         reader.stop(flush_timeout=0)

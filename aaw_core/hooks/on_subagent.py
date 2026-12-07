@@ -23,11 +23,11 @@ Never blocks: always exits 0.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import sys
 from pathlib import Path
 
+from aaw_core.compat import locked
 from aaw_core.config import Settings
 from aaw_core.hooks.common import hook_log, open_transport, preamble, read_payload, tmux_session
 from aaw_core.host import appsessions
@@ -49,9 +49,9 @@ def remember_transcript(settings: Settings, project: str, transcript_path: str) 
     path = transcript_file(settings, project)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists() and path.read_text() == transcript_path:
+        if path.exists() and path.read_text(encoding="utf-8") == transcript_path:
             return
-        path.write_text(transcript_path)
+        path.write_text(transcript_path, encoding="utf-8")
     except OSError:
         pass
 
@@ -73,7 +73,7 @@ def finished_ids(ids: list[str], transcript_path: str) -> list[str]:
     done = []
     for agent_id in ids:
         try:
-            meta = json.loads((d / f"agent-{agent_id}.meta.json").read_text())
+            meta = json.loads((d / f"agent-{agent_id}.meta.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
         if isinstance(meta, dict) and meta.get("finished") is True:
@@ -89,7 +89,7 @@ def reconcile_subagents(settings: Settings, project: str, transcript_path: str |
     finished from its previous run, so its own event outranks the record."""
     if transcript_path is None:
         try:
-            transcript_path = transcript_file(settings, project).read_text().strip()
+            transcript_path = transcript_file(settings, project).read_text(encoding="utf-8").strip()
         except OSError:
             return None
     ids = update_subagents(settings, project)
@@ -110,9 +110,8 @@ def update_subagents(settings: Settings, project: str, *, add: str | None = None
     process). Returns the new set, sorted. A discard of an unknown id changes nothing."""
     path = subagents_file(settings, project)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        try:
+    with path.open("a+", encoding="utf-8") as f:
+        with locked(f):
             f.seek(0)
             try:
                 ids = set(json.loads(f.read() or "[]"))
@@ -129,8 +128,6 @@ def update_subagents(settings: Settings, project: str, *, add: str | None = None
             f.truncate()
             f.write(json.dumps(out))
             return out
-        finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 def main() -> int:

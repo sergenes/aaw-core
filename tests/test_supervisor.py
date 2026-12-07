@@ -59,7 +59,7 @@ def sup(tmp_path, monkeypatch):
     settings = Settings(state_dir=tmp_path / "state", relay_url="ws://x", computer_name="box", keep_awake=False,
                         browse_roots=(str(home),))
     settings.state_dir.mkdir()
-    settings.session_key_file.write_text(KEY)
+    settings.session_key_file.write_text(KEY, encoding="utf-8")
     s = Supervisor(settings, transport=FakeTransport())
     s.home = home
     monkeypatch.setattr(sessions, "list_sessions", list)
@@ -82,7 +82,7 @@ def test_fs_browse_answers_encrypted_and_fenced(sup):
 
 
 def test_fs_fetch_round_trip(sup):
-    (sup.home / "a.md").write_text("hello")
+    (sup.home / "a.md").write_text("hello", encoding="utf-8")
     reply = sup.handle_request("fs_fetch", {"path_enc": encrypt(str(sup.home / "a.md"), KEY)})
     assert reply["error"] == "" and reply["mime"] == "text/markdown" and reply["total_chunks"] == 1
     assert base64.b64decode(decrypt(reply["chunks"][0], KEY)) == b"hello"
@@ -133,7 +133,7 @@ def test_serve_requests_drains_the_queue_and_splits_parts(sup, monkeypatch):
     import time
 
     monkeypatch.setattr(fs, "RAW_CHUNK", 4)
-    (sup.home / "a.md").write_text("hello world!")  # 3 chunks
+    (sup.home / "a.md").write_text("hello world!", encoding="utf-8")  # 3 chunks
     sup.transport.requests = q.Queue()
     sup.transport.responses = []
     sup.transport.requests.put({"req": "r1", "kind": "fs_browse", "payload": {}})
@@ -388,9 +388,9 @@ def shared(sup):
     """A session at home/proj shared with a guest; home/secret.md is the owner's."""
     proj = sup.home / "proj"
     (proj / "docs").mkdir(parents=True)
-    (proj / "readme.md").write_text("shared")
-    (proj / "docs" / "plan.md").write_text("plan")
-    (sup.home / "secret.md").write_text("private")
+    (proj / "readme.md").write_text("shared", encoding="utf-8")
+    (proj / "docs" / "plan.md").write_text("plan", encoding="utf-8")
+    (sup.home / "secret.md").write_text("private", encoding="utf-8")
     (proj / "way-out").symlink_to(sup.home)
     (proj / "leak.md").symlink_to(sup.home / "secret.md")
     sup.transport.projects = {"proj": {"status": "running", "agent": "claude",
@@ -429,7 +429,7 @@ def test_a_guest_fetches_files_inside_the_shared_folder_only(shared):
 
 def test_a_guest_cannot_download_files_of_any_type(shared):
     """A guest keeps the viewer's types: the folder's .env must not be one tap away."""
-    (shared.proj / ".env").write_text("TOKEN=1")
+    (shared.proj / ".env").write_text("TOKEN=1", encoding="utf-8")
     reply = shared.handle_guest_request("fs_fetch", {**enc(shared.proj / ".env"), "download": True}, "proj")
     assert reply == {"error": fs.ERR_DENIED, "total_chunks": 0, "download": True}
     reply = shared.handle_guest_request("fs_fetch", {**enc(shared.proj / "docs" / "plan.md"), "download": True}, "proj")

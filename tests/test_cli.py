@@ -62,7 +62,7 @@ def test_qr_payload_creates_identity_and_key(tmp_path):
     payload = json.loads(cli.qr_payload(settings, "phone-token"))
     ident = load_identity(settings)
     assert payload == {"v": 1, "computer_id": ident.computer_id, "name": "box",
-                       "relay_url": "wss://relay.example/v1/ws", "key": settings.session_key_file.read_text().strip(),
+                       "relay_url": "wss://relay.example/v1/ws", "key": settings.session_key_file.read_text(encoding="utf-8").strip(),
                        "token": "phone-token"}
     assert oct(settings.session_key_file.stat().st_mode & 0o777) == "0o600"
 
@@ -90,7 +90,7 @@ def test_configure_relay_offers_the_hosted_relay_and_saves_the_choice(tmp_path, 
     answers = iter([""])  # Enter = the hosted relay
     settings = cli.configure_relay(settings, ask=lambda prompt: next(answers))
     assert settings.relay_url == cli.HOSTED_RELAY_URL
-    assert json.loads((tmp_path / "config.json").read_text()) == {"relay_url": cli.HOSTED_RELAY_URL}
+    assert json.loads((tmp_path / "config.json").read_text(encoding="utf-8")) == {"relay_url": cli.HOSTED_RELAY_URL}
 
     answers = iter(["2", "wss://relay.example/v1/ws"])
     settings = cli.configure_relay(settings, ask=lambda prompt: next(answers))
@@ -135,7 +135,7 @@ def test_status_json_reads_the_mirror_and_host_state(tmp_path, monkeypatch, caps
     from aaw_core.host import sessions, state
     settings = Settings(state_dir=tmp_path, relay_url="wss://r/v1/ws", computer_name="box", keep_awake=False)
     state.merge_project(state.mirror_dir(tmp_path), "proj", {"status": "running", "agent": "claude"})
-    tmp_path.joinpath("mobile_mode").write_text("manual")
+    tmp_path.joinpath("mobile_mode").write_text("manual", encoding="utf-8")
     monkeypatch.setattr(sessions, "list_sessions", lambda: [sessions.Session(id="aaw-proj", project="proj", path="/p", attached=False)])
     monkeypatch.setattr(sessions, "session_agent", lambda p: "claude")
     monkeypatch.setattr(sessions, "daemon_pid", lambda s, p: 4242)
@@ -253,7 +253,7 @@ def test_a_wrapper_without_its_helper_reaches_the_real_binary(shell, tmp_path):
     bindir = tmp_path / "bin"
     bindir.mkdir()
     for name in ("claude", "codex", "gemini", "grok", "cursor-agent", "scoot", "agent"):
-        (bindir / name).write_text(f'#!/bin/sh\necho "real {name} $*"\n')
+        (bindir / name).write_text(f'#!/bin/sh\necho "real {name} $*"\n', encoding="utf-8")
         (bindir / name).chmod(0o755)
     run = (f'. "{script}"; unset -f _aaw_run _aaw_interactive; PATH="{bindir}:$PATH"; '
            'claude a; codex b; gemini c; grok d; cursor-agent e; scoot f; agent; agent g')
@@ -278,7 +278,7 @@ def test_agent_is_bridged_as_the_program_it_really_is(shell, tmp_path):
         root = tmp_path / target_name.replace("/", "_")
         real = root / target_name
         real.parent.mkdir(parents=True)
-        real.write_text('#!/bin/sh\necho "real $*"\n')
+        real.write_text('#!/bin/sh\necho "real $*"\n', encoding="utf-8")
         real.chmod(0o755)
         bindir = root / "bin"
         bindir.mkdir()
@@ -429,11 +429,11 @@ def test_a_call_with_arguments_reaches_the_agent_with_them(shell, tmp_path):
     bindir, state = tmp_path / "bin", tmp_path / "state"
     bindir.mkdir()
     state.mkdir()
-    (state / "enabled").write_text("")
-    (bindir / "claude").write_text('#!/bin/sh\necho "real claude $*"\n')
+    (state / "enabled").write_text("", encoding="utf-8")
+    (bindir / "claude").write_text('#!/bin/sh\necho "real claude $*"\n', encoding="utf-8")
     calls = tmp_path / "aaw-calls"
-    (bindir / "aaw").write_text(f'#!/bin/sh\necho "aaw $*" >> "{calls}"\n')
-    (bindir / "tmux").write_text("#!/bin/sh\nexit 1\n")
+    (bindir / "aaw").write_text(f'#!/bin/sh\necho "aaw $*" >> "{calls}"\n', encoding="utf-8")
+    (bindir / "tmux").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
     for f in bindir.iterdir():
         f.chmod(0o755)
 
@@ -445,4 +445,4 @@ def test_a_call_with_arguments_reaches_the_agent_with_them(shell, tmp_path):
     r = run("--model opus")
     assert r.stdout.strip() == "real claude --model opus" and not calls.exists()
     run("")
-    assert "aaw start" in calls.read_text()  # a bare call is still bridged
+    assert "aaw start" in calls.read_text(encoding="utf-8")  # a bare call is still bridged

@@ -12,7 +12,6 @@ already-shipped phone apps read and write. Do not change them.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import sys
 import time
@@ -20,6 +19,7 @@ import uuid
 from collections import deque
 from pathlib import Path
 
+from aaw_core.compat import locked
 from aaw_core.encryption import decrypt_if_encrypted, encrypt, is_encrypted
 
 # Fields encrypted per event type. Everything else stays plaintext for routing and UI.
@@ -262,7 +262,7 @@ class LocalLog:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             if not is_reconnect:
-                self.path.write_text("")
+                self.path.write_text("", encoding="utf-8")
         except OSError as e:
             print(f"[transport] local log init failed: {e}", file=sys.stderr, flush=True)
 
@@ -296,9 +296,8 @@ class LocalLog:
         ``payload`` None, withdraw the newest note for that text (it was not delivered)."""
         try:
             self.typed_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.typed_path.open("a+") as f:
-                fcntl.flock(f, fcntl.LOCK_EX)
-                try:
+            with self.typed_path.open("a+", encoding="utf-8") as f:
+                with locked(f):
                     f.seek(0)
                     now = now_ms()
                     notes = self._typed_lines(f, now - window_ms)
@@ -312,8 +311,6 @@ class LocalLog:
                     f.seek(0)
                     f.truncate()
                     f.write("".join(json.dumps(n, ensure_ascii=False) + "\n" for n in notes))
-                finally:
-                    fcntl.flock(f, fcntl.LOCK_UN)
         except OSError as e:
             print(f"[transport] typed note failed: {e}", file=sys.stderr, flush=True)
 
@@ -324,7 +321,7 @@ class LocalLog:
         text gets the n-th note."""
         since = now_ms() - window_ms
         try:
-            with self.typed_path.open() as f:
+            with self.typed_path.open(encoding="utf-8") as f:
                 notes = [n for n in self._typed_lines(f, since) if n.get("typed") == typed]
         except OSError:
             return None
@@ -338,7 +335,7 @@ class LocalLog:
 
     def append(self, entry: dict) -> None:
         try:
-            with self.path.open("a") as f:
+            with self.path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
         except OSError as e:
             print(f"[transport] local log write failed: {e}", file=sys.stderr, flush=True)
@@ -357,9 +354,8 @@ class LocalLog:
         content = echo_key(entry)
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a+") as f:
-                fcntl.flock(f, fcntl.LOCK_EX)
-                try:
+            with self.path.open("a+", encoding="utf-8") as f:
+                with locked(f):
                     f.seek(0, 2)
                     size = f.tell()
                     f.seek(max(0, size - 64 * 1024))
@@ -381,8 +377,6 @@ class LocalLog:
                     f.seek(0, 2)
                     f.write(json.dumps(entry, ensure_ascii=False) + "\n")
                     return True
-                finally:
-                    fcntl.flock(f, fcntl.LOCK_UN)
         except OSError as e:
             print(f"[transport] local log write failed: {e}", file=sys.stderr, flush=True)
             return True
@@ -391,7 +385,7 @@ class LocalLog:
         if not self.path.exists():
             return []
         out = []
-        for line in self.path.read_text().splitlines():
+        for line in self.path.read_text(encoding="utf-8").splitlines():
             try:
                 out.append(json.loads(line))
             except ValueError:

@@ -15,8 +15,8 @@ def test_merge_decrypts_known_fields_and_is_0600(tmp_path):
     path = d / "proj.json"
     assert oct(path.stat().st_mode & 0o777) == "0o600"
     state.merge_project(d, "proj", {"pending_question_id": "q1"})
-    assert json.loads(path.read_text())["pending_question_id"] == "q1"
-    assert json.loads(path.read_text())["status"] == "running"  # merged, not replaced
+    assert json.loads(path.read_text(encoding="utf-8"))["pending_question_id"] == "q1"
+    assert json.loads(path.read_text(encoding="utf-8"))["status"] == "running"  # merged, not replaced
 
 
 def test_replace_removes_stale_documents_and_bad_key_yields_empty(tmp_path):

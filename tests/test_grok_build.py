@@ -39,7 +39,7 @@ def _transcript(home, answers: list[str]) -> str:
     for answer in answers:
         lines.append({"role": "user", "message": {"content": [{"type": "text", "text": "<user_query>\nhi\n</user_query>"}]}})
         lines.append({"role": "assistant", "message": {"content": [{"type": "text", "text": answer}]}})
-    path.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    path.write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")
     return str(path)
 
 
@@ -118,6 +118,6 @@ def test_a_transcript_of_another_session_or_place_is_not_read(settings, tmp_path
     assert on_stop_grok.response_from_transcript({"session_id": "another-session", "transcript_path": mine}) == ""
     elsewhere = tmp_path / "elsewhere" / "agent-transcripts" / SID / f"{SID}.jsonl"
     elsewhere.parent.mkdir(parents=True)
-    elsewhere.write_text(Path(mine).read_text())
+    elsewhere.write_text(Path(mine).read_text(encoding="utf-8"), encoding="utf-8")
     assert on_stop_grok.response_from_transcript({"session_id": SID, "transcript_path": str(elsewhere)}) == ""
     assert on_stop_grok.response_from_transcript({"session_id": SID, "transcript_path": "/etc/hosts"}) == ""

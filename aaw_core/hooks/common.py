@@ -115,7 +115,7 @@ def hook_log(settings: Settings, name: str, msg: str) -> None:
     try:
         settings.logs_dir.mkdir(parents=True, exist_ok=True)
         ts = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]  # local, tz-aware
-        with (settings.logs_dir / f"{name}.log").open("a") as f:
+        with (settings.logs_dir / f"{name}.log").open("a", encoding="utf-8") as f:
             f.write(f"[{ts}] {msg}\n")
     except OSError:
         pass
@@ -127,7 +127,7 @@ KEY_BYTES = 32  # aaw_core.encryption.KEY_BYTES; not imported, a hook stays ligh
 def read_key(settings: Settings) -> str | None:
     """The session key if the host has a valid one (32 bytes, base64). Hooks never create keys."""
     try:
-        key = settings.session_key_file.read_text().strip()
+        key = settings.session_key_file.read_text(encoding="utf-8").strip()
     except OSError:
         return None
     try:
@@ -178,7 +178,7 @@ def open_transport(settings: Settings, project_id: str, *, wait: float = 10.0) -
 def is_mobile_mode(settings: Settings) -> bool:
     """True while permission prompts should go to the phone ("manual", or a timestamp)."""
     try:
-        content = settings.mobile_mode_file.read_text().strip()
+        content = settings.mobile_mode_file.read_text(encoding="utf-8").strip()
         return content == "manual" or bool(float(content))
     except (OSError, ValueError):
         return False
@@ -188,13 +188,13 @@ def refresh_mobile_mode(settings: Settings) -> None:
     """Answering from the phone counts as phone activity; extend the timed mode.
     A manually enabled mode has no expiry and is left alone."""
     try:
-        if settings.mobile_mode_file.read_text().strip() == "manual":
+        if settings.mobile_mode_file.read_text(encoding="utf-8").strip() == "manual":
             return
     except OSError:
         pass
     try:
         settings.mobile_mode_file.parent.mkdir(parents=True, exist_ok=True)
-        settings.mobile_mode_file.write_text(str(time.time()))
+        settings.mobile_mode_file.write_text(str(time.time()), encoding="utf-8")
     except OSError:
         pass
 

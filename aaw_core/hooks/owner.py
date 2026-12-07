@@ -96,7 +96,7 @@ def owner_file(settings: Settings, project: str):
 
 def _read(settings: Settings, project: str) -> dict:
     try:
-        data = json.loads(owner_file(settings, project).read_text())
+        data = json.loads(owner_file(settings, project).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -107,7 +107,7 @@ def _write(settings: Settings, project: str, record: dict) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(record))
+        tmp.write_text(json.dumps(record), encoding="utf-8")
         os.replace(tmp, path)
     except OSError:
         pass

@@ -27,7 +27,7 @@ class HostIdentity:
 def load_identity(settings: Settings) -> HostIdentity | None:
     """The persisted identity, or None if this host has never been set up."""
     try:
-        d = json.loads(settings.host_file.read_text())
+        d = json.loads(settings.host_file.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not d.get("computer_id") or not d.get("token"):
@@ -56,6 +56,6 @@ def load_or_create_identity(settings: Settings) -> HostIdentity:
     path = settings.host_file
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(asdict(ident), f, indent=2)
     return ident

@@ -634,11 +634,11 @@ def check_claude_ui_version(settings: Settings, prompt: dict) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
-            stored = path.read_text().strip()
+            stored = path.read_text(encoding="utf-8").strip()
             if stored and stored != fingerprint:
                 log(f"Claude Code version/UI changed: stored {stored!r}, now {fingerprint!r}; "
                     "permission prompt detection may need re-calibration")
-        path.write_text(fingerprint)
+        path.write_text(fingerprint, encoding="utf-8")
     except OSError:
         pass
 
@@ -664,7 +664,7 @@ def claude_session_status(pid: int) -> dict | None:
     """Claude Code's own live session-state file (an undocumented internal): a diagnostic
     cross-check only, never the source of truth."""
     try:
-        return json.loads((Path.home() / ".claude" / "sessions" / f"{pid}.json").read_text())
+        return json.loads((Path.home() / ".claude" / "sessions" / f"{pid}.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
 

@@ -107,7 +107,7 @@ class FcmPushSender:
 
     def __init__(self, service_account: dict | str | Path, *, post: PostFn | None = None):
         if not isinstance(service_account, dict):
-            service_account = json.loads(Path(service_account).read_text())
+            service_account = json.loads(Path(service_account).read_text(encoding="utf-8"))
         self.project_id = service_account["project_id"]
         self.client_email = service_account["client_email"]
         self.token_uri = service_account.get("token_uri", "https://oauth2.googleapis.com/token")

@@ -84,13 +84,13 @@ def test_load_or_create_key(tmp_path):
     path = tmp_path / "state" / "session.key"
     key = load_or_create_key(path)
     assert len(base64.b64decode(key)) == KEY_BYTES
-    assert path.read_text() == key
+    assert path.read_text(encoding="utf-8") == key
     assert oct(path.stat().st_mode & 0o777) == oct(0o600)
     assert load_or_create_key(path) == key  # stable on reload
-    path.write_text(base64.b64encode(b"short").decode())
+    path.write_text(base64.b64encode(b"short").decode(), encoding="utf-8")
     fresh = load_or_create_key(path)  # a damaged key is set aside, so `aaw link` can go on
     assert fresh != key and len(base64.b64decode(fresh)) == KEY_BYTES
-    assert (path.parent / "session.key.damaged").read_text() == base64.b64encode(b"short").decode()
+    assert (path.parent / "session.key.damaged").read_text(encoding="utf-8") == base64.b64encode(b"short").decode()
 
 
 def test_a_key_others_can_read_is_made_private(tmp_path):
@@ -109,7 +109,7 @@ def test_two_processes_creating_the_key_agree_on_one(tmp_path):
     ctx = multiprocessing.get_context("spawn")
     with ctx.Pool(8) as pool:
         keys = pool.map(load_or_create_key, [path] * 8)
-    assert len(set(keys)) == 1 and keys[0] == path.read_text()
+    assert len(set(keys)) == 1 and keys[0] == path.read_text(encoding="utf-8")
     assert [p.name for p in tmp_path.iterdir()] == ["session.key"]  # no temp files left
 
 

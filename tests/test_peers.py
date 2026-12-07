@@ -82,7 +82,7 @@ def test_a_note_is_written_read_listed_and_searched(settings):
                           knowledge.stamp("claude", "bridge"), "ssh sergey@rocky.local\nkey ~/.ssh/id_rocky")
     knowledge.write(settings, note)
     assert knowledge.read(settings, "ssh-rocky") == note
-    (knowledge.folder(settings) / "by-hand.md").write_text("iOS profile: AAW Distribution\n")  # no header
+    (knowledge.folder(settings) / "by-hand.md").write_text("iOS profile: AAW Distribution\n", encoding="utf-8")  # no header
     names = [n.name for n in knowledge.list_notes(settings)]
     assert names == ["by-hand", "ssh-rocky"]
     assert knowledge.read(settings, "by-hand").title == "by-hand"
@@ -146,7 +146,7 @@ def test_an_approved_message_is_typed_into_the_receiver_behind_its_sender(settin
     assert card["context"] == TELL["text"] and card["options"] == ["Send", "Don't send"]
     assert b.commands == ["[from Claude in bridge, approved by the user] " + TELL["text"]]
     assert a.commands == []  # the sender hears nothing until the answer comes
-    owed = json.loads((settings.state_dir / "peer" / "awaiting" / "scootcli.json").read_text())
+    owed = json.loads((settings.state_dir / "peer" / "awaiting" / "scootcli.json").read_text(encoding="utf-8"))
     assert owed["to"] == "bridge" and owed["mark"] == "[from Claude in bridge, approved by the user]"
 
 
@@ -202,7 +202,7 @@ def _owe(settings, receiver="scootcli", ts_ms=1000):
     d = settings.state_dir / "peer" / "awaiting"
     d.mkdir(parents=True, exist_ok=True)
     (d / f"{receiver}.json").write_text(json.dumps(
-        {"to": "bridge", "to_agent": "claude", "mark": "[from Claude in bridge, approved by the user]", "ts_ms": ts_ms}))
+        {"to": "bridge", "to_agent": "claude", "mark": "[from Claude in bridge, approved by the user]", "ts_ms": ts_ms}), encoding="utf-8")
     return d / f"{receiver}.json"
 
 
@@ -232,7 +232,7 @@ def test_the_answer_goes_back_to_the_sender_with_no_second_card(settings, monkey
     log = settings.sessions_dir / "scootcli.jsonl"
     log.parent.mkdir(parents=True)
     log.write_text(json.dumps(_prompt("[from Claude in bridge, approved by the user] What changed?",
-                                      int(time.time() * 1000))) + "\n")
+                                      int(time.time() * 1000))) + "\n", encoding="utf-8")
     a = FakeTransport("bridge")
     done = peers.return_answer(settings, "scootcli", "scoot", "Sessions are saved mid-turn now.", _opener(bridge=a))
     assert done == "answer returned to bridge"
@@ -258,7 +258,7 @@ def test_a_long_answer_is_cut_and_an_empty_one_is_said(settings, monkeypatch):
         log = settings.sessions_dir / "scootcli.jsonl"
         log.parent.mkdir(parents=True, exist_ok=True)
         log.write_text(json.dumps(_prompt("[from Claude in bridge, approved by the user] q",
-                                          int(time.time() * 1000))) + "\n")
+                                          int(time.time() * 1000))) + "\n", encoding="utf-8")
         a = FakeTransport("bridge")
         peers.return_answer(settings, "scootcli", "scoot", response, _opener(bridge=a))
         assert expect in a.commands[0] and len(a.commands[0]) < 4200
@@ -354,11 +354,11 @@ def test_peers_is_off_until_the_user_turns_it_on(home, monkeypatch, capsys):
     assert "are off on this computer" in _fails(["tell", "scootcli", "hi"], capsys)
     assert "are off on this computer" in _fails(["know", "add", "a", "--text", "x"], capsys)
     assert cli.main(["peers", "on"]) == 0
-    assert json.loads((home / "config.json").read_text())["peers"] is True
+    assert json.loads((home / "config.json").read_text(encoding="utf-8"))["peers"] is True
     assert cli.main(["peers", "--json"]) == 0
     assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {"enabled": True, "sessions": []}
     assert cli.main(["peers", "off"]) == 0
-    assert json.loads((home / "config.json").read_text())["peers"] is False
+    assert json.loads((home / "config.json").read_text(encoding="utf-8"))["peers"] is False
 
 
 def test_tell_proposes_one_message_and_says_what_happens_next(home, monkeypatch, capsys):
@@ -415,7 +415,7 @@ def test_answer_gives_a_waiting_question_one_of_its_options(home, monkeypatch, c
     (home / "sessions").mkdir()
     (home / "sessions" / "bridge.jsonl").write_text(json.dumps(
         {"id": "q7", "type": "question", "question": "Claude in bridge wants to message Scoot in scootcli",
-         "context": "What changed?", "options": ["Send", "Don't send"]}) + "\n")
+         "context": "What changed?", "options": ["Send", "Don't send"]}) + "\n", encoding="utf-8")
     err = _fails(["answer", "bridge"], capsys)
     assert "give an answer: Send | Don't send" in err
     assert "must be one of" in _fails(["answer", "bridge", "yes"], capsys)
@@ -468,7 +468,7 @@ def test_a_request_goes_to_the_outbox_when_the_state_dir_cannot_be_written(setti
     monkeypatch.setattr(peers, "start_worker", lambda settings, path: started.append(path))
     assert peers.collect_outbox(settings, "scootcli") == 0 and path.exists()  # another session's daemon leaves it
     assert peers.collect_outbox(settings, "bridge") == 1 and not path.exists()
-    taken = json.loads(started[0].read_text())
+    taken = json.loads(started[0].read_text(encoding="utf-8"))
     assert started[0].parent == settings.state_dir / "peer" / "requests" and taken["text"] == TELL["text"]
 
 
@@ -476,14 +476,14 @@ def test_the_outbox_takes_nothing_it_should_not(settings, box, tmp_path):
     out = peers.outbox(settings)
     assert peers.collect_outbox(settings, "bridge") == 0  # no folder yet
     out.mkdir(mode=0o700)
-    (out / "a.json").write_text(json.dumps({**TELL, "kind": "run_anything"}))
-    (out / "b.json").write_text(json.dumps({**TELL, "text": "x" * 5000}))
-    (out / "c.json").write_text("not json")
-    (out / "d.json").write_text(json.dumps(["tell"]))
+    (out / "a.json").write_text(json.dumps({**TELL, "kind": "run_anything"}), encoding="utf-8")
+    (out / "b.json").write_text(json.dumps({**TELL, "text": "x" * 5000}), encoding="utf-8")
+    (out / "c.json").write_text("not json", encoding="utf-8")
+    (out / "d.json").write_text(json.dumps(["tell"]), encoding="utf-8")
     (out / "e.json").symlink_to(tmp_path / "config.json")
     assert peers.collect_outbox(settings, "bridge") == 0 and box == []
     out.chmod(0o777)  # a folder others can write is not read at all
-    (out / "f.json").write_text(json.dumps(TELL))
+    (out / "f.json").write_text(json.dumps(TELL), encoding="utf-8")
     assert peers.collect_outbox(settings, "bridge") == 0 and box == []
 
 
@@ -496,7 +496,7 @@ def test_the_sessions_are_listed_from_the_hosts_record_when_tmux_cannot_be_reach
                          "scootcli": {"status": "idle", "agent": "scoot", "project_path": "/p/scootcli",
                                       "last_event_ts": 9},
                          "old": {"status": "stopped", "agent": "claude"}}.items():
-        (mirror / f"{project}.json").write_text(json.dumps(doc))
+        (mirror / f"{project}.json").write_text(json.dumps(doc), encoding="utf-8")
     rows = peers.others(settings, "bridge")
     assert [(r["id"], r["agent"], r["me"]) for r in rows] == [("scootcli", "scoot", False), ("bridge", "codex", True)]
     assert rows[0]["path"] == "/p/scootcli"
@@ -562,8 +562,8 @@ def test_queued_proposals_reach_the_user_one_card_at_a_time_in_order(settings, m
     folder = settings.state_dir / "peer" / "requests"
     folder.mkdir(parents=True)
     first, second = folder / "b.json", folder / "a.json"  # the file names do not decide the order
-    first.write_text(json.dumps(_note_request("one", 100.0)))
-    second.write_text(json.dumps(_note_request("two", 200.0)))
+    first.write_text(json.dumps(_note_request("one", 100.0)), encoding="utf-8")
+    second.write_text(json.dumps(_note_request("two", 200.0)), encoding="utf-8")
     assert peers.pending_count(settings, "bridge") == 2 and peers.pending_count(settings, "other") == 0
 
     assert not peers.my_turn(settings, second, "bridge")  # the older one goes first
@@ -580,10 +580,10 @@ def test_a_worker_that_died_does_not_hold_the_queue(settings, monkeypatch):
     folder = settings.state_dir / "peer" / "requests"
     folder.mkdir(parents=True)
     dead, mine = folder / "dead.json", folder / "mine.json"
-    dead.write_text(json.dumps(_note_request("one", 100.0)))
-    mine.write_text(json.dumps(_note_request("two", 200.0)))
+    dead.write_text(json.dumps(_note_request("one", 100.0)), encoding="utf-8")
+    mine.write_text(json.dumps(_note_request("two", 200.0)), encoding="utf-8")
     # Its lock names a process that is gone, and its request file was last touched long ago.
-    peers._lock_path(settings, "bridge").write_text("999999999")
+    peers._lock_path(settings, "bridge").write_text("999999999", encoding="utf-8")
     old = time.time() - 4 * 3600
     os.utime(dead, (old, old))
     assert peers.my_turn(settings, mine, "bridge")
@@ -600,8 +600,8 @@ def test_a_waiting_worker_keeps_its_request_fresh(settings, monkeypatch):
     folder = settings.state_dir / "peer" / "requests"
     folder.mkdir(parents=True)
     head, mine = folder / "head.json", folder / "mine.json"
-    head.write_text(json.dumps(_note_request("one", 100.0)))
-    mine.write_text(json.dumps(_note_request("two", 200.0)))
+    head.write_text(json.dumps(_note_request("one", 100.0)), encoding="utf-8")
+    mine.write_text(json.dumps(_note_request("two", 200.0)), encoding="utf-8")
     aged = time.time() - 1000
     os.utime(mine, (aged, aged))
     looks = []

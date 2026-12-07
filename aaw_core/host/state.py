@@ -30,7 +30,7 @@ def _path(directory: Path, project_id: str) -> Path:
 
 def read_project(directory: Path, project_id: str) -> dict:
     try:
-        return json.loads(_path(directory, project_id).read_text())
+        return json.loads(_path(directory, project_id).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
 
@@ -53,7 +53,7 @@ def _write(path: Path, doc: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(doc, f, sort_keys=True)
     tmp.replace(path)
 

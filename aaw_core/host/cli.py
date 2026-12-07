@@ -324,9 +324,9 @@ def status_snapshot(settings: Settings) -> dict:
     """Everything a local GUI shows, in one read: live sessions, the mirrored project
     documents, and the host's state. Cheap: tmux, pid files, small files."""
     ident = load_identity(settings)
-    mm = settings.mobile_mode_file.read_text().strip() if settings.mobile_mode_file.exists() else ""
+    mm = settings.mobile_mode_file.read_text(encoding="utf-8").strip() if settings.mobile_mode_file.exists() else ""
     try:
-        enabled_at = int(settings.enabled_flag.read_text().strip() or 0)
+        enabled_at = int(settings.enabled_flag.read_text(encoding="utf-8").strip() or 0)
     except (OSError, ValueError):
         enabled_at = 0
     live = []
@@ -378,7 +378,7 @@ def cmd_status(a, settings: Settings) -> None:
         kind = "  (app session)" if s.app else ""
         print(f"  {s.project:24s} {sessions.session_agent(s.project) or '?':8s} daemon={daemon:12s} {s.path}{kind}")
     ident = load_identity(settings)
-    mm = settings.mobile_mode_file.read_text().strip() if settings.mobile_mode_file.exists() else ""
+    mm = settings.mobile_mode_file.read_text(encoding="utf-8").strip() if settings.mobile_mode_file.exists() else ""
     print(f"Supervisor: {'running (enabled flag present)' if settings.enabled_flag.exists() else 'not running'}")
     print(f"Mobile mode: {'on (manual)' if mm == 'manual' else ('on (recent phone activity)' if mm else 'off')}")
     print(f"Relay: {settings.relay_url or 'not configured (AAW_RELAY_URL)'}")
@@ -488,7 +488,7 @@ def cmd_feed(a, settings: Settings) -> None:
         except ValueError:
             return None
 
-    with path.open() as f:
+    with path.open(encoding="utf-8") as f:
         entries = [e for e in (parse(line) for line in f) if e is not None]
         if not a.follow:
             _page(render_feed(entries, width, tty), tty)
@@ -659,7 +659,7 @@ def cmd_scheduled(a, settings: Settings) -> None:
 def cmd_mobile_mode(a, settings: Settings) -> None:
     if a.state == "on":
         settings.state_dir.mkdir(parents=True, exist_ok=True)
-        settings.mobile_mode_file.write_text("manual")
+        settings.mobile_mode_file.write_text("manual", encoding="utf-8")
     elif a.state == "off":
         settings.mobile_mode_file.unlink(missing_ok=True)
     print("mobile mode:", "on" if settings.mobile_mode_file.exists() else "off")
@@ -900,7 +900,7 @@ def cmd_shell_integration(a, settings: Settings) -> None:
 
 def cmd_shell_init(a, settings: Settings) -> None:
     """The shell functions, for `eval "$(aaw shell-init)"` in a shell rc."""
-    sys.stdout.write((SCRIPTS_DIR / "shell_integration.sh").read_text())
+    sys.stdout.write((SCRIPTS_DIR / "shell_integration.sh").read_text(encoding="utf-8"))
 
 
 def cmd_service(a, settings: Settings) -> None:

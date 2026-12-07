@@ -1,0 +1,34 @@
+# Windows support is in progress: this job shows what still fails there and never
+# blocks a merge. The Mac and Linux jobs in ci.yml are the gate.
+name: windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    continue-on-error: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip
+      - run: pip install -e ".[dev,relay]"
+      - run: aaw --version
+      - name: pytest
+        run: pytest -q -rfE --tb=line -p no:cacheprovider 2>&1 | tee pytest.txt; exit "${PIPESTATUS[0]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pytest-windows
+          path: pytest.txt

@@ -235,7 +235,7 @@ def test_stop_failure_reports_a_connection_that_ran_out_of_retries(monkeypatch, 
 
 def test_a_real_answer_wins_over_a_stale_pane_error(monkeypatch, settings, tmp_path):
     transcript = tmp_path / "t.jsonl"
-    transcript.write_text("")
+    transcript.write_text("", encoding="utf-8")
     monkeypatch.setattr(on_stop_claude, "limit_response_from_tmux", lambda s: "")
     monkeypatch.setattr(on_stop_claude, "api_error_from_tmux", lambda s: "API Error: Unable to connect to API (EPROTO)")
     monkeypatch.setattr(on_stop_claude, "response_from_transcript", lambda p: "Yes, TODO.md has 25 open items.")

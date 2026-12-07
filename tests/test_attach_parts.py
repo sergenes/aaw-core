@@ -144,7 +144,7 @@ KEY = generate_key_b64()
 def sup(tmp_path):
     settings = Settings(state_dir=tmp_path / "state", relay_url="ws://x", computer_name="box", keep_awake=False)
     settings.state_dir.mkdir()
-    settings.session_key_file.write_text(KEY)
+    settings.session_key_file.write_text(KEY, encoding="utf-8")
     return Supervisor(settings)
 
 
@@ -200,7 +200,7 @@ def test_a_three_megabyte_pdf_reaches_the_computer_through_the_relay(tmp_path, c
     monkeypatch.setenv("AAW_RELAY_URL", capped_relay)
     settings = Settings(state_dir=tmp_path / "state", relay_url=capped_relay, computer_name="box", keep_awake=False)
     settings.state_dir.mkdir()
-    settings.session_key_file.write_text(KEY)
+    settings.session_key_file.write_text(KEY, encoding="utf-8")
     ident = load_or_create_identity(settings)
     transport = RelayTransport(relay_url=capped_relay, token=ident.token, computer_id=ident.computer_id,
                                project_id="_supervisor", sessions_dir=settings.sessions_dir, enc_key=KEY).start()

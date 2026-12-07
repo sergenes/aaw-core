@@ -43,7 +43,7 @@ def _read_json(path: Path) -> dict:
     if not path.exists():
         return {}
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         # The file exists but is not JSON. Returning {} would let the caller overwrite
         # whatever the user had; back it up first so nothing is lost.
@@ -64,7 +64,7 @@ def _write_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
         os.replace(tmp, path)
     except OSError:
@@ -193,14 +193,14 @@ def update_codex_hooks() -> Path:
     _write_json(path, root)
     # Codex only runs hooks behind its feature flag.
     cfg = home() / ".codex" / "config.toml"
-    text = cfg.read_text() if cfg.exists() else ""
+    text = cfg.read_text(encoding="utf-8") if cfg.exists() else ""
     if "codex_hooks = true" in text:
         text = text.replace("codex_hooks = true", "hooks = true")
     elif "hooks = true" not in text:
         text = text + "\n[features]\nhooks = true\n"
     text = with_codex_update_check_off(text)
     cfg.parent.mkdir(parents=True, exist_ok=True)
-    cfg.write_text(text)
+    cfg.write_text(text, encoding="utf-8")
     return path
 
 
@@ -309,7 +309,7 @@ def _strip_merged_hooks(path: Path) -> bool:
     if not path.exists():
         return False
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     if not isinstance(data, dict):
@@ -364,7 +364,7 @@ def remove_all() -> list[str]:
             touched.append(str(path))
     grok = h / ".grok" / "hooks" / "aaw-core.json"
     try:
-        ours = grok.exists() and MARKER in grok.read_text()
+        ours = grok.exists() and MARKER in grok.read_text(encoding="utf-8")
     except OSError:
         ours = False
     if ours:
@@ -372,10 +372,10 @@ def remove_all() -> list[str]:
         touched.append(str(grok))
     codex_cfg = h / ".codex" / "config.toml"
     try:
-        text = codex_cfg.read_text() if codex_cfg.exists() else ""
+        text = codex_cfg.read_text(encoding="utf-8") if codex_cfg.exists() else ""
         stripped = without_codex_update_line(text)
         if stripped != text:
-            codex_cfg.write_text(stripped)
+            codex_cfg.write_text(stripped, encoding="utf-8")
             touched.append(str(codex_cfg))
     except OSError:
         pass
@@ -434,7 +434,7 @@ def write_peer_instructions(on: bool, log=print) -> list[str]:
     for agent, path in peer_instruction_files().items():
         try:
             if agent == "gemini":
-                old = path.read_text() if path.exists() else ""
+                old = path.read_text(encoding="utf-8") if path.exists() else ""
                 rest = without_peer_block(old)
                 new = rest
                 if on and is_installed(agent):
@@ -444,7 +444,7 @@ def write_peer_instructions(on: bool, log=print) -> list[str]:
                     continue
                 if new:
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(new)
+                    path.write_text(new, encoding="utf-8")
                 else:
                     path.unlink(missing_ok=True)  # the file held nothing but our block
             else:
@@ -452,11 +452,11 @@ def write_peer_instructions(on: bool, log=print) -> list[str]:
                     if agent == "cursor" else ""
                 new = f"{front}{PEER_BEGIN}\n{PEER_TEXT}{PEER_END}\n"
                 if on and is_installed(agent):
-                    if path.exists() and path.read_text() == new:
+                    if path.exists() and path.read_text(encoding="utf-8") == new:
                         continue
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(new)
-                elif path.exists() and PEER_BEGIN in path.read_text():
+                    path.write_text(new, encoding="utf-8")
+                elif path.exists() and PEER_BEGIN in path.read_text(encoding="utf-8"):
                     path.unlink()
                 else:
                     continue
@@ -486,7 +486,7 @@ def shell_rc() -> Path:
 def shell_integration_status() -> bool:
     rc = shell_rc()
     try:
-        return rc.exists() and SHELL_MARKER in rc.read_text(errors="replace")
+        return rc.exists() and SHELL_MARKER in rc.read_text(errors="replace", encoding="utf-8")
     except OSError:
         return False
 
@@ -494,11 +494,11 @@ def shell_integration_status() -> bool:
 def add_shell_integration() -> bool:
     """True when the line was added; False when it was already there."""
     rc = shell_rc()
-    existing = rc.read_text(errors="replace") if rc.exists() else ""
+    existing = rc.read_text(errors="replace", encoding="utf-8") if rc.exists() else ""
     if SHELL_MARKER in existing:
         return False
     sep = "" if (not existing or existing.endswith("\n")) else "\n"
-    rc.write_text(existing + sep + "\n" + SHELL_COMMENT + "\n" + SHELL_LINE + "\n")
+    rc.write_text(existing + sep + "\n" + SHELL_COMMENT + "\n" + SHELL_LINE + "\n", encoding="utf-8")
     return True
 
 
@@ -506,9 +506,9 @@ def remove_shell_integration() -> bool:
     rc = shell_rc()
     if not rc.exists():
         return False
-    lines = rc.read_text(errors="replace").splitlines(keepends=True)
+    lines = rc.read_text(errors="replace", encoding="utf-8").splitlines(keepends=True)
     kept = [ln for ln in lines if SHELL_MARKER not in ln and ln.strip() != SHELL_COMMENT]
     if len(kept) == len(lines):
         return False
-    rc.write_text("".join(kept))
+    rc.write_text("".join(kept), encoding="utf-8")
     return True

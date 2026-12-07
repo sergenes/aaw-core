@@ -74,7 +74,7 @@ def read(settings: Settings, name: str) -> Note | None:
     if not valid_name(name):
         return None
     try:
-        return parse(name, (folder(settings) / f"{name}.md").read_text())
+        return parse(name, (folder(settings) / f"{name}.md").read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError):
         return None
 
@@ -87,7 +87,7 @@ def list_notes(settings: Settings) -> list[Note]:
     notes = []
     for f in files:
         try:
-            notes.append(parse(f.stem, f.read_text()))
+            notes.append(parse(f.stem, f.read_text(encoding="utf-8")))
         except (OSError, UnicodeDecodeError):
             continue
     return notes
@@ -137,7 +137,7 @@ def write(settings: Settings, note: Note) -> Path:
     path = folder(settings) / f"{note.name}.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".md.tmp")
-    tmp.write_text(render(note))
+    tmp.write_text(render(note), encoding="utf-8")
     tmp.replace(path)
     return path
 

@@ -120,7 +120,7 @@ def test_an_app_session_is_a_live_session_without_tmux(settings, monkeypatch):
 
 
 def test_only_claude_runs_as_an_app_session(settings, tmp_path):
-    settings.enabled_flag.write_text("1")
+    settings.enabled_flag.write_text("1", encoding="utf-8")
     with pytest.raises(sessions.SessionError, match="app session runs claude"):
         sessions.start_session(settings, tmp_path, "site", "codex", app=True)
     assert appsessions.read(settings, "site") is None
@@ -147,8 +147,8 @@ def test_the_pre_tool_hook_stays_out_of_an_app_session(settings, monkeypatch):
     monkeypatch.setenv("AAW_PROJECT", "site")
     monkeypatch.setenv("AAW_AGENT", "claude")
     monkeypatch.setenv("AAW_APP_SESSION", "1")
-    settings.enabled_flag.write_text("1")
-    settings.mobile_mode_file.write_text("manual")
+    settings.enabled_flag.write_text("1", encoding="utf-8")
+    settings.mobile_mode_file.write_text("manual", encoding="utf-8")
     monkeypatch.setattr(on_pre_tool, "decide", lambda *a: pytest.fail("the hook asked"))
     assert on_pre_tool.main() == 0
 
@@ -168,7 +168,7 @@ def host(tmp_path, monkeypatch, live_relay):  # noqa: F811 - the imported fixtur
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     fake = bin_dir / "claude"
-    fake.write_text(FAKE_CLAUDE.format(python=sys.executable))
+    fake.write_text(FAKE_CLAUDE.format(python=sys.executable), encoding="utf-8")
     fake.chmod(0o755)
     agent_log = tmp_path / "claude.log"
     monkeypatch.setenv("FAKE_CLAUDE_LOG", str(agent_log))
@@ -184,12 +184,12 @@ def host(tmp_path, monkeypatch, live_relay):  # noqa: F811 - the imported fixtur
     settings.state_dir.mkdir()
     ident = load_or_create_identity(settings)
     key = load_or_create_key(settings.session_key_file)
-    settings.enabled_flag.write_text("1")
+    settings.enabled_flag.write_text("1", encoding="utf-8")
     project = tmp_path / "proj"
     project.mkdir()
 
     def notes() -> list[dict]:
-        return [json.loads(ln) for ln in agent_log.read_text().splitlines()] if agent_log.exists() else []
+        return [json.loads(ln) for ln in agent_log.read_text(encoding="utf-8").splitlines()] if agent_log.exists() else []
 
     try:
         yield settings, ident, key, project, live_relay, notes
@@ -296,7 +296,7 @@ def test_app_session_end_to_end(host):
         assert _poll_until(lambda: status() == "stopped", timeout=45)
         assert _poll_until(lambda: sessions.daemon_pid(settings, SESSION_ID) is None, timeout=30)
         assert not appsessions.exists(settings, SESSION_ID)
-        local = (settings.sessions_dir / f"{SESSION_ID}.jsonl").read_text()
+        local = (settings.sessions_dir / f"{SESSION_ID}.jsonl").read_text(encoding="utf-8")
         assert "Claude Code ended (exit 3)" in local
         phone.close()
     finally:
@@ -454,7 +454,7 @@ def test_an_empty_answer_or_one_already_written_is_not_written_again(tmp_path):
     s = _command_session(tmp_path)
     s.local_command = "/clear"
     s.on_message({"type": "result", "subtype": "success", "result": ""})
-    (tmp_path / "proj.jsonl").write_text('{"type": "message", "role": "assistant", "content": "Usage: 4%"}\n')
+    (tmp_path / "proj.jsonl").write_text('{"type": "message", "role": "assistant", "content": "Usage: 4%"}\n', encoding="utf-8")
     s.local_command = "/usage"
     s.on_message({"type": "result", "subtype": "success", "result": "Usage: 4%"})
     assert s.transport.messages == []
