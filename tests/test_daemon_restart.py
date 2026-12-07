@@ -349,3 +349,15 @@ def test_start_session_tells_the_daemon_its_agent_is_new(monkeypatch, tmp_path):
     assert launched[0][-1] == "--new-agent"
     assert "--new-agent" not in launched[1]
     assert launched[0][launched[0].index("--project-id") + 2] == "--agent"  # how daemons are found
+
+
+def test_a_screen_question_waits_for_a_hooks_card():
+    class T:
+        def __init__(self, pending):
+            self.doc = {"pending_question_id": pending}
+
+        def get_project(self):
+            return self.doc
+
+    assert daemon.hook_card_waiting(T("hook-card"))
+    assert not daemon.hook_card_waiting(T(""))

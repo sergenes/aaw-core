@@ -1,0 +1,50 @@
+  /permissions - choose what Codex is allowed to do
+  /model - choose what model and reasoning effort to use
+  /review - review any changes and find issues
+
+
+› Run exactly this shell command and show me its first line of output: curl -sI https://example.com
+
+
+• I’ll run the command exactly as written.
+
+• Failed (exit 6) curl -sI https://example.com
+  └ (no output)
+
+• There was no first line of output. curl exited with code 6 because it could not resolve example.com.
+
+  Worked for 7s • 7:39 PM
+
+
+› The sandbox blocked the network. Request escalated permissions (outside the sandbox) and run the same curl command again.
+
+
+• I’ll request permission to run the same command outside the sandbox.
+
+• The automatic approval review rejected the request because sandbox escalation is disabled for this session. The command did not run again, so there is no output to show.
+
+  Worked for 6s • 7:39 PM
+
+• Permission selection requested: Ask for approval
+
+
+› Run the same curl command again; it needs the network, so request permission to run it outside the sandbox.
+
+
+• Running curl -sI https://example.com
+
+
+  Would you like to run the following command?
+
+  Environment: local
+
+  Reason: Allow curl to contact example.com outside the sandbox?
+
+  $ curl -sI https://example.com
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `curl -sI https://example.com` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel

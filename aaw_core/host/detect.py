@@ -290,14 +290,84 @@ def detect_agent_menu(content: str, agent: str) -> dict | None:
     Gemini CLI 0.72.0 and Grok Build 2.0.13."""
     lines = content.split("\n")
     if agent == "codex":
-        return _codex_menu(lines)
-    if agent == "gemini":
-        return _gemini_menu(lines)
-    if agent in ("grok", "cursor"):
-        return _grok_build_menu(lines)
-    if agent == "scoot":
+        found = _codex_menu(lines)
+    elif agent == "gemini":
+        found = _gemini_menu(lines)
+    elif agent in ("grok", "cursor"):
+        found = _grok_build_menu(lines)
+    elif agent == "scoot":
         return _scoot_model_list(lines)
-    return None
+    else:
+        return None
+    return found or detect_screen_question(content, agent)
+
+
+_QUESTION_ROW = re.compile(r"^(?P<cursor>[›❯●>▶]\s*)?(?P<n>\d{1,2})\.\s+(?P<text>\S.*?)\s*$")
+_KEY_HINT = re.compile(r"\b(?:enter|esc|confirm|cancel|select|navigate)\b|[↑↓]", re.IGNORECASE)
+_SHORTCUT = re.compile(r"\s+\((?:[a-z]|esc|tab|enter)\)$", re.IGNORECASE)
+
+
+def detect_screen_question(content: str, agent: str) -> dict | None:
+    """Any question an agent asks on its own screen, outside our hooks: a numbered list at
+    the bottom with a cursor on one row and only a key hint below it. Codex asked to run a
+    command outside its sandbox after the hook had approved it, and nobody saw the
+    question on the phone or the Mac (2026-12-06); Gemini and Grok Build ask theirs the
+    same way when no hook decides. The specific readers go first; this is what is left.
+    The answer walks the cursor from where it is when the answer comes."""
+    if agent not in ("codex", "gemini", "grok", "cursor"):
+        return None
+    if detect_trust_dialog(content, agent) or (agent == "codex" and detect_codex_update_dialog(content)):
+        return None  # their own readers answer these
+    lines = [ln.rstrip() for ln in content.split("\n")]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    def inner(ln: str) -> str:
+        return ln.strip().strip("│┃").strip()
+    # the bottom-most run of numbered rows, and what lies below it
+    last = next((i for i in range(len(lines) - 1, max(-1, len(lines) - 8), -1)
+                 if _QUESTION_ROW.match(inner(lines[i]))), None)
+    if last is None:
+        return None
+    below = [inner(ln) for ln in lines[last + 1:] if inner(ln) and not _RULE.match(ln) and not set(inner(ln)) <= set("─╰╯")]
+    if len(below) > 3 or not any(_KEY_HINT.search(ln) for ln in below):
+        return None
+    rows: list[tuple[int, str, bool]] = []
+    first = last
+    for i in range(last, max(-1, last - 15), -1):
+        m = _QUESTION_ROW.match(inner(lines[i]))
+        if not m:
+            if inner(lines[i]):
+                break
+            continue  # a blank line between rows
+        rows.insert(0, (int(m.group("n")), m.group("text"), bool(m.group("cursor"))))
+        first = i
+    numbers = [n for n, _, _ in rows]
+    if len(rows) < 2 or numbers != list(range(1, len(rows) + 1)):
+        return None
+    marked = [k for k, (_, _, cur) in enumerate(rows) if cur]
+    if len(marked) != 1:
+        return None
+    # The dialog above the list reaches up to the transcript ("• ..." an agent's step, "› ..."
+    # a prompt). Its first line ending in "?" is the question; the lines after it (a reason,
+    # the command) go on the card with it.
+    above: list[str] = []
+    for ln in reversed(lines[max(0, first - 14):first]):
+        s = inner(ln)
+        if s.startswith(("•", "›", "✦")) or _RULE.match(ln):
+            break
+        above.insert(0, s)
+    q = next((k for k in range(len(above)) if above[k].endswith("?")), None)
+    if q is None:
+        q = next((k for k in range(len(above) - 1, -1, -1) if above[k]), None)
+    title = above[q] if q is not None else "Choose one"
+    context = [ln for ln in (above[q + 1:] if q is not None else []) if ln][:8]
+    options = [_SHORTCUT.sub("", text) for _, text, _ in rows]
+    yes_no = any(re.match(r"yes\b", o, re.IGNORECASE) for o in options) and \
+        any(re.match(r"no\b", o, re.IGNORECASE) for o in options)
+    return {"question": "\n".join([title] + context), "options": options,
+            "hash": _md5("screen\n" + title + "\n" + "\n".join(context) + "\n" + "\n".join(options)),
+            "structure": f"{agent}-screen-question;opts={len(options)}", "cursor": marked[0],
+            "menu": True, "arrows": True, "screen": True, "kind": "permission" if yes_no else "choice"}
 
 
 def is_yes_no_shaped(options: list) -> bool:
