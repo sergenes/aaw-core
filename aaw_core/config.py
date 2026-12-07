@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -119,6 +120,19 @@ class Settings:
     @property
     def logs_dir(self) -> Path:
         return self.state_dir / "logs"
+
+
+def make_private(state_dir: Path) -> None:
+    """The state dir holds the feeds in plaintext, the key and the identity: only its owner
+    may enter it, whatever the umask made it (it was 0755, review 2026-12-06). A symlink is
+    left alone; a failure is not fatal."""
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        st = os.lstat(state_dir)
+        if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and st.st_mode & 0o077:
+            os.chmod(state_dir, 0o700)
+    except OSError:
+        pass
 
 
 def save_config(state_dir: Path, **fields) -> Path:

@@ -1,0 +1,33 @@
+🛴 scoot
+HELLO
+❯ Write the numbers from 1 to 300, one per line, each with its prime factors.
+──────── end of resumed history ────────
+Sun Dec 06 · 15:16
+❯ /model
+models  (preference: openai/chat-latest → active: openai/chat-latest)
+  saved: this folder (none) · everywhere openai/chat-latest
+  openai
+    openai/chat-latest ← active
+    openai/o3-2025-04-16
+    openai/gpt-4.1-mini
+    openai/gpt-5.2-2025-12-11
+    openai/gpt-4o-mini
+    openai/gpt-image-2.5-sunburst
+    openai/gpt-image-2.5-flare-2026-09-08
+    openai/gpt-6-luna
+    … +89 more · /model openai to list them
+  ollama
+    ollama/llama3.2:latest
+    ollama/qwen2.5:latest
+    ollama/mistral:latest
+    ollama/codestral:22b
+  use: /model <provider/model> · /model default · /model auto (pick per task) · add 'everywhere' for all folders · /model forget
+Sun Dec 06 · 15:20
+❯ /model openai/chat-latest
+model set to openai/chat-latest; saved for this folder.
+
+
+
+›
+
+ ╭o o╮  │  ⏻ openai  │  ⌂ t-scoot·f02c  │  ⚙ openai/chat-latest  │  ◈ auto-read  │  ▤ ctx 320 (0%) · Σ 2.4k tok  │  ✉ 3

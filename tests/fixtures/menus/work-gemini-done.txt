@@ -1,0 +1,40 @@
+  incandescent blade.
+
+  Arthur wound the counterweight clockwork with rhythmic precision. The brass gears ticked in deliberate cadence,
+  turning the great glass cage slowly through the gloom. Outside, the world was drowned in black water and screaming
+  wind, visibility sheared down to a few yards of frothing spray.
+
+  Then came the shudder.
+
+  A rogue wave broke abnormally high, its crest battering the gallery rail and sending a deluge cascading against the
+  outer panes. Inside, the winding cable slipped from its drum with a dry, metallic screech. The rotation halted; the
+  beam froze, casting an unmoving swath of amber into the teeth of the storm.
+
+  A stationary beacon was a death sentence to mariners who navigated by the rhythm of Cape Sorrow’s three-second sweep.
+
+  Without hesitation, Arthur grabbed the manual crank. His hands, weathered and scarred by decades of salt and
+  machinery, locked around the chilled steel handle. Planting his boots wide on the damp deck plates, he pushed. The
+  lens resisted, stubborn and immense, but Arthur leaned his entire weight against the lever, marching in a tight,
+  unending circle.
+
+  One revolution. Two. Three.
+
+  Through the salt-streaked glass, the rotating beam sliced into the black expanse, catching the ghost-white sails of a
+  coastal schooner running wild before the wind, heading directly for the reef’s submerged horns. The flash caught her
+  captain’s eye; even through the gale, Arthur saw her rudder bite, her canvas billow as she tacked hard to starboard,
+  slipping narrowly into the deep-water channel.
+
+  Arthur did not stop. Until dawn broke thin and slate-gray, he kept the circle turning, faithful to the silent creed of
+  the light.
+
+
+                                                                                                        ? for shortcuts
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Shift+Tab to accept edits                                                                             1 GEMINI.md file
+▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
+ >   Type your message or @path/to/file
+▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+ workspace (/directory)                                                           branch       sandbox           /model
+ ~/proj        main         no sandbox          Auto
+
+
