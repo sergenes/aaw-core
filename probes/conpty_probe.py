@@ -215,6 +215,7 @@ def main() -> int:
         "gemini-norelaunch": ["gemini"],
         "grok": ["grok"],
         "scoot": ["scoot"],
+        "copilot": ["copilot"],
         "python-repl": [sys.executable, "-q"],
     }
     only = sys.argv[1:] or list(agents)

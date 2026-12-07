@@ -30,8 +30,8 @@ jobs:
       - name: the agents, from npm, not logged in
         shell: bash
         run: |
-          npm install -g @anthropic-ai/claude-code @openai/codex @google/gemini-cli
-          for a in claude codex gemini; do echo "$a: $(command -v $a)"; $a --version || true; done
+          npm install -g @anthropic-ai/claude-code @openai/codex @google/gemini-cli @github/copilot
+          for a in claude codex gemini copilot; do echo "$a: $(command -v $a)"; $a --version || true; done
       - name: Grok Build (x.ai's installer), not logged in
         shell: pwsh
         continue-on-error: true
