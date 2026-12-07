@@ -155,6 +155,151 @@ def detect_permission_prompt(content: str) -> dict | None:
     }
 
 
+# ── menus the other agents draw (/model, /permissions, /review, ...) ─────────
+
+_RULE = re.compile(r"^\s*─{10,}\d*─?\s*$")
+
+
+def _menu_result(title: str, options: list[str], cursor: int | None, agent: str) -> dict | None:
+    if len(options) < 2 and agent != "grok":
+        return None
+    if not options:
+        return None
+    # Columns become " · " on the card, and the hash ignores the cursor: moving it on the
+    # computer is not a new menu.
+    options = [re.sub(r"\s{2,}", " · ", o).strip() for o in options]
+    return {"question": title or "Choose one", "options": options, "hash": _md5(title + "\n" + "\n".join(options)),
+            "structure": f"{agent}-menu;opts={len(options)}", "cursor": cursor, "menu": True, "arrows": True}
+
+
+def _codex_menu(lines: list[str]) -> dict | None:
+    """Codex's selection list: a title, rows "  1. Name   Description" with a "› " cursor,
+    a "↓" or "↑" row when it scrolls, and a footer ending in "esc back" or "esc close"."""
+    footer = next((i for i in range(len(lines) - 1, -1, -1)
+                   if re.search(r"\besc (?:back|close)\s*$", lines[i].strip())), None)
+    if footer is None:
+        return None
+    row = re.compile(r"^\s*(›\s*)?(\d+)\.\s+(.+?)\s*$")
+    found = []
+    i = footer - 1
+    while i >= 0 and footer - i <= 40:
+        s = lines[i].strip()
+        m = row.match(lines[i])
+        if m:
+            found.insert(0, (int(m.group(2)), m.group(3), bool(m.group(1))))
+        elif found and s not in ("↓", "↑"):  # the scroll marker sits inside the list
+            break
+        i -= 1
+    if len(found) < 2:
+        return None
+    nums = [n for n, _, _ in found]
+    if nums != list(range(nums[0], nums[0] + len(nums))):
+        return None
+    title = ""
+    for j in range(i, max(-1, i - 4), -1):
+        if lines[j].strip():
+            title = lines[j].strip()
+            break
+    if re.search(r"would you like|approv|allow", title, re.IGNORECASE):
+        return None  # an approval: the PreToolUse hook sends its card
+    cursor = next((k for k, f in enumerate(found) if f[2]), None)
+    return _menu_result(title, [t for _, t, _ in found], cursor, "codex")
+
+
+def _gemini_menu(lines: list[str]) -> dict | None:
+    """Gemini CLI's dialogs: a box with a title, rows "● 1. Auto" (● marks the current
+    one) each with an optional description line below, and "(Press Esc to close)"."""
+    if not any("Press Esc to close" in ln or "esc to close" in ln.lower() for ln in lines):
+        return None
+    body = [re.sub(r"^\s*│\s?", "", re.sub(r"\s*│\s*$", "", ln)) for ln in lines]
+    row = re.compile(r"^\s*([●○◉>]\s*)?(\d+)\.\s+(.+?)\s*$")
+    found, first = [], None
+    for i, ln in enumerate(body):
+        m = row.match(ln)
+        if m:
+            if first is None:
+                first = i
+            found.append((int(m.group(2)), m.group(3), bool(m.group(1) and m.group(1).strip() in ("●", "◉", ">"))))
+    if len(found) < 2 or [n for n, _, _ in found] != list(range(1, len(found) + 1)):
+        return None
+    title = next((body[j].strip() for j in range(first - 1, max(-1, first - 6), -1)
+                  if body[j].strip() and not set(body[j].strip()) <= set("─╭╮")), "")
+    if re.search(r"allow|approv|trust", title + " " + found[0][1], re.IGNORECASE):
+        return None  # a tool approval (the BeforeTool hook sends its card) or the trust dialog
+    cursor = next((k for k, f in enumerate(found) if f[2]), None)
+    return _menu_result(title, [t for _, t, _ in found], cursor, "gemini")
+
+
+def _grok_build_menu(lines: list[str]) -> dict | None:
+    """Grok Build's picker: rows between two rules right above the input box, the chosen
+    one marked "❯", while the input shows the command's hint ("/model <model> [window]
+    [effort]"). When the user is only typing a command the same frame lists "/" commands
+    (an autocomplete), and that is never a card."""
+    box = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].strip().startswith("╭")), None)
+    if box is None or box + 1 >= len(lines):
+        return None
+    m = re.match(r"^\s*│\s*❯\s*(/\S+)\s+<", lines[box + 1])
+    if not m:
+        return None
+    rules = [i for i in range(box) if _RULE.match(lines[i])]
+    if len(rules) < 2 or rules[-1] != box - 1:
+        return None
+    rows = [ln for ln in lines[rules[-2] + 1: rules[-1]] if ln.strip()]
+    if not rows or any(re.match(r"^\s*(?:❯\s*)?/", r) for r in rows):
+        return None
+    options, cursor = [], None
+    for k, r in enumerate(rows):
+        s = r.strip()
+        if s.startswith("❯"):
+            cursor = k
+            s = s[1:].strip()
+        options.append(s)
+    return _menu_result(f"{m.group(1)}: choose one", options, cursor, "grok")
+
+
+def _scoot_model_list(lines: list[str]) -> dict | None:
+    """scoot's /model prints its models as text and ends with "use: /model <provider/model>
+    ...", then waits at its "›" prompt. It is a card while that list is the last thing on
+    screen; the answer is typed as "/model <id>". The list scrolls up once a model is set."""
+    rows = [ln for ln in lines if ln.strip()]
+    use = next((i for i in range(len(rows) - 1, max(-1, len(rows) - 5), -1)
+                if rows[i].strip().startswith("use: /model <provider/model>")), None)
+    if use is None:
+        return None
+    start = next((i for i in range(use - 1, max(-1, use - 60), -1) if rows[i].strip().startswith("models ")), None)
+    if start is None:
+        return None
+    options, cursor = [], None
+    for ln in rows[start + 1: use]:
+        m = re.match(r"^\s{3,}([\w.-]+/\S+)(\s+←\s*active)?\s*$", ln)
+        if m:
+            if m.group(2):
+                cursor = len(options)
+            options.append(m.group(1) + (" (current)" if m.group(2) else ""))
+    if len(options) < 2:
+        return None
+    return {"question": "Which model should scoot use?", "options": options,
+            "hash": _md5("scoot-models\n" + "\n".join(options)), "structure": f"scoot-models;opts={len(options)}",
+            "cursor": cursor, "menu": True, "answer_text": "/model {}"}
+
+
+def detect_agent_menu(content: str, agent: str) -> dict | None:
+    """A selection menu Codex, Gemini CLI or Grok Build opened (/model and the like), in
+    the shape detect_permission_prompt returns for Claude Code's, with "arrows": the
+    answer walks the cursor and presses Enter. Captured 2026-12-06 from Codex 0.162.1,
+    Gemini CLI 0.72.0 and Grok Build 2.0.13."""
+    lines = content.split("\n")
+    if agent == "codex":
+        return _codex_menu(lines)
+    if agent == "gemini":
+        return _gemini_menu(lines)
+    if agent in ("grok", "cursor"):
+        return _grok_build_menu(lines)
+    if agent == "scoot":
+        return _scoot_model_list(lines)
+    return None
+
+
 def is_yes_no_shaped(options: list) -> bool:
     """A genuine Yes / Yes-for-session / No prompt: 2-3 options with a Yes and a No.
     Gates auto-approve, since a cursor-only match (the plan-approval menu, a custom
@@ -516,9 +661,18 @@ def session_ended(pane: str) -> bool:
     return SESSION_ENDED_SENTINEL in tail
 
 
-def detect_idle_prompt(pane: str) -> bool:
-    """Claude is at the ❯ input prompt and not processing (no spinner anywhere). The trust
+def detect_idle_prompt(pane: str, agent: str = "claude") -> bool:
+    """The agent waits at its input prompt and no turn runs. For the other agents a hook
+    reports the end of a turn, but a command that runs no turn (picking a model) fires
+    none, and the session stayed "working" (2026-12-06), so each prompt is known here:
+    Codex's "› " input with "? for shortcuts" and no "esc to interrupt"; Gemini's "Type
+    your message" with no "esc to cancel"; Grok Build's footer ("[unified]") with no
+    "Ctrl+c:cancel". The old Grok CLI and the old Cursor CLI are not read here.
+
+    Claude is at the ❯ input prompt and not processing (no spinner anywhere). The trust
     dialog's "❯ No, exit" is a cursor on an option, not the input prompt."""
+    if agent != "claude":
+        return _other_agent_idle(pane, agent)
     # Claude Code 2.x: the ❯ composer stays visible for the whole turn and the spinner
     # glyphs changed, so the shortcut row is the reliable signal. It reads "esc to
     # interrupt" during the turn and "? for shortcuts" at the real idle prompt
@@ -534,6 +688,29 @@ def detect_idle_prompt(pane: str) -> bool:
     if any(ln.startswith(("Enter to confirm", "Space to select")) for ln in tail):
         return False
     return any(ln.startswith("❯") for ln in tail)
+
+
+def _other_agent_idle(pane: str, agent: str) -> bool:
+    tail = [ln.strip() for ln in pane.split("\n") if ln.strip()][-8:]
+    if agent == "codex":
+        return ("esc to interrupt" not in pane and any(ln.startswith("›") for ln in tail)
+                and any("? for shortcuts" in ln for ln in tail))
+    if agent == "gemini":
+        return "Type your message" in pane and "esc to cancel" not in pane
+    if agent in ("grok", "cursor"):
+        return (any("[unified]" in ln for ln in tail) and "Ctrl+c:cancel" not in pane
+                and any(re.match(r"^│\s*❯", ln) for ln in tail))
+    return False
+
+
+def scoot_status_model(pane: str) -> str:
+    """The model scoot runs, from its status bar ("│  ⚙ openai/chat-latest  │"), which
+    follows a /model change at once. "" when the bar is not on screen."""
+    for ln in reversed(pane.split("\n")):
+        m = re.search(r"⚙\s+([^\s·]+)", ln)  # "openai/gpt-5.4·m": the effort follows a "·"
+        if m and "│" in ln:
+            return m.group(1)
+    return ""
 
 
 def detect_refused_prompt(pane: str, prompt_text: str) -> str | None:
@@ -804,6 +981,37 @@ def detect_codex_update_dialog(pane: str) -> bool:
     3. Skip until next version"). The installer turns the check off in the Codex config,
     so this is the backstop for a config the user restored or a Codex that ignored it."""
     return "Update now" in pane and ("Skip until next version" in pane or "Press enter to continue" in pane)
+
+
+def interrupt_key(pane: str, agent: str) -> str | None:
+    """The key that ends the agent's running turn and keeps the session, for /interrupt.
+    Escape does it in Claude Code, Codex, Gemini CLI and scoot (checked 2026-12-06). Grok
+    Build, which also runs as `grok` and `cursor-agent`, ignores Escape mid-turn and stops
+    on Ctrl+C, which would quit it at an empty prompt; it shows "Ctrl+c:cancel" in its
+    footer only while a turn runs, so Ctrl+C is sent only then. None: nothing to stop."""
+    if agent in ("grok", "cursor"):
+        # The footer only: an answer that quotes the legend is not a running turn, and a
+        # Ctrl+C at rest quits Grok Build (review, 2026-12-06).
+        footer = "\n".join([ln for ln in pane.splitlines() if ln.strip()][-2:])
+        if "Ctrl+c:cancel" in footer:
+            return "C-c"
+        if "[unified]" in footer or "Shift+Tab:mode" in footer:  # Grok Build at rest
+            return None
+    return "Escape"
+
+
+def blocking_view_key(pane: str, agent: str) -> str | None:
+    """A full-screen view that swallows typed text and hides the input box, and the key
+    that closes it; None when there is none. Text typed into one was lost while the feed
+    showed it as sent (2026-12-06): Claude Code's transcript view (ctrl+o, "Showing
+    detailed transcript") and Codex's pager (/diff and other long output, "q close")."""
+    if agent == "claude" and "Showing detailed transcript" in pane and "ctrl+o to toggle" in pane:
+        return "C-o"
+    if agent == "codex":
+        tail = [ln.strip() for ln in pane.splitlines() if ln.strip()][-3:]
+        if any(ln == "q close" or ln.endswith(" q close") for ln in tail) and any("to scroll" in ln for ln in tail):
+            return "q"
+    return None
 
 
 def dialog_is_open(pane: str, agent: str) -> bool:

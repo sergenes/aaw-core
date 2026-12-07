@@ -1,7 +1,7 @@
 # Agents At Work Core shell integration. Loaded by:  eval "$(aaw shell-init)"
 #
-# Typing claude, codex, gemini, grok, cursor-agent or scoot in a folder starts a
-# bridged session (tmux + daemon) and attaches to it, so the phone follows along.
+# Typing claude, codex, gemini, grok, cursor-agent, agent or scoot in a folder starts
+# a bridged session (tmux + daemon) and attaches to it, so the phone follows along.
 # Runs under bash and zsh alike.
 
 # True only for an interactive launch of the agent itself. A --version or --help
@@ -23,7 +23,9 @@ _aaw_interactive() {
 # attach to it; fall back to the plain binary when the host is off or unlinked.
 _aaw_run() {
     local agent="$1" bin="$2"; shift 2
-    if ! _aaw_interactive "$@" || [ -n "${TMUX:-}" ]; then
+    # Only a bare call is bridged: `aaw start` cannot pass arguments on, and
+    # `claude --model opus` started the default model (review, 2026-12-06).
+    if [ $# -gt 0 ] || ! _aaw_interactive || [ -n "${TMUX:-}" ]; then
         command "$bin" "$@"
         return
     fi
@@ -59,9 +61,36 @@ gemini() {
 grok() {
     if command -v _aaw_run >/dev/null 2>&1; then _aaw_run grok grok "$@"; else command grok "$@"; fi
 }
-# Cursor's CLI is cursor-agent (never bare `agent`: Grok's CLI installs one too).
+# Cursor's CLI is cursor-agent.
 cursor-agent() {
     if command -v _aaw_run >/dev/null 2>&1; then _aaw_run cursor cursor-agent "$@"; else command cursor-agent "$@"; fi
+}
+# `agent` belongs to whichever program installed it last: Grok Build (agent-host, which
+# replaces the Grok and Cursor CLIs), the Cursor CLI, or the old Grok CLI. It is bridged
+# only bare, as the session that program starts, and as the agent it really is; any
+# argument (a subcommand, a prompt) goes to the program untouched.
+agent() {
+    local kind="" target="" link=""
+    if [ "$#" -eq 0 ] && command -v _aaw_run >/dev/null 2>&1; then
+        # The file on PATH (`command -v agent` would name this function).
+        target="$(printf '%s\n' "$PATH" | tr ':' '\n' | while IFS= read -r d; do
+            [ -x "${d:-.}/agent" ] && [ ! -d "${d:-.}/agent" ] && { printf '%s\n' "${d:-.}/agent"; break; }
+        done)"
+        while [ -n "$target" ] && [ -L "$target" ]; do
+            link="$(readlink "$target")"
+            case "$link" in
+                /*) target="$link" ;;
+                *) target="$(dirname "$target")/$link" ;;
+            esac
+        done
+        case "$(basename "${target:-x}")" in
+            agent-host*) kind=grok ;;
+        esac
+        case "$target" in
+            */cursor-agent*|*/.cursor/*|*/cursor/*) [ -z "$kind" ] && kind=cursor ;;
+        esac
+    fi
+    if [ -n "$kind" ]; then _aaw_run "$kind" agent; else command agent "$@"; fi
 }
 # scoot's non-REPL invocations go straight to the real binary.
 scoot() {

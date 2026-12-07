@@ -186,7 +186,9 @@ def session_path(project: str) -> str | None:
 
 
 def attach_command(project: str) -> str:
-    return f"tmux attach -t ={tmux_session(project)}"
+    # Quoted: zsh reads a word that starts with "=" as the path of a command by that name
+    # ("zsh: aaw-x not found", 2026-12-06), and the "=" keeps tmux to the exact name.
+    return f"tmux attach -t {tmux.sh_quote('=' + tmux_session(project))}"
 
 
 # ── daemons ───────────────────────────────────────────────────────────────────

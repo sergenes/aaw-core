@@ -15,6 +15,7 @@ already-shipped phone apps read and write. Do not change them.
 from __future__ import annotations
 
 import base64
+import binascii
 import json
 import os
 from pathlib import Path
@@ -32,19 +33,48 @@ def generate_key_b64() -> str:
     return base64.b64encode(os.urandom(KEY_BYTES)).decode()
 
 
+def _valid_key(text: str) -> bool:
+    try:
+        return len(base64.b64decode(text, validate=True)) == KEY_BYTES
+    except (ValueError, binascii.Error):
+        return False
+
+
 def load_or_create_key(path: Path) -> str:
-    """Return the base64 key stored at ``path``, creating it (mode 0600) if missing."""
-    if path.exists():
-        key_b64 = path.read_text().strip()
-        if len(base64.b64decode(key_b64)) != KEY_BYTES:
-            raise ValueError(f"{path}: not a {KEY_BYTES}-byte key")
-        return key_b64
+    """Return the base64 key stored at ``path``, creating it (mode 0600) if missing.
+
+    Two processes creating it at once agree on one key: each writes its own to a private
+    file and links it into place, and the one that loses reads the winner's (review,
+    2026-12-06: both returned their own, so one encrypted with a key no phone had). A key
+    file others can read is made private; a damaged one is set aside, so `aaw link` can
+    make a new key instead of failing on it."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    key_b64 = generate_key_b64()
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(key_b64)
-    return key_b64
+    for _ in range(3):
+        try:
+            key_b64 = path.read_text().strip()
+        except FileNotFoundError:
+            key_b64 = None
+        if key_b64 is not None:
+            if _valid_key(key_b64):
+                if path.stat().st_mode & 0o077:
+                    path.chmod(0o600)
+                return key_b64
+            path.replace(path.with_name(path.name + ".damaged"))
+        key_b64 = generate_key_b64()
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{os.urandom(4).hex()}")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(key_b64)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.link(tmp, path)  # fails if another process put its key there first
+            return key_b64
+        except FileExistsError:
+            continue  # read the winner's
+        finally:
+            tmp.unlink(missing_ok=True)
+    raise RuntimeError(f"{path}: could not create the key")
 
 
 def encrypt(plaintext: str, key_b64: str) -> str:

@@ -230,6 +230,11 @@ def decide(settings: Settings, project: str, agent: str, payload: dict) -> tuple
                 return block_output(agent, "No answer from the mobile app.")
         if answer == "No":
             return block_output(agent)
+        if answer is not None and answer not in ("Yes", "Yes for this session"):
+            # Only a "Yes" approves: an answer that could not be decrypted, or one from a
+            # client that sends something else, refuses (review, 2026-12-06).
+            hook_log(settings, "on_pre_tool", f"answer {answer[:40]!r} is not one of the options; refused")
+            return block_output(agent, "The answer from the phone could not be read, so nothing was approved.")
         if answer == "Yes for this session" and not always_ask:
             transport.update_project(auto_approve=True)
             transport.set_project_status("running", pending_question_id="")

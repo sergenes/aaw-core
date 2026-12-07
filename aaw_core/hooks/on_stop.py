@@ -48,6 +48,21 @@ def status_message(*, reason: str, stop_type: str, api_error_text: str, response
     return "", "success"  # a non-final stop with nothing captured (e.g. a Grok intermediate step)
 
 
+def screen_copy_posted(transport) -> bool:
+    """The daemon's copy of this turn's answer, taken from the screen, is in the feed: an
+    answer marked "screen" after the newest prompt (Gemini, review 2026-12-06)."""
+    try:
+        events = transport.local_events()[-50:]
+    except Exception:  # noqa: BLE001
+        return False
+    for e in reversed(events):
+        if e.get("type") == "message" and e.get("role") == "user":
+            return False
+        if e.get("type") == "message" and e.get("role") == "assistant" and e.get("source") == "screen":
+            return True
+    return False
+
+
 def main() -> int:
     settings, project, agent = preamble()
     # Grok sets GROK_HOOK_EVENT on every Stop/SessionEnd; use it when the agent
@@ -80,11 +95,16 @@ def main() -> int:
                 hook_log(settings, "on_stop", "transport is None (not linked?)")
             else:
                 if user_prompt:
+                    # As the prompt hook does: a prompt the daemon typed and already echoed
+                    # lands in the feed once (Gemini's showed twice, 2026-12-06).
                     transport.write_event("message", {"role": "user", "content": strip_paste_markers(user_prompt),
-                                                      "agent": agent})
-                if response_text:
+                                                      "agent": agent}, via="hook")
+                if response_text and agent == "gemini" and screen_copy_posted(transport):
+                    # The daemon posted this answer from the screen while the hook was late.
+                    hook_log(settings, "on_stop", "gemini answer already in the feed from the screen; not posted twice")
+                elif response_text:
                     transport.write_event("message", {"role": "assistant", "content": clean_box_tables(response_text),
-                                                      "agent": agent})
+                                                      "agent": agent}, source="hook")
                     if any(kw in response_text.lower() for kw in LIMIT_KEYWORDS):
                         # A rate-limit message: a reminder event lets the phone offer a
                         # local notification at reset time.

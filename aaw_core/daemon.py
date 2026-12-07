@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import signal
 import subprocess
 import sys
@@ -28,6 +29,7 @@ from aaw_core import __version__
 from aaw_core.config import Settings, load_settings
 from aaw_core.hooks import on_stop_claude
 from aaw_core.hooks.common import (
+    NO_KEY_MESSAGE,
     is_mobile_mode,
     read_key,
     set_mobile_mode,
@@ -42,8 +44,7 @@ from aaw_core.host.identity import load_identity
 from aaw_core.transport.base import typed_for
 from aaw_core.transport.relay import RelayTransport
 
-UNDELIVERED_NOTICE = ("Your message did not reach the session (tmux was unresponsive). "
-                      "Please send it again.")
+UNDELIVERED_NOTICE = "Your message did not reach the session. Please send it again."
 # The agent exited or was killed and its pane is still open (tmux.agent_gone).
 AGENT_GONE_CHECK_S = 2.0
 AGENT_GONE_STREAK = 3  # checks in a row before the session is called stopped
@@ -76,6 +77,18 @@ def trust_answer_keys(pane: str, agent: str, dialog_hash: str | None, answer: st
     return keys
 
 
+def retire_card(transport: RelayTransport, question_id: str | None) -> None:
+    """The card this daemon posted is over: clear it, unless a newer card (a hook's) took
+    its place meanwhile; clearing that one too left the agent waiting with no card on the
+    phone (review, 2026-12-06). An unreadable project clears it, as before."""
+    current = project_doc(transport).get("pending_question_id")
+    if current and question_id and current != question_id:
+        transport.set_project_status("running")
+        log(f"a newer card ({str(current)[:8]}) waits; it stays")
+        return
+    transport.set_project_status("running", pending_question_id="")
+
+
 def build_transport(settings: Settings, project_id: str) -> RelayTransport | None:
     if not settings.relay_url:
         log("no relay configured (set AAW_RELAY_URL); cannot bridge this session", err=True)
@@ -83,6 +96,9 @@ def build_transport(settings: Settings, project_id: str) -> RelayTransport | Non
     ident = load_identity(settings)
     if ident is None:
         log("this host is not set up yet; run `aaw link` first", err=True)
+        return None
+    if read_key(settings) is None:
+        log(NO_KEY_MESSAGE.format(path=settings.session_key_file), err=True)
         return None
     # The supervisor owns the computer's name in its document; a daemon's heartbeat carries
     # only last_seen and status.
@@ -171,6 +187,14 @@ def forward_text(transport: RelayTransport, session: str, agent: str, text: str,
     return False
 
 
+AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini CLI", "grok": "Grok",
+                "cursor": "Cursor", "scoot": "scoot"}
+
+
+def agent_label(agent: str) -> str:
+    return AGENT_LABELS.get(agent, agent.capitalize())
+
+
 def agent_gone_notice(agent: str) -> str:
     return f"{agent.capitalize()} is no longer running. Restart the session to continue."
 
@@ -214,6 +238,138 @@ def flush_pending_message(transport: RelayTransport, session: str, agent: str) -
 # How long a delivered prompt is watched for a refusal. A refusal renders within a
 # second or two; a turn that starts shows "esc to interrupt" and ends the watch.
 REFUSAL_WINDOW_S = 25.0
+
+
+# Commands that start a new conversation. Claude Code's /clear resets the feed through
+# its SessionStart hook; these agents run no such hook of ours (a new Codex hook loses
+# Codex's trust), so the daemon resets the feed when it delivers one. Commands typed in
+# the terminal itself are not seen. Captured 2026-12-06: Codex 0.162.1, Grok Build 2.0.13
+# (also `cursor-agent`), Gemini CLI 0.72.0.
+RESET_COMMANDS = {"codex": ("/new", "/clear"), "grok": ("/new", "/clear"), "cursor": ("/new", "/clear"),
+                  "gemini": ("/clear",)}
+# What each agent prints when its context was compacted; no hook reports it, so the
+# daemon watches the screen after it delivers the command and posts the line.
+COMPACT_RESULTS = {
+    "codex": ("/compact", re.compile(r"Context compacted\b[^\n]*")),
+    "grok": ("/compact", re.compile(r"Compaction completed in [\d.]+\s*s\.?")),
+    "cursor": ("/compact", re.compile(r"Compaction completed in [\d.]+\s*s\.?")),
+    "gemini": ("/compress", re.compile(r"Chat history compressed from [\d,]+ to [\d,]+ tokens\.?")),
+}
+COMPACT_WATCH_S = 300.0
+
+
+# Gemini runs our AfterAgent hook, which writes each answer. The daemon's screen capture
+# is the fallback for a turn the hook did not report; it waits this long after Gemini goes
+# idle (the hook wrote 0.4 s after the capture used to, 1.5 s after idle).
+GEMINI_HOOK_GRACE_S = 6.0
+
+
+def answered_since_last_prompt(transport, source: str = "hook") -> bool:
+    """The feed has an answer from ``source`` after its newest prompt. Only the agent's
+    own answer counts: a /status or /usage reply after the prompt suppressed Gemini's real
+    answer when any assistant message counted (review, 2026-12-06)."""
+    try:
+        events = transport.local_events()[-50:]
+    except Exception:  # noqa: BLE001
+        return False
+    for e in reversed(events):
+        if e.get("type") == "message" and e.get("role") == "assistant" and e.get("source") == source:
+            return True
+        if e.get("type") == "message" and e.get("role") == "user":
+            return False
+    return False
+
+
+def watch_scoot(transport: RelayTransport, pane: str, turn_watch: dict, model_seen: str) -> str:
+    """scoot's model as its status bar shows it, published when it changes: the one the
+    session started with came from an old saved session (2026-12-06: "qwen2.5" while
+    scoot ran openai/chat-latest), and /model fires no hook. And idle after a slash
+    command that ran no turn (/model), which no hook reports either; scoot's own idle is
+    left to its hooks otherwise, which a phone approval depends on. Returns the model seen."""
+    model = detect.scoot_status_model(pane)
+    if model and model != model_seen:
+        try:
+            transport.update_project(model=model)
+            log(f"scoot model: {model}")
+            model_seen = model
+        except Exception as e:  # noqa: BLE001
+            log(f"scoot model update failed: {e}", err=True)
+    since = turn_watch.get("slash_since")
+    if since is not None:
+        waited = time.monotonic() - since
+        if waited > 30:
+            turn_watch.pop("slash_since", None)  # it started a turn; its Stop hook reports the end
+        elif (waited >= 2.0 and "╭o o╮" in pane and "╭> >╮" not in pane
+              and not detect.detect_agent_menu(pane, "scoot")):  # its card waits on the phone
+            turn_watch.pop("slash_since", None)
+            if project_doc(transport).get("pending_question_id"):
+                return model_seen  # a tool approval waits on a card; idle would clear it
+            try:
+                transport.set_project_status("idle", pending_question_id="")
+                log("scoot back at its prompt after a command; wrote idle")
+            except Exception as e:  # noqa: BLE001
+                log(f"idle status write failed: {e}", err=True)
+    return model_seen
+
+
+def is_reset_command(agent: str, text: str) -> bool:
+    return text.strip().split(" ")[0] in RESET_COMMANDS.get(agent, ())
+
+
+def is_compact_command(agent: str, text: str) -> bool:
+    entry = COMPACT_RESULTS.get(agent)
+    return bool(entry) and text.strip().split(" ")[0] == entry[0]
+
+
+def compact_results(agent: str, pane: str) -> tuple[int, str]:
+    """How many "compacted" lines the screen shows, and the last one."""
+    found = COMPACT_RESULTS[agent][1].findall(pane)
+    return len(found), (found[-1] if found else "")
+
+
+RESET_CONFIRM_S = 5.0
+
+
+def reset_confirmed(session: str, command: str, before: str, wait: float = RESET_CONFIRM_S) -> bool:
+    """Whether the agent took a /new or /clear: the command left the input rows, or the
+    screen lost most of the conversation it showed. Typed and Enter pressed is not enough
+    to wipe the feed (review, 2026-12-06)."""
+    old = {ln.strip() for ln in before.splitlines() if len(ln.strip()) > 8}
+    deadline = time.monotonic() + wait
+    while True:
+        pane = tmux.visible_pane(session)
+        rows = [ln for ln in pane.splitlines() if ln.strip()]
+        if not any(command in ln for ln in rows[-10:]):
+            return True
+        if old and len(old & {ln.strip() for ln in rows}) <= len(old) // 3:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
+
+
+def watch_for_compact(transport: RelayTransport, agent: str, pane: str, turn_watch: dict) -> None:
+    """Post the agent's "compacted" line to the feed once, after a compact command. A new
+    one is one more than the screen had when the command went, or a different last one
+    (a cleared screen). The first one on the screen and its text alone missed a second
+    compaction under an earlier one, or with the same words (review, 2026-12-06)."""
+    since = turn_watch.get("compact_since")
+    if since is None:
+        return
+    if time.monotonic() - since > COMPACT_WATCH_S:
+        turn_watch.pop("compact_since", None)
+        return
+    count, last = compact_results(agent, pane)
+    base_count, base_last = turn_watch.get("compact_base") or (0, "")
+    if not count or (count <= base_count and last == base_last):
+        return
+    turn_watch.pop("compact_since", None)
+    line = last.strip().rstrip(".") + "."
+    try:
+        transport.write_event("message", {"role": "assistant", "content": line, "agent": agent})
+        log(f"compact result posted: {line!r}")
+    except Exception as e:  # noqa: BLE001
+        log(f"could not post the compact result: {e}", err=True)
 
 
 def watch_for_refusal(transport: RelayTransport, settings: Settings, agent: str, pane: str,
@@ -336,9 +492,28 @@ def handle_command(cmd: dict, transport: RelayTransport, settings: Settings, *, 
                 log(f"could not post the agent-gone notice: {e}", err=True)
             return
         transport.set_project_status("running")
+        reset = is_reset_command(agent, args)
+        before_reset = tmux.visible_pane(session) if reset else ""
+        compact = is_compact_command(agent, args)
+        if compact and turn_watch is not None:
+            # What the screen shows now is earlier compactions, not this one's.
+            turn_watch["compact_base"] = compact_results(agent, tmux.visible_pane(session))
         if not forward_text(transport, session, agent, args, turn_watch, command_id=cmd.get("id"),
                             sender=transport.sender_of(cmd)):
             report_undelivered(transport)
+            return
+        if agent == "scoot" and args.startswith("/") and turn_watch is not None:
+            turn_watch["slash_since"] = time.monotonic()  # most run no turn; see watch_scoot
+        if reset and not reset_confirmed(session, args, before_reset):
+            log(f"{args.split(' ')[0]}: the agent did not show a new conversation; the feed is kept")
+        elif reset:
+            # A new conversation: the feed starts over with it, as after /restart.
+            transport.clear_events()
+            transport.init_local_log(is_reconnect=False)
+            update_subagents(settings, project_id, clear=True)
+            log(f"{args.split(' ')[0]}: a new conversation; the feed was reset")
+        elif compact and turn_watch is not None:
+            turn_watch["compact_since"] = time.monotonic()
 
     if command == "text":
         if args.startswith("/restart"):
@@ -347,11 +522,14 @@ def handle_command(cmd: dict, transport: RelayTransport, settings: Settings, *, 
             stop()
         elif args == "/status":
             status()
-        elif args == "/interrupt" and agent == "claude":
-            # Escape ends Claude Code's turn where it is. For the other agents the key is
-            # not verified, so "/interrupt" stays a prompt there, as it was.
-            tmux.send_keys(session, "Escape")
-            log("/interrupt: sent Escape")
+        elif args == "/interrupt":
+            key = detect.interrupt_key(tmux.visible_pane(session), agent)
+            if key:
+                tmux.send_keys(session, key)
+                log(f"/interrupt: sent {key}")
+            else:
+                log("/interrupt: no turn is running; nothing sent")
+                transport.write_notification("Nothing to stop: the agent is not working.", level="info")
         elif args == "/usage":
             usage.fetch_usage(transport, project_dir, agent)
         else:
@@ -411,11 +589,27 @@ def answer_mcp_dialog(session: str, answer: str) -> bool:
     return True
 
 
-def answer_keys(index: int, cursor: int | None) -> list[str]:
+def option_index(answer: str, options: list) -> int | None:
+    """Which option a phone answer chose: by its text, or by a stable "o<index>" id. None
+    when it matches none, an answer that could not be decrypted included: such an answer
+    must never fall through to option 0, which is usually "Yes" (review, 2026-12-06)."""
+    if answer in options:
+        return options.index(answer)
+    if answer.startswith("o") and answer[1:].isdigit() and int(answer[1:]) < len(options):
+        return int(answer[1:])
+    return None
+
+
+def answer_keys(index: int, cursor: int | None, arrows: bool = False) -> list[str]:
     """The keys that pick option `index` of a Claude Code menu. A digit picks options 1 to 9
     at once. Past that, "10" would be the keys 1 and 0, and the 1 alone picks the first
     option (seen with the /model picker, which lists up to ten models), so the answer walks
-    the cursor there with arrow keys from where the capture saw it and presses Enter."""
+    the cursor there with arrow keys from where the capture saw it and presses Enter.
+    The other agents' menus (`arrows`) are always walked: a digit is not a pick in all of
+    them, and Codex numbers a scrolled list from where its window starts."""
+    if arrows:
+        step = "Down" if index > (cursor or 0) else "Up"
+        return [step] * abs(index - (cursor or 0)) + ["Enter"]
     if index < 9 or cursor is None:
         return [str(index + 1)]
     step = "Down" if index > cursor else "Up"
@@ -555,6 +749,9 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
     perm_options: list = []
     perm_cursor: int | None = None  # the option the ❯ cursor sat on when the prompt was read
     perm_menu = False  # the prompt on screen is a menu the user opened, not a tool approval
+    perm_arrows = False  # another agent's menu: answered by walking the cursor
+    perm_answer_text = ""  # a list answered by typing a command ("/model {}", scoot)
+    scoot_model_seen = ""  # the model scoot's status bar showed last
     # The agent's "trust this folder" dialog (first open of a folder: Claude, Gemini, Grok)
     trust_question_id: str | None = None
     trust_hash: str | None = None
@@ -607,13 +804,18 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
     def perm_card(perm: dict) -> str:
         """Send a pane menu to the phone: a tool approval, or a menu the user opened."""
         if perm.get("menu"):
-            return send_question(perm["question"], perm["options"], "choice", "Claude Code menu")
+            return send_question(perm["question"], perm["options"], "choice", f"{agent_label(agent)} menu")
         return send_question(perm["question"], perm["options"], "permission", "Claude Code permission prompt")
 
     def may_auto_approve(perm: dict) -> bool:
         return not perm.get("menu") and auto_approve() and detect.is_yes_no_shaped(perm["options"])
 
     turn_watch: dict = {}
+    if agent == "scoot":
+        # A daemon that starts again (an engine update restarts them all) writes "running",
+        # and only scoot's hooks wrote "idle" after that: every scoot session read
+        # "working" after the update to 0.1.32.3 (2026-12-06). Its screen says.
+        turn_watch["slash_since"] = time.monotonic()
     while running:
         now = time.time()
 
@@ -710,6 +912,9 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                 # With room when a small terminal folds a dialog (tmux.dialog_pane).
                 pane = tmux.dialog_pane(session)
                 watch_for_refusal(transport, settings, agent, pane, turn_watch)
+                watch_for_compact(transport, agent, pane, turn_watch)
+                if agent == "scoot":
+                    scoot_model_seen = watch_scoot(transport, pane, turn_watch, scoot_model_seen)
 
                 # ── the agent's "trust this folder" dialog ─────────────────
                 trust = detect.detect_trust_dialog(pane, agent)
@@ -727,13 +932,16 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                     # its input box: a held prompt typed during the restart would be lost.
                     if trust_question_id:
                         log("trust dialog gone (answered on the desktop)")
-                    had_card = trust_question_id is not None
+                    own_card = trust_question_id
                     trust_question_id, trust_hash = None, None
                     flushed = flush_pending_message(transport, session, agent)
-                    # Its own card only: with none sent, a hook's card may be the one waiting
+                    # Its own card only, and only while it is the one waiting: with none
+                    # sent, or a newer one posted meanwhile, a hook's card may be waiting
                     # (review, 2026-12-06).
+                    waiting = project_doc(transport).get("pending_question_id") if own_card else None
+                    clear = bool(own_card) and (not waiting or waiting == own_card)
                     transport.set_project_status("running" if flushed else "idle",
-                                                 pending_question_id="" if had_card else None)
+                                                 pending_question_id="" if clear else None)
 
                 # ── Claude Code dialog for a repository's MCP servers ──────
                 mcp = detect.detect_claude_mcp_dialog(pane) if agent == "claude" else None
@@ -748,18 +956,21 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                         log("MCP server dialog detected (desktop mode; not forwarding)")
                 elif not mcp and mcp_hash:
                     if mcp_question_id:
-                        transport.set_project_status("running", pending_question_id="")
+                        retire_card(transport, mcp_question_id)
                         log("MCP server dialog gone (answered on the desktop)")
                     mcp_question_id, mcp_hash = None, None
                     flush_pending_message(transport, session, agent)
 
                 # ── Claude Code permission prompt ──────────────────────────
-                perm = detect.detect_permission_prompt(pane)
+                perm = detect.detect_permission_prompt(pane) or detect.detect_agent_menu(pane, agent)
                 if perm and perm["hash"] != perm_hash:
-                    check_claude_ui_version(settings, perm)
+                    if not perm.get("arrows"):
+                        check_claude_ui_version(settings, perm)
                     perm_hash, perm_first_seen, perm_options = perm["hash"], time.monotonic(), perm["options"]
                     perm_cursor = perm.get("cursor")
                     perm_menu = bool(perm.get("menu"))
+                    perm_arrows = bool(perm.get("arrows"))
+                    perm_answer_text = perm.get("answer_text") or ""
                     replaced = perm_question_id  # a card for the menu this one replaced
                     if may_auto_approve(perm):
                         tmux.send_keys(session, "1")  # first option: Yes
@@ -775,7 +986,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                     if replaced and perm_question_id is None:
                         # One menu replaced another between two polls, so the "gone" branch
                         # never ran: the old card would stay on the phone until the turn ended.
-                        transport.set_project_status("running", pending_question_id="")
+                        retire_card(transport, replaced)
                         log(f"earlier card {replaced[:8]} cleared (its menu was replaced)")
                 elif perm and perm["hash"] == perm_hash:
                     # A menu's hash ignores its cursor, so follow the cursor here: an answer
@@ -788,10 +999,10 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                         log("auto_approve stuck retry: resent key 1")
                 elif not perm and perm_hash:
                     if perm_question_id:
-                        transport.set_project_status("running", pending_question_id="")
+                        retire_card(transport, perm_question_id)
                         log("permission prompt gone (answered on the desktop)")
                     perm_question_id, perm_hash, perm_first_seen, perm_options = None, None, 0.0, []
-                    perm_menu = False
+                    perm_menu, perm_arrows = False, False
                     flush_pending_message(transport, session, agent)  # a message queued behind the prompt
                 elif not perm and not aq_hash and agent == "claude" and now - last_mismatch_warn >= 5.0:
                     if claude_pid is None:
@@ -833,7 +1044,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                             log("Cursor native prompt stuck retry: auto_approve is now true, sent y")
                     elif not cn and cn_hash and pane.strip():  # an empty capture is not "gone"
                         if cn_question_id:
-                            transport.set_project_status("running", pending_question_id="")
+                            retire_card(transport, cn_question_id)
                             log("Cursor native prompt gone (answered on the desktop)")
                         cn_question_id, cn_hash, cn_first_seen = None, None, 0.0
 
@@ -851,7 +1062,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                             log("AskUserQuestion detected (desktop mode; not forwarding)")
                     elif not aq and aq_hash:
                         if aq_question_id:
-                            transport.set_project_status("running", pending_question_id="")
+                            retire_card(transport, aq_question_id)
                             log("AskUserQuestion gone (answered on the desktop)")
                         aq_question_id, aq_hash, aq_options = None, None, []
 
@@ -874,7 +1085,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                 # ── idle (Claude and Codex; not scoot, whose REPL is hook-managed) ──
                 if (agent != "scoot" and not perm and not perm_hash and not aq_hash and not ms_hash and not cn_hash
                         and not trust_hash and not mcp_hash):
-                    if detect.detect_idle_prompt(pane):
+                    if detect.detect_idle_prompt(pane, agent):
                         if idle_since is None:
                             idle_since = now
                         elif now - idle_since >= 1.5 and not idle_written:
@@ -905,19 +1116,25 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                     elif not retry and pane.strip():
                         claude_retry_hash = None
 
-                # ── Gemini: no per-turn hook, capture the ✦ block when idle ──
+                # ── Gemini: the ✦ block from the screen when its AfterAgent hook wrote none ──
                 if agent == "gemini":
                     if detect.detect_gemini_idle(pane):
                         if gemini_idle_since is None:
                             gemini_idle_since = now
-                        elif now - gemini_idle_since >= 1.5 and not gemini_idle_written:
+                        elif now - gemini_idle_since >= GEMINI_HOOK_GRACE_S and not gemini_idle_written:
                             response = detect.extract_gemini_response(pane)
+                            if response and answered_since_last_prompt(transport):
+                                # The hook wrote this turn's answer; the screen's copy was the
+                                # second answer in the feed (2026-12-06).
+                                gemini_last_hash = hashlib.md5(response.encode()).hexdigest()[:8]
+                                response = ""
+                                gemini_idle_written = True  # this turn is settled; no reread every tick
                             if response:
                                 h = hashlib.md5(response.encode()).hexdigest()[:8]
                                 if h != gemini_last_hash:
                                     try:
                                         transport.write_event("message", {"role": "assistant", "content": response,
-                                                                          "agent": "gemini"})
+                                                                          "agent": "gemini"}, source="screen")
                                         gemini_last_hash = h
                                         log(f"gemini response captured ({len(response)} chars)")
                                         return_owed_answer(settings, project_id, "gemini", response)
@@ -989,14 +1206,27 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
             # ── answers from the phone ─────────────────────────────────────
             if perm_question_id:
                 answer = transport.poll_perm_answer_once(perm_question_id)
-                if answer is not None:
-                    try:
-                        index = perm_options.index(answer)
-                    except ValueError:
-                        index = 0
-                    key = answer_keys(index, perm_cursor)
-                    tmux.send_keys(session, *key)
-                    transport.set_project_status("running", pending_question_id="")
+                index = None if answer is None else option_index(answer, perm_options)
+                if answer is not None and index is None:
+                    # Nothing is sent; the same menu gets a new card on the next poll.
+                    log(f"phone answer {answer[:40]!r} matched no option {perm_options}; ignored, asking again")
+                    perm_question_id, perm_hash = None, None
+                elif answer is not None and index is not None:
+                    if perm_answer_text:
+                        choice = re.sub(r"\s*\(current\)$", "", perm_options[index] if index < len(perm_options) else answer)
+                        typed = perm_answer_text.format(choice)
+                        transport.set_project_status("running", pending_question_id="")
+                        if not forward_text(transport, session, agent, typed, turn_watch):
+                            report_undelivered(transport)
+                        turn_watch["slash_since"] = time.monotonic()
+                        key = [typed]
+                    else:
+                        key = answer_keys(index, perm_cursor, arrows=perm_arrows)
+                        for k in key:  # one call per key: a TUI can drop keys bundled in one call
+                            tmux.send_keys(session, k)
+                            if len(key) > 1:
+                                time.sleep(0.12)
+                        transport.set_project_status("running", pending_question_id="")
                     set_mobile_mode(settings)
                     log(f"phone answered {answer!r}: sent {' '.join(key)!r}")
                     perm_question_id, perm_options = None, []  # perm_hash stays until the pane is clean
@@ -1042,11 +1272,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
             if aq_question_id:
                 answer = transport.poll_perm_answer_once(aq_question_id)
                 if answer is not None:
-                    idx = None  # by text, or by a stable "o<index>" id; never fall through to option 0
-                    if answer in aq_options:
-                        idx = aq_options.index(answer)
-                    elif answer.startswith("o") and answer[1:].isdigit() and 0 <= int(answer[1:]) < len(aq_options):
-                        idx = int(answer[1:])
+                    idx = option_index(answer, aq_options)
                     if idx is None:
                         log(f"AskUserQuestion answer {answer!r} matched no option {aq_options}; ignored, re-prompting")
                         aq_question_id, aq_hash = None, None
@@ -1087,7 +1313,8 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                     idle_since, idle_written = None, False  # a command just went in; not idle yet
                     # Any phone interaction re-checks a stuck permission prompt, bypassing the
                     # hash dedup, so the user can answer even after the first card expired.
-                    stuck = detect.detect_permission_prompt(tmux.dialog_pane(session))
+                    stuck_pane = tmux.dialog_pane(session)
+                    stuck = detect.detect_permission_prompt(stuck_pane) or detect.detect_agent_menu(stuck_pane, agent)
                     if stuck:
                         if perm_question_id and stuck["hash"] == perm_hash:
                             if may_auto_approve(stuck):
@@ -1103,13 +1330,14 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                             if perm_question_id:  # a card for an earlier menu, now replaced
                                 transport.set_project_status("running", pending_question_id="")
                             perm_hash, perm_question_id, perm_options = stuck["hash"], None, stuck["options"]
-                            perm_menu = False
+                            perm_menu, perm_arrows = False, False
                             log("stuck prompt auto-approved (key 1)")
                             flush_pending_message(transport, session, agent)
                         else:
                             perm_question_id = perm_card(stuck)
                             perm_hash, perm_options, perm_cursor = stuck["hash"], stuck["options"], stuck.get("cursor")
-                            perm_menu = bool(stuck.get("menu"))
+                            perm_menu, perm_arrows = bool(stuck.get("menu")), bool(stuck.get("arrows"))
+                            perm_answer_text = stuck.get("answer_text") or ""
                             log(f"phone active: forwarded the stuck prompt ({perm_question_id[:8]})")
                 backoff_until = 0.0
             except Exception as e:  # noqa: BLE001

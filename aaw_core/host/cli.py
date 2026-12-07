@@ -30,9 +30,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from aaw_core import __version__
-from aaw_core.config import HOSTED_RELAY_URL, Settings, load_settings, save_config
+from aaw_core.config import HOSTED_RELAY_URL, Settings, load_settings, make_private, save_config
 from aaw_core.encryption import load_or_create_key
-from aaw_core.hooks.common import read_key
+from aaw_core.hooks.common import NO_KEY_MESSAGE, read_key
 from aaw_core.host import hooks_installer, service, sessions, state
 from aaw_core.host.identity import load_identity, load_or_create_identity
 from aaw_core.host.session_id import resolve
@@ -63,6 +63,8 @@ def _transport(settings: Settings, project: str, *, wait: float = 10.0) -> Relay
     ident = load_identity(settings)
     if ident is None:
         die("this computer is not linked yet. Run `aaw link` first.")
+    if read_key(settings) is None:
+        die(NO_KEY_MESSAGE.format(path=settings.session_key_file))
     t = RelayTransport(relay_url=settings.relay_url, token=ident.token, computer_id=ident.computer_id,
                        project_id=project, sessions_dir=settings.sessions_dir,
                        computer_name=ident.computer_name, enc_key=read_key(settings)).start()
@@ -151,7 +153,7 @@ def cmd_link(a, settings: Settings) -> None:
         settings = configure_relay(settings, url=HOSTED_RELAY_URL, quiet=True)
     elif a.relay or not settings.relay_url:
         settings = configure_relay(settings, url=a.relay)
-    settings.state_dir.mkdir(parents=True, exist_ok=True)
+    make_private(settings.state_dir)
     ident = load_or_create_identity(settings)
     load_or_create_key(settings.session_key_file)
     t = _transport(settings, "_aaw")

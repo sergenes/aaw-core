@@ -88,11 +88,53 @@ def test_load_or_create_key(tmp_path):
     assert oct(path.stat().st_mode & 0o777) == oct(0o600)
     assert load_or_create_key(path) == key  # stable on reload
     path.write_text(base64.b64encode(b"short").decode())
-    with pytest.raises(ValueError):
-        load_or_create_key(path)
+    fresh = load_or_create_key(path)  # a damaged key is set aside, so `aaw link` can go on
+    assert fresh != key and len(base64.b64decode(fresh)) == KEY_BYTES
+    assert (path.parent / "session.key.damaged").read_text() == base64.b64encode(b"short").decode()
+
+
+def test_a_key_others_can_read_is_made_private(tmp_path):
+    path = tmp_path / "session.key"
+    key = load_or_create_key(path)
+    path.chmod(0o644)
+    assert load_or_create_key(path) == key
+    assert oct(path.stat().st_mode & 0o777) == oct(0o600)
+
+
+def test_two_processes_creating_the_key_agree_on_one(tmp_path):
+    """Review, 2026-12-06: two first-time creators each returned their own key, and only the
+    last write survived, so one process encrypted with a key no phone would get."""
+    import multiprocessing
+    path = tmp_path / "session.key"
+    ctx = multiprocessing.get_context("spawn")
+    with ctx.Pool(8) as pool:
+        keys = pool.map(load_or_create_key, [path] * 8)
+    assert len(set(keys)) == 1 and keys[0] == path.read_text()
+    assert [p.name for p in tmp_path.iterdir()] == ["session.key"]  # no temp files left
 
 
 def test_key_generation_is_random():
     assert generate_key_b64() != generate_key_b64()
     assert len(base64.b64decode(generate_key_b64())) == KEY_BYTES
     assert os.urandom  # the source of randomness we rely on
+
+
+def test_the_state_dir_is_made_private(tmp_path):
+    """Review, 2026-12-06: ~/.aaw was 0755, so on a Linux box with an open home folder other
+    accounts could read the plaintext feeds. A symlinked state dir is left alone."""
+    import os
+
+    from aaw_core.config import make_private
+    state = tmp_path / "state"
+    state.mkdir(mode=0o755)
+    os.chmod(state, 0o755)
+    make_private(state)
+    assert oct(state.stat().st_mode & 0o777) == oct(0o700)
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    os.chmod(target, 0o755)
+    (tmp_path / "link").symlink_to(target)
+    make_private(tmp_path / "link")
+    assert oct(target.stat().st_mode & 0o777) == oct(0o755)
+    make_private(tmp_path / "new")
+    assert oct((tmp_path / "new").stat().st_mode & 0o777) == oct(0o700)

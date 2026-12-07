@@ -4,6 +4,9 @@ files, written to the feed as a message and to the computer doc as card proxies.
 from __future__ import annotations
 
 import json
+import os
+import re
+import shutil
 import sqlite3
 import sys
 import time
@@ -17,6 +20,11 @@ def _fmt(n: int) -> str:
     if n >= 1_000:
         return f"{n // 1_000}K"
     return str(n)
+
+
+def _n(count: int, word: str) -> str:
+    """ "1 session", "2 sessions", "1,204 messages"."""
+    return f"{count:,} {word}{'' if count == 1 else 's'}"
 
 
 def _publish(transport, lines: list[str], session_pct: int, weekly_pct: int, extra: str) -> None:
@@ -76,14 +84,14 @@ def fetch_usage_claude(transport, project_dir: Path) -> bool:
     if today_msgs or week_msgs:
         lines.append(f"Project ({project_dir.name}):")
         if today_msgs:
-            lines.append(f"  Today: {today_msgs} messages")
+            lines.append(f"  Today: {_n(today_msgs, 'message')}")
         if week_msgs > today_msgs:
-            lines.append(f"  7 days: {week_msgs} messages")
+            lines.append(f"  7 days: {_n(week_msgs, 'message')}")
     if lifetime_in or lifetime_out:
         lines.append("Lifetime tokens:")
         lines.append(f"  Input {_fmt(lifetime_in)}  ·  Output {_fmt(lifetime_out)}  ·  Cached {_fmt(lifetime_cached)}")
     if total_messages:
-        lines.append(f"  {total_messages:,} messages · {total_sessions:,} sessions"
+        lines.append(f"  {_n(total_messages, 'message')} · {_n(total_sessions, 'session')}"
                      + (f" · since {first_session_date}" if first_session_date else ""))
     if primary:
         lines.append(f"  Primary model: {primary}")
@@ -184,18 +192,145 @@ def fetch_usage_grok(transport, project_dir: Path) -> bool:
     if p["sessions"]:
         lines.append(f"Project ({project_dir.name}):")
         if p["today"]:
-            lines.append(f"  Today: {p['today']} messages")
+            lines.append(f"  Today: {_n(p['today'], 'message')}")
         if p["week"] > p["today"]:
-            lines.append(f"  7 days: {p['week']} messages")
-        lines.append(f"  All: {p['all']} messages · {p['sessions']} sessions")
+            lines.append(f"  7 days: {_n(p['week'], 'message')}")
+        lines.append(f"  All: {_n(p['all'], 'message')} · {_n(p['sessions'], 'session')}")
     lines.append("All projects:")
     if g["today"]:
-        lines.append(f"  Today: {g['today']} messages")
+        lines.append(f"  Today: {_n(g['today'], 'message')}")
     if g["week"] > g["today"]:
-        lines.append(f"  7 days: {g['week']} messages")
-    lines.append(f"  Total: {g['all']} messages · {g['sessions']} sessions")
+        lines.append(f"  7 days: {_n(g['week'], 'message')}")
+    lines.append(f"  Total: {_n(g['all'], 'message')} · {_n(g['sessions'], 'session')}")
     if primary:
         lines.append(f"  Model: {primary}")
+    _publish(transport, lines, min(g["today"] * 100 // 50, 100), min(g["week"] * 100 // 300, 100),
+             f"Today: {g['today']} msgs · 7d: {g['week']} msgs")
+    return True
+
+
+def _is_gemini_user_row(line: str) -> bool:
+    """A message the user wrote. Gemini CLI 0.72 writes compact JSON ("type":"user"), and
+    the first user row of each session is its own <session_context> preamble."""
+    try:
+        row = json.loads(line)
+    except ValueError:
+        return False
+    if not isinstance(row, dict) or row.get("type") != "user":
+        return False
+    content = row.get("content")
+    first = content[0].get("text", "") if isinstance(content, list) and content and isinstance(content[0], dict) \
+        else (content if isinstance(content, str) else "")
+    return not str(first).lstrip().startswith("<session_context>")
+
+
+def _messages_report(title: str, project_dir: Path, p: dict, g: dict, model_lines: list[str],
+                     by_session: bool = False) -> list[str]:
+    """by_session: the records date a session, not its messages (scoot, Grok Build, the
+    Cursor CLI), so a month-old session used today counts whole; the lines say so instead
+    of calling it today's use (review, 2026-12-06)."""
+    today, week = ("In sessions used today", "In sessions used in 7 days") if by_session else ("Today", "7 days")
+    lines = [title]
+    if p["sessions"]:
+        lines.append(f"Project ({project_dir.name}):")
+        if p["today"]:
+            lines.append(f"  {today}: {_n(p['today'], 'message')}")
+        if p["week"] > p["today"]:
+            lines.append(f"  {week}: {_n(p['week'], 'message')}")
+        lines.append(f"  All: {_n(p['all'], 'message')} · {_n(p['sessions'], 'session')}")
+    lines.append("All projects:")
+    if g["today"]:
+        lines.append(f"  {today}: {_n(g['today'], 'message')}")
+    if g["week"] > g["today"]:
+        lines.append(f"  {week}: {_n(g['week'], 'message')}")
+    lines.append(f"  Total: {_n(g['all'], 'message')} · {_n(g['sessions'], 'session')}")
+    return lines + model_lines
+
+
+def _tally(buckets: list[dict], msgs: int, when: datetime, today_str: str, week_ago: datetime) -> None:
+    for b in buckets:
+        b["sessions"] += 1
+        b["all"] += msgs
+        if when >= week_ago:
+            b["week"] += msgs
+        if when.date().isoformat() == today_str:
+            b["today"] += msgs
+
+
+def fetch_usage_scoot(transport, project_dir: Path) -> bool:
+    """scoot: one JSON per session under ~/.local/state/scoot/sessions (SCOOT_STATE_DIR
+    overrides), with the folder ("root"), the user's messages and tokens per model."""
+    state = Path(os.environ.get("SCOOT_STATE_DIR") or Path.home() / ".local/state/scoot") / "sessions"
+    files = list(state.glob("*.json")) if state.exists() else []
+    if not files:
+        print(f"[daemon] no scoot sessions in {state}", file=sys.stderr, flush=True)
+        return False
+    now_utc = datetime.now(UTC)
+    today_str, week_ago = now_utc.date().isoformat(), now_utc - timedelta(days=7)
+    p = {"today": 0, "week": 0, "all": 0, "sessions": 0}
+    g = {"today": 0, "week": 0, "all": 0, "sessions": 0}
+    tokens: dict[str, int] = {}
+    week_tokens: dict[str, int] = {}
+    for path in files:
+        try:
+            d = json.loads(path.read_text())
+            when = datetime.fromtimestamp(float(d.get("updated") or d.get("created")), UTC)
+        except (OSError, ValueError, TypeError):
+            continue
+        msgs = sum(1 for m in d.get("messages") or [] if isinstance(m, dict) and m.get("role") == "user")
+        if not msgs:
+            continue
+        _tally([g] + ([p] if d.get("root") == str(project_dir) else []), msgs, when, today_str, week_ago)
+        for model, u in (d.get("usage_by_model") or {}).items():
+            n = int((u or {}).get("prompt", 0) or 0) + int((u or {}).get("completion", 0) or 0)
+            tokens[model] = tokens.get(model, 0) + n
+            if when >= week_ago:
+                week_tokens[model] = week_tokens.get(model, 0) + n
+    model_lines = []
+    if tokens:
+        model_lines.append("Tokens by model:")
+        for model, n in sorted(tokens.items(), key=lambda kv: -kv[1])[:5]:
+            week = week_tokens.get(model, 0)
+            model_lines.append(f"  {model}: {_fmt(n)}" + (f" ({_fmt(week)} in 7 days)" if week and week != n else ""))
+    lines = _messages_report("📊 scoot Usage", project_dir, p, g, model_lines, by_session=True)
+    _publish(transport, lines, min(g["today"] * 100 // 50, 100), min(g["week"] * 100 // 300, 100),
+             f"Today: {g['today']} msgs · 7d: {g['week']} msgs")
+    return True
+
+
+def _transcript_folder_name(project_dir: Path) -> str:
+    """How Grok Build and the Cursor CLI name a folder's transcripts directory:
+    /Users/me/ai_projects/x becomes Users-me-ai-projects-x."""
+    return re.sub(r"[^A-Za-z0-9]+", "-", str(project_dir)).strip("-")
+
+
+def fetch_usage_transcripts(transport, project_dir: Path, agent: str) -> bool:
+    """Grok Build and the Cursor CLI: one JSONL transcript per session under
+    <root>/projects/<folder>/agent-transcripts/<id>/; user messages counted, dated by the
+    file's last change. Grok Build's root is ~/.grok/agent-host, the Cursor CLI's ~/.cursor."""
+    grok_build = Path.home() / ".grok" / "agent-host" / "projects"
+    root = grok_build if agent == "grok" or _is_grok_build("cursor-agent") else Path.home() / ".cursor" / "projects"
+    files = list(root.glob("*/agent-transcripts/*/*.jsonl")) if root.exists() else []
+    if not files:
+        print("[daemon] no Grok Build or Cursor transcripts found", file=sys.stderr, flush=True)
+        return False
+    folder = _transcript_folder_name(project_dir)
+    now_utc = datetime.now(UTC)
+    today_str, week_ago = now_utc.date().isoformat(), now_utc - timedelta(days=7)
+    p = {"today": 0, "week": 0, "all": 0, "sessions": 0}
+    g = {"today": 0, "week": 0, "all": 0, "sessions": 0}
+    for path in files:
+        try:
+            when = datetime.fromtimestamp(path.stat().st_mtime, UTC)
+            msgs = sum(1 for ln in path.read_text(encoding="utf-8", errors="replace").splitlines()
+                       if ln.startswith('{"role":"user"') or '"role": "user"' in ln[:40])
+        except OSError:
+            continue
+        if not msgs:
+            continue
+        _tally([g] + ([p] if path.parents[2].name == folder else []), msgs, when, today_str, week_ago)
+    title = "📊 Grok Build Usage" if agent == "grok" else "📊 Cursor Usage"
+    lines = _messages_report(title, project_dir, p, g, [], by_session=True)
     _publish(transport, lines, min(g["today"] * 100 // 50, 100), min(g["week"] * 100 // 300, 100),
              f"Today: {g['today']} msgs · 7d: {g['week']} msgs")
     return True
@@ -229,7 +364,7 @@ def fetch_usage_gemini(transport, project_dir: Path) -> bool:
                     return 0, None
                 header = json.loads(rows[0])
                 st = header.get("startTime") or header.get("lastUpdated")
-                msgs = sum(1 for ln in rows[1:] if '"type": "user"' in ln or "'type': 'user'" in ln)
+                msgs = sum(1 for ln in rows[1:] if _is_gemini_user_row(ln))
             if st:
                 return msgs, datetime.fromisoformat(st)
         except (OSError, ValueError):
@@ -261,23 +396,47 @@ def fetch_usage_gemini(transport, project_dir: Path) -> bool:
     if p_sessions:
         lines.append(f"Project ({project_dir.name}):")
         if p_today:
-            lines.append(f"  Today: {p_today} messages")
+            lines.append(f"  Today: {_n(p_today, 'message')}")
         if p_week > p_today:
-            lines.append(f"  7 days: {p_week} messages")
-        lines.append(f"  All: {p_all} messages · {p_sessions} sessions")
+            lines.append(f"  7 days: {_n(p_week, 'message')}")
+        lines.append(f"  All: {_n(p_all, 'message')} · {_n(p_sessions, 'session')}")
     lines.append("All projects:")
     if g_today:
-        lines.append(f"  Today: {g_today} messages")
+        lines.append(f"  Today: {_n(g_today, 'message')}")
     if g_week > g_today:
-        lines.append(f"  7 days: {g_week} messages")
-    lines.append(f"  Total: {g_all} messages · {g_sessions} sessions")
+        lines.append(f"  7 days: {_n(g_week, 'message')}")
+    lines.append(f"  Total: {_n(g_all, 'message')} · {_n(g_sessions, 'session')}")
     _publish(transport, lines, min(g_today * 100 // 50, 100), min(g_week * 100 // 300, 100),
              f"Today: {g_today} msgs · 7d: {g_week} msgs")
     return True
 
 
-FETCHERS = {"codex": fetch_usage_codex, "grok": fetch_usage_grok, "gemini": fetch_usage_gemini}
+def fetch_usage_grok_any(transport, project_dir: Path) -> bool:
+    """The Grok CLI's session summaries, else Grok Build's transcripts (Grok Build, which
+    replaces the Grok CLI, runs as `grok` too and writes no summaries)."""
+    if _is_grok_build("grok"):
+        return fetch_usage_transcripts(transport, project_dir, "grok") or fetch_usage_grok(transport, project_dir)
+    return fetch_usage_grok(transport, project_dir) or fetch_usage_transcripts(transport, project_dir, "grok")
+
+
+def _is_grok_build(command: str) -> bool:
+    """`grok` or `cursor-agent` on the PATH is Grok Build's agent-host, which its installer
+    links there (the file is agent-host-<version>-<platform>)."""
+    found = shutil.which(command)
+    return bool(found) and Path(found).resolve().name.startswith("agent-host")
+
+
+FETCHERS = {"claude": fetch_usage_claude, "codex": fetch_usage_codex, "grok": fetch_usage_grok_any,
+            "gemini": fetch_usage_gemini, "scoot": fetch_usage_scoot,
+            "cursor": lambda transport, project_dir: fetch_usage_transcripts(transport, project_dir, "cursor")}
 
 
 def fetch_usage(transport, project_dir: Path, agent: str) -> bool:
-    return FETCHERS.get(agent, fetch_usage_claude)(transport, project_dir)
+    """The agent's own usage, never another's (scoot and Cursor once got Claude Code's).
+    When there is nothing to read the feed says so, instead of staying silent."""
+    fetcher = FETCHERS.get(agent)
+    ok = bool(fetcher) and fetcher(transport, project_dir)
+    if not ok:
+        transport.write_event("message", {"role": "assistant",
+                                          "content": f"No usage to show: {agent} has no local records on this computer yet."})
+    return ok

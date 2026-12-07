@@ -9,6 +9,8 @@ notification helper here replaces the old ``notify.py`` subprocess.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import os
 import shutil
@@ -119,13 +121,27 @@ def hook_log(settings: Settings, name: str, msg: str) -> None:
         pass
 
 
+KEY_BYTES = 32  # aaw_core.encryption.KEY_BYTES; not imported, a hook stays light at load
+
+
 def read_key(settings: Settings) -> str | None:
-    """The session key if the host has one. Hooks never create keys."""
+    """The session key if the host has a valid one (32 bytes, base64). Hooks never create keys."""
     try:
         key = settings.session_key_file.read_text().strip()
     except OSError:
         return None
-    return key or None
+    try:
+        if len(base64.b64decode(key, validate=True)) != KEY_BYTES:
+            return None
+    except (ValueError, binascii.Error):
+        return None
+    return key
+
+
+# A linked computer with no valid key connects to nothing: everything it sends would go to
+# the relay in plaintext (review, 2026-12-06). The phone sees the computer offline.
+NO_KEY_MESSAGE = ("the encryption key in {path} is missing or damaged, so nothing is sent to the relay; "
+                  "link this computer again (`aaw link`) to make a new one")
 
 
 def open_transport(settings: Settings, project_id: str, *, wait: float = 10.0) -> RelayTransport | None:
@@ -142,6 +158,8 @@ def open_transport(settings: Settings, project_id: str, *, wait: float = 10.0) -
 
     ident = load_identity(settings)
     if ident is None:
+        return None
+    if read_key(settings) is None:
         return None
     transport = RelayTransport(
         relay_url=settings.relay_url, token=ident.token, computer_id=ident.computer_id,

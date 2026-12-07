@@ -324,3 +324,26 @@ def test_start_ollama_on_request(monkeypatch, tmp_path):
     ollama, _ = _ollama(monkeypatch, comes_up=False)
     assert ollama.start(log) == "failed"
 
+
+
+def test_the_attach_command_survives_zsh(tmp_path):
+    """2026-12-06: "tmux attach -t =aaw-t-scoot2" typed into zsh said "zsh: aaw-t-scoot2
+    not found": zsh reads a word that starts with "=" as a command's path. Quoted, the
+    "=" reaches tmux, which then matches the session name exactly."""
+    import shutil
+    import subprocess
+    cmd = sessions.attach_command("t-scoot2")
+    assert cmd == "tmux attach -t '=aaw-t-scoot2'"
+    if shutil.which("zsh"):
+        r = subprocess.run(["zsh", "-c", f"echo {cmd}"], capture_output=True, text=True, timeout=10, check=False)
+        assert r.stdout.strip() == "tmux attach -t =aaw-t-scoot2" and r.returncode == 0
+
+
+def test_an_odd_session_name_stays_one_word():
+    """Review, 2026-12-06: a session name with a quote in it must not end the quoting."""
+    import subprocess
+
+    from aaw_core.host import tmux
+    quoted = tmux.sh_quote("=aaw-x'; echo pwned; '")
+    r = subprocess.run(["sh", "-c", f"printf '%s|' {quoted}"], capture_output=True, text=True, timeout=10, check=False)
+    assert r.stdout == "=aaw-x'; echo pwned; '|"
