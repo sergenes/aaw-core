@@ -45,8 +45,13 @@ class AnsweringScreen(pyte.Screen):
             self.reply(data)
 
 
-OSC_BG_QUERY = "\x1b]11;?"
-OSC_BG_ANSWER = "\x1b]11;rgb:0000/0000/0000\x1b\\"
+# Queries pyte does not answer, with the answers tmux gives.
+EXTRA_ANSWERS = {
+    "\x1b]11;?": "\x1b]11;rgb:0000/0000/0000\x1b\\",  # background colour: dark
+    "\x1b[?u": "\x1b[?0u",                              # kitty keyboard flags: none
+    "\x1b[>q": "\x1bP>|tmux 3.5a\x1b\\",               # XTVERSION
+    "\x1b[>0q": "\x1bP>|tmux 3.5a\x1b\\",
+}
 
 
 class Term:
@@ -76,8 +81,9 @@ class Term:
                 with self.lock:
                     self.raw.append(data)
                     self.stream.feed(data)
-                if OSC_BG_QUERY in data:  # pyte has no OSC 11: answer "a dark background"
-                    self.proc.write(OSC_BG_ANSWER)
+                for query, answer in EXTRA_ANSWERS.items():
+                    if query in data:
+                        self.proc.write(answer)
 
     def lines(self) -> list[str]:
         with self.lock:
@@ -207,6 +213,8 @@ def main() -> int:
         "codex": ["codex"],
         "gemini": ["gemini"],
         "gemini-norelaunch": ["gemini"],
+        "grok": ["grok"],
+        "scoot": ["scoot"],
         "python-repl": [sys.executable, "-q"],
     }
     only = sys.argv[1:] or list(agents)

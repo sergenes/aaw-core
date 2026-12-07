@@ -18,7 +18,7 @@ permissions:
 jobs:
   probe:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -32,7 +32,25 @@ jobs:
         run: |
           npm install -g @anthropic-ai/claude-code @openai/codex @google/gemini-cli
           for a in claude codex gemini; do echo "$a: $(command -v $a)"; $a --version || true; done
+      - name: Grok Build (x.ai's installer), not logged in
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          try { irm https://x.ai/cli/unified/install.ps1 | iex } catch { Write-Host "install.ps1: $_" }
+          if (-not (Get-Command grok -ErrorAction SilentlyContinue)) {
+            & "C:\Program Files\Git\bin\bash.exe" -c "curl -fsSL https://x.ai/cli/unified/install.sh | bash" 2>&1 | Write-Host
+          }
+          $found = Get-ChildItem -Path $HOME, $env:LOCALAPPDATA, $env:APPDATA -Recurse -Depth 5 -Include grok.exe, grok.cmd, grok -ErrorAction SilentlyContinue | Select-Object -First 5
+          $found | ForEach-Object { Write-Host "found: $($_.FullName)" }
+          if ($found) { Split-Path $found[0].FullName | Out-File -Append -Encoding utf8 $env:GITHUB_PATH }
+      - name: scoot, from PyPI
+        continue-on-error: true
+        run: pip install scootcli
       - run: pip install pywinpty pyte
+      - name: versions
+        shell: bash
+        continue-on-error: true
+        run: for a in grok scoot; do echo "$a: $(command -v $a)"; $a --version 2>&1 | head -3 || true; done
       - name: probe
         env:
           PYTHONUTF8: "1"
