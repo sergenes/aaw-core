@@ -77,6 +77,11 @@ def trust_answer_keys(pane: str, agent: str, dialog_hash: str | None, answer: st
     return keys
 
 
+def hook_card_waiting(transport: RelayTransport) -> bool:
+    """A card is waiting on the phone that this daemon did not post (a hook's)."""
+    return bool(project_doc(transport).get("pending_question_id"))
+
+
 def retire_card(transport: RelayTransport, question_id: str | None) -> None:
     """The card this daemon posted is over: clear it, unless a newer card (a hook's) took
     its place meanwhile; clearing that one too left the agent waiting with no card on the
@@ -803,6 +808,11 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
 
     def perm_card(perm: dict) -> str:
         """Send a pane menu to the phone: a tool approval, or a menu the user opened."""
+        if perm.get("screen"):
+            # A question the agent asked on its own screen; an approval (a sandbox escalation)
+            # shows as one, and is never auto-approved (may_auto_approve skips menus).
+            return send_question(perm["question"], perm["options"], perm.get("kind", "choice"),
+                                 f"{agent_label(agent)} asks")
         if perm.get("menu"):
             return send_question(perm["question"], perm["options"], "choice", f"{agent_label(agent)} menu")
         return send_question(perm["question"], perm["options"], "permission", "Claude Code permission prompt")
@@ -963,6 +973,8 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
 
                 # ── Claude Code permission prompt ──────────────────────────
                 perm = detect.detect_permission_prompt(pane) or detect.detect_agent_menu(pane, agent)
+                if perm and perm.get("screen") and perm["hash"] != perm_hash and hook_card_waiting(transport):
+                    perm = None  # a hook's card is up; the screen's question comes after it
                 if perm and perm["hash"] != perm_hash:
                     if not perm.get("arrows"):
                         check_claude_ui_version(settings, perm)
@@ -982,6 +994,11 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                         log(f"{'menu' if perm_menu else 'permission prompt'} sent to the phone ({perm_question_id[:8]})")
                     else:
                         perm_question_id = None
+                        if perm.get("screen"):
+                            # No card, but the session must not read idle while the agent
+                            # waits on its question (2026-12-06).
+                            transport.set_project_status("waiting",
+                                                         last_event_summary=perm["question"].split("\n")[0][:80])
                         log("permission prompt detected (desktop mode; not forwarding)")
                     if replaced and perm_question_id is None:
                         # One menu replaced another between two polls, so the "gone" branch

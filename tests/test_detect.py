@@ -685,12 +685,14 @@ def test_codex_menus_become_cards():
     assert detect.detect_agent_menu(moved, "codex")["hash"] == m["hash"]
 
 
-def test_codex_approvals_are_not_menus():
-    """The PreToolUse hook sends the card for an approval; a second one would replace it."""
+def test_codex_approvals_on_the_screen_are_questions_not_menus():
+    """An approval on Codex's screen is one the hook did not decide (a sandbox escalation,
+    2026-12-06): it is a screen question, sent once no hook card waits (the daemon checks)."""
     approval = ("  Would you like to run the following command?\n\n  $ rm -rf build\n\n"
                 "› 1. Yes, proceed (y)\n  2. Yes, and don't ask again for this command (p)\n"
                 "  3. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n")
-    assert detect.detect_agent_menu(approval, "codex") is None
+    q = detect.detect_agent_menu(approval, "codex")
+    assert q["screen"] and q["kind"] == "permission" and q["question"].startswith("Would you like to run")
 
 
 def test_gemini_menus_become_cards():
@@ -701,7 +703,8 @@ def test_gemini_menus_become_cards():
     assert detect.detect_agent_menu(_menu_screen("gemini-open"), "codex") is None
     approval = ("│ Allow execution of: 'ls'?   │\n│ ● 1. Allow once │\n│   2. Allow for this session │\n"
                 "│   3. No, suggest changes (esc) │\n│ (Press Esc to close) │\n")
-    assert detect.detect_agent_menu(approval, "gemini") is None
+    q = detect.detect_agent_menu(approval, "gemini")  # not a menu: a screen question
+    assert q["screen"] and q["question"] == "Allow execution of: 'ls'?" and q["options"][0] == "Allow once"
 
 
 def test_grok_build_pickers_become_cards_and_command_lists_do_not():
@@ -860,3 +863,55 @@ def test_a_trust_answer_moves_from_where_the_cursor_is_now():
     assert daemon.trust_answer_keys(moved, "gemini", sent["hash"], "Don't trust") == ["Down", "Enter"]
     assert daemon.trust_answer_keys(moved, "gemini", sent["hash"], "garbled") == ["Down", "Enter"]  # the safe "no"
     assert daemon.trust_answer_keys("› ready\n", "gemini", sent["hash"], "Trust folder (new-gemini)") == []
+
+
+def _fixture(name: str) -> str:
+    from pathlib import Path
+    return (Path(__file__).parent / "fixtures" / "menus" / f"{name}.txt").read_text()
+
+
+def test_a_question_codex_asks_on_its_own_screen_is_found():
+    """2026-12-06: Codex asked to run a command outside its sandbox after the hook had
+    approved it; the question was on its screen only, and the session read idle."""
+    pane = _fixture("codex-escalation")  # captured from Codex 0.162.1
+    q = detect.detect_agent_menu(pane, "codex")
+    assert q["screen"] and q["kind"] == "permission" and q["cursor"] == 0
+    assert q["question"].split("\n")[0] == "Would you like to run the following command?"
+    assert "$ curl -sI https://example.com" in q["question"] and "Reason: Allow curl" in q["question"]
+    assert q["options"][0] == "Yes, proceed" and q["options"][2] == "No, and tell Codex what to do differently"
+    moved = pane.replace("› 1. Yes, proceed", "  1. Yes, proceed").replace("  2. Yes, and don't", "› 2. Yes, and don't")
+    assert detect.detect_agent_menu(moved, "codex")["cursor"] == 1
+    assert detect.detect_agent_menu(moved, "codex")["hash"] == q["hash"]  # the cursor is not a new question
+
+
+def test_what_is_not_a_question_on_the_screen():
+    # a numbered list in an answer, with the input box under it
+    answer = ("• Three steps:\n  1. Build it\n  2. Test it\n  3. Ship it\n\n› Ask Codex to do anything\n"
+              "  GPT-6.2 medium · /w/proj\n  ← for agents · ? for shortcuts\n")
+    assert detect.detect_screen_question(answer, "codex") is None
+    # no cursor on any row
+    plain = "Pick one?\n  1. A\n  2. B\n  Press enter to confirm\n"
+    assert detect.detect_screen_question(plain, "codex") is None
+    # Claude Code and scoot have their own readers and hooks
+    assert detect.detect_screen_question(_fixture("codex-escalation"), "claude") is None
+    assert detect.detect_screen_question(_fixture("codex-escalation"), "scoot") is None
+    # the trust dialogs stay with their own reader
+    assert detect.detect_screen_question(GEMINI_TRUST_PANE, "gemini") is None
+    for name in ("work-gemini-idle", "work-gemini-busy1", "work-gemini-done", "grok-closed", "codex-typed"):
+        agent = "gemini" if name.startswith("work") else name.split("-")[0]
+        assert detect.detect_screen_question(_fixture(name), agent) is None, name
+
+
+def test_a_boxed_question_with_a_dot_cursor_is_found():
+    """Gemini draws its dialogs in a box with "●" on the selected row."""
+    pane = (" ╭──────────────────────────────────────╮\n"
+            " │ Allow execution of: 'rm -rf build'? │\n"
+            " │                                      │\n"
+            " │ ● 1. Allow once                      │\n"
+            " │   2. Allow always                    │\n"
+            " │   3. No, suggest changes (esc)       │\n"
+            " ╰──────────────────────────────────────╯\n"
+            "   (Use Enter to select)\n")
+    q = detect.detect_screen_question(pane, "gemini")
+    assert q["question"] == "Allow execution of: 'rm -rf build'?" and q["options"][2] == "No, suggest changes"
+    assert q["kind"] == "choice" and q["cursor"] == 0
