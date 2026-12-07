@@ -296,21 +296,20 @@ class LocalLog:
         ``payload`` None, withdraw the newest note for that text (it was not delivered)."""
         try:
             self.typed_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.typed_path.open("a+", encoding="utf-8") as f:
-                with locked(f):
-                    f.seek(0)
-                    now = now_ms()
-                    notes = self._typed_lines(f, now - window_ms)
-                    if payload is None:
-                        for i in range(len(notes) - 1, -1, -1):
-                            if notes[i].get("typed") == typed:
-                                del notes[i]
-                                break
-                    else:
-                        notes.append({"ts": now, "typed": typed, "payload": payload})
-                    f.seek(0)
-                    f.truncate()
-                    f.write("".join(json.dumps(n, ensure_ascii=False) + "\n" for n in notes))
+            with self.typed_path.open("a+", encoding="utf-8") as f, locked(f):
+                f.seek(0)
+                now = now_ms()
+                notes = self._typed_lines(f, now - window_ms)
+                if payload is None:
+                    for i in range(len(notes) - 1, -1, -1):
+                        if notes[i].get("typed") == typed:
+                            del notes[i]
+                            break
+                else:
+                    notes.append({"ts": now, "typed": typed, "payload": payload})
+                f.seek(0)
+                f.truncate()
+                f.write("".join(json.dumps(n, ensure_ascii=False) + "\n" for n in notes))
         except OSError as e:
             print(f"[transport] typed note failed: {e}", file=sys.stderr, flush=True)
 
@@ -354,29 +353,28 @@ class LocalLog:
         content = echo_key(entry)
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a+", encoding="utf-8") as f:
-                with locked(f):
-                    f.seek(0, 2)
-                    size = f.tell()
-                    f.seek(max(0, size - 64 * 1024))
-                    mine = others = 0
-                    since = int(entry.get("ts", 0)) - window_ms
-                    for line in f.read().splitlines()[-200:]:
-                        try:
-                            e = json.loads(line)
-                        except ValueError:
-                            continue
-                        if (e.get("type") == "message" and e.get("role") == "user"
-                                and echo_key(e) == content and int(e.get("ts", 0)) >= since):
-                            if e.get("via") == via:
-                                mine += 1
-                            else:
-                                others += 1
-                    if others > mine:
-                        return False
-                    f.seek(0, 2)
-                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-                    return True
+            with self.path.open("a+", encoding="utf-8") as f, locked(f):
+                f.seek(0, 2)
+                size = f.tell()
+                f.seek(max(0, size - 64 * 1024))
+                mine = others = 0
+                since = int(entry.get("ts", 0)) - window_ms
+                for line in f.read().splitlines()[-200:]:
+                    try:
+                        e = json.loads(line)
+                    except ValueError:
+                        continue
+                    if (e.get("type") == "message" and e.get("role") == "user"
+                            and echo_key(e) == content and int(e.get("ts", 0)) >= since):
+                        if e.get("via") == via:
+                            mine += 1
+                        else:
+                            others += 1
+                if others > mine:
+                    return False
+                f.seek(0, 2)
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                return True
         except OSError as e:
             print(f"[transport] local log write failed: {e}", file=sys.stderr, flush=True)
             return True

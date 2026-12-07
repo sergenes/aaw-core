@@ -110,24 +110,23 @@ def update_subagents(settings: Settings, project: str, *, add: str | None = None
     process). Returns the new set, sorted. A discard of an unknown id changes nothing."""
     path = subagents_file(settings, project)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+", encoding="utf-8") as f:
-        with locked(f):
-            f.seek(0)
-            try:
-                ids = set(json.loads(f.read() or "[]"))
-            except ValueError:
-                ids = set()
-            if clear:
-                ids = set()
-            if add:
-                ids.add(add)
-            if discard:
-                ids.discard(discard)
-            out = sorted(ids)
-            f.seek(0)
-            f.truncate()
-            f.write(json.dumps(out))
-            return out
+    with path.open("a+", encoding="utf-8") as f, locked(f):
+        f.seek(0)
+        try:
+            ids = set(json.loads(f.read() or "[]"))
+        except ValueError:
+            ids = set()
+        if clear:
+            ids = set()
+        if add:
+            ids.add(add)
+        if discard:
+            ids.discard(discard)
+        out = sorted(ids)
+        f.seek(0)
+        f.truncate()
+        f.write(json.dumps(out))
+        return out
 
 
 def main() -> int:

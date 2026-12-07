@@ -53,9 +53,9 @@ def _text_call_without_encoding(node: ast.Call) -> bool:
     on_os = isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "os"
     if isinstance(f, ast.Attribute) and f.attr in ("read_text", "write_text"):
         return True
-    if isinstance(f, ast.Name) and f.id == "open":
-        mode_at = 1
-    elif isinstance(f, ast.Attribute) and f.attr == "fdopen" and on_os:
+    is_open = isinstance(f, ast.Name) and f.id == "open"
+    is_fdopen = isinstance(f, ast.Attribute) and f.attr == "fdopen" and on_os
+    if is_open or is_fdopen:
         mode_at = 1
     elif isinstance(f, ast.Attribute) and f.attr == "open" and not on_os:
         mode_at = 0  # Path.open(mode)
