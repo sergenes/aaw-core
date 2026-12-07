@@ -29,7 +29,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from aaw_core import __version__
+from aaw_core import __version__, compat
 from aaw_core.config import HOSTED_RELAY_URL, Settings, load_settings, make_private, save_config
 from aaw_core.encryption import load_or_create_key
 from aaw_core.hooks.common import NO_KEY_MESSAGE, read_key
@@ -230,6 +230,8 @@ def _attach(project: str, a) -> None:
     if a.no_attach or not sys.stdout.isatty():
         print(f"Attach with: {cmd}")
         return
+    if compat.WINDOWS:  # exec on Windows starts the program and returns at once
+        sys.exit(subprocess.call(cmd.split()))
     os.execvp("tmux", cmd.split())
 
 

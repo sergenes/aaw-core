@@ -16,6 +16,7 @@ import sys
 import time
 from pathlib import Path
 
+from aaw_core import compat
 from aaw_core.host.detect import (
     SESSION_ENDED_SENTINEL,
     blocking_view_key,
@@ -27,7 +28,19 @@ from aaw_core.host.detect import (
     strip_ansi,
 )
 
-_TMUX_BIN = shutil.which("tmux") or "tmux"
+
+def _aaw_term_bin() -> str:
+    """Windows has no tmux. aaw-term (host/winterm) takes the same arguments and answers the
+    same way; it is installed next to this Python when not on PATH (python -m runs)."""
+    here = Path(sys.executable).parent
+    for path in (shutil.which("aaw-term"), here / "aaw-term.exe", here / "Scripts" / "aaw-term.exe"):
+        if path and Path(path).is_file():
+            return str(path)
+    return "aaw-term"
+
+
+_TMUX_BIN = _aaw_term_bin() if compat.WINDOWS else (shutil.which("tmux") or "tmux")
+TERMINAL = "aaw-term" if compat.WINDOWS else "tmux"  # the command a person runs to attach
 SEND_ATTEMPTS = 5
 
 
@@ -74,7 +87,15 @@ def session_confirmed_gone(session: str) -> bool:
 
 def _pane_has_child(session: str) -> bool | None:
     """Whether the pane's shell has a child process, or None when that cannot be told.
-    `ps`, not `pgrep -P`: on macOS pgrep leaves out its own ancestors."""
+    `ps`, not `pgrep -P`: on macOS pgrep leaves out its own ancestors.
+    Windows has no `ps`, and aaw-term's host knows whether its agent still runs."""
+    if compat.WINDOWS:
+        try:
+            r = tmux_run(["display-message", "-p", "-t", session, "#{aaw_agent_running}"],
+                         capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return {"1": True, "0": False}.get(r.stdout.strip()) if r.returncode == 0 else None
     try:
         pane_pid = tmux_run(["list-panes", "-t", session, "-F", "#{pane_pid}"],
                             capture_output=True, text=True, timeout=5).stdout.split()
@@ -408,6 +429,8 @@ def create_session(session: str, project_dir, agent: str, project_id: str,
     # bare carriage return that never ends the `read` (seen 2026-11-28).
     full_cmd = (f"{cmd}; stty sane 2>/dev/null; echo '{SESSION_ENDED_SENTINEL}'; "
                 f"printf 'Press Enter to close '; read -r _aaw_done")
+    if compat.WINDOWS:
+        full_cmd = cmd  # aaw-term's host writes the ended line and waits for Enter itself
     env = {"AAW_PROJECT": project_id, "AAW_AGENT": agent, "PATH": os.environ.get("PATH", "")}
     env.update(extra_env or {})
     # A detached session is 80x24 unless told otherwise, and nobody attaches a terminal
@@ -452,5 +475,6 @@ def restart_agent(session: str, project_dir, agent: str, project_id: str) -> boo
         except (OSError, subprocess.SubprocessError):
             pass
     else:
-        print(f"[daemon] /restart: attach with: tmux attach -t {sh_quote('=' + session)}", flush=True)
+        target = f"={session}" if compat.WINDOWS else sh_quote("=" + session)
+        print(f"[daemon] /restart: attach with: {TERMINAL} attach -t {target}", flush=True)
     return True

@@ -24,6 +24,11 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: pip install -e ".[dev,relay]"
       - run: aaw --version
+      - name: aaw-term, the engine's tmux on Windows
+        run: |
+          pytest -q -rfE -p no:cacheprovider tests/test_winterm.py > winterm.txt 2>&1 || true
+          { echo '### aaw-term'; echo '```'; tail -40 winterm.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          tail -1 winterm.txt
       - name: pytest (reported, not gating)
         run: |
           pytest -q -rfE --tb=line -p no:cacheprovider > pytest.txt 2>&1 || true
@@ -33,4 +38,6 @@ jobs:
         if: always()
         with:
           name: pytest-windows
-          path: pytest.txt
+          path: |
+            pytest.txt
+            winterm.txt

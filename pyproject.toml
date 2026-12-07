@@ -28,15 +28,19 @@ dependencies = [
   "websockets>=12",
   "cryptography>=42",
   "qrcode>=7",  # `aaw link` prints the pairing QR in the terminal
+  # Windows has no tmux: aaw-term (aaw_core/host/winterm) renders each agent's ConPTY.
+  "pyte>=0.8.2; sys_platform == 'win32'",
+  "pywinpty>=2.0.14; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
 # The relay server (what we host for free users; self-hosters run the same thing).
 relay = ["starlette>=0.37", "uvicorn>=0.29", "aiosqlite>=0.20"]
-dev = ["pytest>=8", "ruff>=0.5", "httpx2"]  # httpx2: Starlette's TestClient for the relay tests
+dev = ["pytest>=8", "ruff>=0.5", "httpx2", "pyte>=0.8.2"]  # httpx2: Starlette's TestClient for the relay tests; pyte: aaw-term's tests
 
 [project.scripts]
 aaw = "aaw_core.host.cli:main"
+aaw-term = "aaw_core.host.winterm.cli:main"  # the engine's tmux on Windows; unused elsewhere
 
 [project.urls]
 Homepage = "https://agentsatwork.app"
