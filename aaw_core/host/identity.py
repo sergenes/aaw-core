@@ -14,7 +14,7 @@ import sys
 import uuid
 from dataclasses import asdict, dataclass
 
-from aaw_core.config import Settings, hostname_fallback
+from aaw_core.config import ACCOUNT_SEPARATOR, Settings, hostname_fallback, with_account
 
 
 @dataclass(frozen=True)
@@ -38,8 +38,8 @@ def load_identity(settings: Settings) -> HostIdentity | None:
     # saved at setup is better than that, so it wins over the hostname fallback only.
     name = settings.computer_name
     saved = d.get("computer_name") or ""
-    if sys.platform == "darwin" and saved and name == hostname_fallback():
-        name = saved
+    if sys.platform == "darwin" and saved and name.split(ACCOUNT_SEPARATOR)[0] == hostname_fallback():
+        name = with_account(saved.split(ACCOUNT_SEPARATOR)[0])
     return HostIdentity(d["computer_id"], d["token"], name)
 
 

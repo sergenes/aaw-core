@@ -649,3 +649,101 @@ def test_a_pane_whose_agent_ended_is_not_at_the_idle_prompt():
     quoted = "⏺ The script prints --- session ended --- when it exits.\n\n" + frame
     assert not detect.session_ended(quoted)
     assert detect.detect_idle_prompt(quoted)
+
+
+# Gemini CLI 0.72.0 on a folder it never opened (captured 2026-12-05, box width shortened).
+GEMINI_TRUST_PANE = """
+ ▝▜▄     Gemini CLI v0.72.0
+ℹ Skipping project agents due to untrusted folder. To enable, ensure that the project root is trusted.
+ ╭──────────────────────────────────────────────────────────────╮
+ │                                                              │
+ │ Do you trust the files in this folder?                       │
+ │                                                              │
+ │ Trusting a folder allows Gemini CLI to load its local        │
+ │ configurations, including custom commands, hooks, MCP        │
+ │                                                              │
+ │ ● 1. Trust folder (new-gemini)                               │
+ │   2. Trust parent folder (trustlab)                          │
+ │   3. Don't trust                                             │
+ │                                                              │
+ ╰──────────────────────────────────────────────────────────────╯
+"""
+
+# Grok Build 1.0.104 on a folder it never opened (captured 2026-12-05).
+GROK_TRUST_PANE = """
+                                         Do you trust the contents of this directory?
+                                 /private/tmp/trustlab/new-grok
+                                         Grok Build may run or modify contents in this directory,
+                                                  posing security risks.
+                                              Yes, proceed                 y
+                                              No, quit                     n
+"""
+
+
+def test_gemini_trust_dialog():
+    d = detect.detect_trust_dialog(GEMINI_TRUST_PANE, "gemini")
+    assert d["options"] == ["Trust folder (new-gemini)", "Trust parent folder (trustlab)", "Don't trust"]
+    assert d["folder"] == "new-gemini"
+    assert "new-gemini" in d["question"]
+    # Row 1 is selected: Enter alone trusts it, two Downs reach "Don't trust".
+    assert d["keys"]["Trust folder (new-gemini)"] == ["Enter"]
+    assert d["keys"]["Don't trust"] == ["Down", "Down", "Enter"]
+    assert detect.dialog_is_open(GEMINI_TRUST_PANE, "gemini") is True
+    assert detect.detect_trust_dialog(GEMINI_TRUST_PANE, "claude") is None
+
+
+def test_gemini_trust_keys_follow_the_selected_row():
+    moved = GEMINI_TRUST_PANE.replace("● 1.", "  1.").replace("  2. Trust parent", "● 2. Trust parent")
+    d = detect.detect_gemini_trust_dialog(moved)
+    assert d["keys"]["Trust folder (new-gemini)"] == ["Up", "Enter"]
+    assert d["keys"]["Trust parent folder (trustlab)"] == ["Enter"]
+
+
+def test_grok_trust_dialog():
+    d = detect.detect_trust_dialog(GROK_TRUST_PANE, "grok")
+    assert d["options"] == ["Yes, proceed", "No, quit"]
+    assert d["folder"] == "/private/tmp/trustlab/new-grok"
+    assert d["keys"] == {"Yes, proceed": ["y"], "No, quit": ["n"]}
+    # A prompt typed into it would answer it ("say hi" holds a y): it must be held.
+    assert detect.dialog_is_open(GROK_TRUST_PANE, "grok") is True
+
+
+def test_claude_trust_dialog_keys_and_other_agents():
+    d = detect.detect_trust_dialog(TRUST_PANE, "claude")
+    assert d["keys"] == {"Yes, I trust this folder": ["Down", "Enter"], "No, exit": ["Enter"]}
+    for agent in ("codex", "cursor", "scoot"):
+        assert detect.detect_trust_dialog(GEMINI_TRUST_PANE, agent) is None
+        assert detect.detect_trust_dialog(GROK_TRUST_PANE, agent) is None
+
+
+def test_gemini_input_ready():
+    assert detect.gemini_input_ready(" *   Type your message or @path/to/file") is True
+    assert detect.gemini_input_ready(" *   Type your message\n Gemini CLI is restarting to apply the trust changes...") is False
+    assert detect.gemini_input_ready(GEMINI_TRUST_PANE) is False
+
+
+def test_gemini_after_the_restart_the_old_question_is_history():
+    # What the daemon reads once a folder is trusted: the question above, in the scrollback.
+    after = GEMINI_TRUST_PANE + """
+ Gemini CLI is restarting to apply the trust changes...
+ ▝▜▄     Gemini CLI v0.72.0
+ *   Type your message or @path/to/file
+"""
+    assert detect.detect_trust_dialog(after, "gemini") is None
+    assert detect.dialog_is_open(after, "gemini") is False
+    assert detect.gemini_input_ready(after) is True
+    restarting = GEMINI_TRUST_PANE + " Gemini CLI is restarting to apply the trust changes...\n"
+    assert detect.gemini_input_ready(restarting) is False
+
+
+def test_a_trust_answer_moves_from_where_the_cursor_is_now():
+    """Review, 2026-12-06: the keys were worked out when the card went out, so after the
+    cursor moved on the Mac, "Trust folder" from the phone landed on "Trust parent folder"."""
+    from aaw_core import daemon
+    sent = detect.detect_trust_dialog(GEMINI_TRUST_PANE, "gemini")
+    moved = (GEMINI_TRUST_PANE.replace("│ ● 1. Trust folder", "│   1. Trust folder")
+             .replace("│   2. Trust parent folder", "│ ● 2. Trust parent folder"))
+    assert daemon.trust_answer_keys(moved, "gemini", sent["hash"], "Trust folder (new-gemini)") == ["Up", "Enter"]
+    assert daemon.trust_answer_keys(moved, "gemini", sent["hash"], "Don't trust") == ["Down", "Enter"]
+    assert daemon.trust_answer_keys(moved, "gemini", sent["hash"], "garbled") == ["Down", "Enter"]  # the safe "no"
+    assert daemon.trust_answer_keys("› ready\n", "gemini", sent["hash"], "Trust folder (new-gemini)") == []

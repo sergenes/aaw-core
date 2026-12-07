@@ -61,6 +61,21 @@ def log(msg: str, *, err: bool = False) -> None:
     print(f"[daemon] {msg}", file=sys.stderr if err else sys.stdout, flush=True)
 
 
+def trust_answer_keys(pane: str, agent: str, dialog_hash: str | None, answer: str) -> list[str]:
+    """The keys for a phone's answer to a trust dialog, from the dialog as the screen shows
+    it now: the keys worked out when the card went out moved from where the cursor was then,
+    so a cursor moved on the Mac meanwhile chose another row, "Trust parent folder" for
+    "Trust folder" (review, 2026-12-06). [] when the dialog is gone or is another one. An
+    answer that is no option chooses the last, the safe "no"."""
+    trust = detect.detect_trust_dialog(pane, agent)
+    if not trust or trust["hash"] != dialog_hash:
+        return []
+    keys = trust["keys"].get(answer)
+    if keys is None:
+        keys = list(trust["keys"].values())[-1]
+    return keys
+
+
 def build_transport(settings: Settings, project_id: str) -> RelayTransport | None:
     if not settings.relay_url:
         log("no relay configured (set AAW_RELAY_URL); cannot bridge this session", err=True)
@@ -171,26 +186,29 @@ def report_undelivered(transport: RelayTransport) -> None:
 PENDING_SENDER = ("pending_from", "pending_from_label_enc", "pending_from_platform")
 
 
-def flush_pending_message(transport: RelayTransport, session: str, agent: str) -> None:
+def flush_pending_message(transport: RelayTransport, session: str, agent: str) -> bool:
     """Send a message queued while a dialog was open (opportunistic takeover). Called
-    after every answer path; a failed send leaves it queued for the next flush point."""
+    after every answer path; a failed send leaves it queued for the next flush point.
+    True when a queued message was typed."""
     try:
         doc = project_doc(transport)
         # Fail-soft: a daemon before 0.1.16 queued it in the clear.
         queued = transport.decrypt_field(doc.get("pending_message", "") or "")
         if not queued:
-            return
+            return False
         time.sleep(0.3)  # let the prompt clear from the pane
         # With the id of the command that carried it (0.1.18): the echo then names its
         # prompt like any other, for the phone's row and for whose turn this is.
         if not forward_text(transport, session, agent, queued, command_id=doc.get("pending_command_id") or None,
                             sender=transport.sender_of(doc, "pending_from")):
             log(f"pending message not delivered, keeping it queued: {queued[:50]}", err=True)
-            return
+            return False
         transport.update_project(pending_message="", pending_command_id="", **dict.fromkeys(PENDING_SENDER, ""))
         log(f"flushed the pending message: {queued[:50]}")
+        return True
     except Exception as e:  # noqa: BLE001
         log(f"pending message flush failed: {e}", err=True)
+        return False
 
 
 # How long a delivered prompt is watched for a refusal. A refusal renders within a
@@ -537,7 +555,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
     perm_options: list = []
     perm_cursor: int | None = None  # the option the ❯ cursor sat on when the prompt was read
     perm_menu = False  # the prompt on screen is a menu the user opened, not a tool approval
-    # Claude's "trust this folder" dialog (first open of a folder)
+    # The agent's "trust this folder" dialog (first open of a folder: Claude, Gemini, Grok)
     trust_question_id: str | None = None
     trust_hash: str | None = None
     # Claude's dialog for the MCP servers a repository's .mcp.json declares
@@ -693,23 +711,29 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                 pane = tmux.dialog_pane(session)
                 watch_for_refusal(transport, settings, agent, pane, turn_watch)
 
-                # ── Claude Code "trust this folder" dialog ─────────────────
-                trust = detect.detect_claude_trust_dialog(pane) if agent == "claude" else None
+                # ── the agent's "trust this folder" dialog ─────────────────
+                trust = detect.detect_trust_dialog(pane, agent)
                 if trust and trust["hash"] != trust_hash:
                     trust_hash = trust["hash"]
                     if is_mobile_mode(settings):
                         trust_question_id = send_question(trust["question"], trust["options"], "permission",
-                                                          "Claude Code trust dialog")
+                                                          f"{agent} trust dialog")
                         log(f"trust dialog sent to the phone ({trust_question_id[:8]})")
                     else:
                         trust_question_id = None
                         log("trust dialog detected (desktop mode; not forwarding)")
-                elif not trust and trust_hash:
+                elif not trust and trust_hash and (agent != "gemini" or detect.gemini_input_ready(pane)):
+                    # Gone, and for Gemini (which restarts after a folder is trusted) back at
+                    # its input box: a held prompt typed during the restart would be lost.
                     if trust_question_id:
-                        transport.set_project_status("running", pending_question_id="")
                         log("trust dialog gone (answered on the desktop)")
+                    had_card = trust_question_id is not None
                     trust_question_id, trust_hash = None, None
-                    flush_pending_message(transport, session, agent)
+                    flushed = flush_pending_message(transport, session, agent)
+                    # Its own card only: with none sent, a hook's card may be the one waiting
+                    # (review, 2026-12-06).
+                    transport.set_project_status("running" if flushed else "idle",
+                                                 pending_question_id="" if had_card else None)
 
                 # ── Claude Code dialog for a repository's MCP servers ──────
                 mcp = detect.detect_claude_mcp_dialog(pane) if agent == "claude" else None
@@ -981,15 +1005,15 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
             if trust_question_id:
                 answer = transport.poll_perm_answer_once(trust_question_id)
                 if answer is not None:
-                    if answer.lower().startswith("yes"):
-                        tmux.send_keys(session, "Down")  # "No, exit" is preselected; move to "Yes"
+                    keys = trust_answer_keys(tmux.visible_pane(session), agent, trust_hash, answer)
+                    for key in keys:
+                        tmux.send_keys(session, key)
                         time.sleep(0.2)
-                    tmux.send_keys(session, "Enter")
                     transport.set_project_status("running", pending_question_id="")
                     set_mobile_mode(settings)
-                    log(f"phone answered the trust dialog {answer!r}")
-                    trust_question_id = None  # trust_hash stays until the dialog is gone
-                    flush_pending_message(transport, session, agent)
+                    log(f"phone answered the trust dialog {answer!r}: sent {' '.join(keys)!r}")
+                    # trust_hash stays until the dialog is gone; the held prompt is typed then.
+                    trust_question_id = None
 
             if mcp_question_id:
                 answer = transport.poll_perm_answer_once(mcp_question_id)

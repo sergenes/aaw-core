@@ -25,13 +25,23 @@ DEFAULT_STATE_DIR = Path.home() / ".aaw"
 HOSTED_RELAY_URL = "wss://relay.agentsatwork.app/v1/ws"
 
 
+ACCOUNT_SEPARATOR = " · "
+
+
 def default_computer_name() -> str:
     """The name a person knows this computer by.
 
     On macOS that is the Computer Name from System Settings ("Sergey's MacBook Pro"),
     not the network hostname ("Sergeys-MacBook-Pro.local"). Elsewhere the hostname,
-    without a trailing ".local".
+    without a trailing ".local". On a computer that several people's accounts share,
+    the account follows ("Sergey's MacBook Pro · testing"): each account is a computer
+    of its own to the phones, and two with one name could not be told apart (seen with
+    a second account on one Mac, 2026-12-06).
     """
+    return with_account(machine_name())
+
+
+def machine_name() -> str:
     if sys.platform == "darwin":
         try:
             out = subprocess.run(["scutil", "--get", "ComputerName"], capture_output=True, text=True,
@@ -41,6 +51,39 @@ def default_computer_name() -> str:
         except (OSError, subprocess.SubprocessError):
             pass
     return hostname_fallback()
+
+
+def with_account(name: str) -> str:
+    """``name`` with this account's login name after it, when more than one person has an
+    account on this computer."""
+    if len(people_accounts()) < 2:
+        return name
+    try:
+        import getpass
+        return f"{name}{ACCOUNT_SEPARATOR}{getpass.getuser()}"
+    except (OSError, KeyError):
+        return name
+
+
+def people_accounts() -> list[str]:
+    """The login names of the people's accounts on this computer, not the system's own
+    (macOS: user ids from 501, no leading "_"; elsewhere: ids from 1000 with a login
+    shell). Empty when they cannot be read, which reads as one person."""
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.run(["dscl", ".", "-list", "/Users", "UniqueID"], capture_output=True, text=True,
+                                 timeout=2, check=False).stdout
+            names = []
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[1].isdigit() and int(parts[1]) >= 501 and not parts[0].startswith("_"):
+                    names.append(parts[0])
+            return names
+        import pwd
+        return [p.pw_name for p in pwd.getpwall()
+                if 1000 <= p.pw_uid < 65534 and not p.pw_shell.endswith(("nologin", "false"))]
+    except (OSError, subprocess.SubprocessError, ImportError):
+        return []
 
 
 def hostname_fallback() -> str:
