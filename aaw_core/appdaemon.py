@@ -268,9 +268,11 @@ def run_app_session(settings: Settings, project_dir: Path, agent: str, project_i
             on_stop_claude.auth_alert_file(settings, project_id).unlink(missing_ok=True)
             transport.update_project(background_agents=[], last_event_summary="", last_event_ts=int(time.time()))
         transport.init_local_log(is_reconnect)
+        # What the session is goes before "idle": a reader that saw idle found no agent
+        # yet (CI, Ubuntu with Python 3.13, 2026-12-06).
+        transport.update_project(project_path=transport.encrypt_field(str(project_dir)), agent=agent, app=True)
         transport.set_project_status("idle", pending_question_id="")
         transport.update_computer(status="running", daemon_version=__version__)
-        transport.update_project(project_path=transport.encrypt_field(str(project_dir)), agent=agent, app=True)
     except Exception as e:  # noqa: BLE001
         log(f"init failed: {e}", err=True)
 
