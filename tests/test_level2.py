@@ -43,9 +43,21 @@ class Phone:
         self.ws.send(json.dumps(frame))
 
     def command(self, text: str, command_id: str | None = None, *, kind: str = "command", inner: dict | None = None,
-                seal_id: str | None = None) -> dict:
+                seal_id: str | None = None, by: tuple | None = None, ws=None, epoch: int = 0) -> dict:
+        """`by` signs it (section 9): (key,) as an owner's phone does, (key, guest id) as a
+        guest's. `ws` sends it from another socket, a guest's."""
         command_id = command_id or uuid.uuid4().hex
         inner = inner or {"command": "text", "args": text, "source": "phone", "ts": now_ms()}
+        if by:
+            first, second = (inner["question_id"], inner["answer"]) if kind == "answer" else (inner["args"], "")
+            m = sealed.proof(by[0], self.cid, PID, kind, command_id, inner["ts"], inner.get("deliver_at") or 0, first, second)
+            inner = {**inner, "by": {"m": m, **({"g": by[1]} if len(by) > 1 else {})}}
+        if ws is not None:
+            key = sealed.session_key(KEY, PID, epoch)
+            s = sealed.seal(inner, key, Place("p", self.cid, PID, kind, command_id), epoch=epoch)
+            doc = {"id": command_id, "type": kind, "ts": now_ms(), "consumed": False, "payload": {"sealed": s}}
+            ws.send(json.dumps({"type": "command", "project_id": PID, "command": doc}))
+            return doc
         s = sealed.seal(inner, self.ks, Place("p", self.cid, PID, kind, seal_id or command_id))
         doc = {"id": command_id, "type": kind, "ts": now_ms(), "consumed": False, "payload": {"sealed": s}}
         self.send({"type": "command", "project_id": PID, "command": doc})
@@ -380,3 +392,91 @@ def test_a_request_is_served_once_even_after_the_supervisor_starts_again(tmp_pat
         Place("p", cid, "", "request", "", "stop_session"))}}
     assert Level2(KEY, cid, sessions_dir).open_request(frame) is not None
     assert Level2(KEY, cid, sessions_dir).open_request(frame) is None  # a new process, the same request
+
+
+def test_who_wrote_it_is_what_its_proof_says_not_what_the_relay_says(world):
+    """Section 9. The owner and a guest hold the same session key, so the seal alone does
+    not say which of them wrote a prompt or an answer: the proof inside it does."""
+    import hashlib
+
+    phone, session, live = world["phone"], world["session"], world["settings"].relay_url
+    gid = hashlib.sha256(b"cara-token").hexdigest()[:16]
+    phone.send({"type": "share", "req": "s1", "project_id": PID, "guest_token": "cara-token"})
+    _recv_until(phone.ws, lambda f: f.get("type") == "shares" and f.get("req") == "s1")
+    add = phone.request("share_add", {"project_id": PID, "guest_id": gid, "label": "Cara [QA]"})
+    assert phone.response(add["req"], "share_add") == {"result": "ok", "epoch": 0}
+    cara = _phone_connect(live, "cara-token")
+    ko, kg = sealed.owner_key(KEY, PID), sealed.guest_key(KEY, PID, gid)
+    assert world["settings"].sessions_dir.joinpath(f"{PID}.guests.json").exists()
+
+    def take() -> dict:
+        got = _poll_until(session.poll_commands, timeout=10)
+        assert len(got) == 1
+        session.mark_command_done(got[0]["id"])
+        session.flush()
+        return got[0]
+
+    # the owner's phone, and the guest's: each named by its own proof
+    mine = take() if phone.command("from the owner", by=(ko,)) else None
+    assert mine["_by"] == "owner" and session.sender_of(mine) == {}
+    hers = take() if phone.command("from Cara", by=(kg, gid), ws=cara) else None
+    assert hers["_by"] == gid
+    assert {k: v for k, v in session.sender_of(hers).items() if k != "from_platform"} == {"from": gid, "from_label": "Cara QA"}
+    # sent over the owner's socket, where the relay stamps nothing: it is still Cara's
+    relayed = take() if phone.command("from Cara, the relay says the owner", by=(kg, gid)) else None
+    assert relayed["_by"] == gid and session.sender_of(relayed)["from"] == gid
+
+    # a guest cannot sign as the owner, nor as somebody who is not a guest here
+    phone.command("signed as the owner with a guest's key", by=(kg,), ws=cara)
+    phone.command("signed as a stranger", by=(sealed.guest_key(KEY, PID, "0" * 16), "0" * 16), ws=cara)
+    phone.command("a proof that is not one", inner={"command": "text", "args": "x", "ts": now_ms(), "by": "owner"})
+    moved = {"command": "text", "args": "the owner's proof, for other words", "source": "phone", "ts": now_ms()}
+    stolen = sealed.proof(ko, phone.cid, PID, "command", "d" * 32, moved["ts"], 0, "something else", "")
+    phone.command("", command_id="d" * 32, inner={**moved, "by": {"m": stolen}})
+    # a phone before 2.21 signs nothing: its prompt is taken, named by the relay as before
+    old = take() if phone.command("from a phone of 2.20") else None
+    assert old["payload"]["args"] == "from a phone of 2.20" and old["_by"] == ""
+
+    # an answer only the owner may give
+    def answer(text: str, **how) -> bool | None:
+        session.send_question(PID, "claude", "Send this to the other agent?", options=["Yes", "No"])
+        qid = session._question_id
+        phone.command("", kind="answer", inner={"question_id": qid, "answer": text, "ts": now_ms()}, **how)
+        assert _poll_until(lambda: session.poll_perm_answer_once(qid), timeout=10) == text
+        return session.answer_was_owners()
+
+    assert answer("Yes", by=(ko,)) is True
+    assert answer("Yes", by=(kg, gid), ws=cara) is False
+    assert answer("Yes", by=(kg, gid)) is False   # the relay leaves `from` out for her
+    assert answer("Yes") is None                  # no proof: a phone to update, not the owner
+    cara.close()
+
+
+def test_a_session_is_deleted_on_the_owners_sealed_word_only(world):
+    """The relay's `project_delete` frame is not an order at level 2: anybody at the relay
+    could send it. The owner's phone asks the computer, sealed."""
+    phone, session, sup, settings = world["phone"], world["session"], world["sup"], world["settings"]
+    settings.sessions_dir.mkdir(parents=True, exist_ok=True)
+    session.init_local_log()
+    session.write_event("message", {"role": "assistant", "content": "work in progress", "agent": "claude"})
+    session.flush()
+    assert session.has_local_log()
+
+    relay_says = _phone_connect(settings.relay_url, world["host"].register_phone_token())
+    relay_says.send(json.dumps({"type": "project_delete", "project_id": PID}))
+    time.sleep(1.0)
+    assert not session.delete_requested.is_set() and session.has_local_log()
+    relay_says.close()
+
+    sup.refresh_cache()
+    assert phone.response(phone.request("delete_session", {"project_id": "../x"})["req"], "delete_session") \
+        == {"result": "error"}
+    assert phone.response(phone.request("delete_session", {"project_id": "no-such"})["req"], "delete_session") \
+        == {"result": "not_found"}
+    session.update_project(status="stopped", agent="claude")
+    session.flush()
+    sup.refresh_cache()
+    frame = phone.request("delete_session", {"project_id": PID})
+    assert phone.response(frame["req"], "delete_session") == {"result": "deleted", "session_id": PID}
+    assert not session.has_local_log() and not settings.delete_marker(PID).exists()
+    assert _poll_until(lambda: not phone.project().get("agent"), timeout=10)

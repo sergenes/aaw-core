@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
+import hmac
 import json
 import os
 from dataclasses import dataclass
@@ -94,6 +96,27 @@ def seal(value, key: bytes, place: Place, *, epoch: int = 0, nonce: bytes | None
     plain = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()
     blob = nonce + AESGCM(key).encrypt(nonce, plain, place.aad())
     return PREFIX + (f"{epoch}." if epoch else "") + base64.urlsafe_b64encode(blob).rstrip(b"=").decode()
+
+
+def owner_key(root_b64: str, project_id: str) -> bytes:
+    """Ko: what the owner's phones and this computer sign a prompt or an answer with. A guest
+    never holds it, so a guest cannot pass for the owner, whatever the relay says."""
+    return _derive(base64.b64decode(root_b64), "owner:" + project_id)
+
+
+def proof(key: bytes, computer_id: str, project_id: str, kind: str, id_: str, ts: int, deliver_at: int,
+          first: str, second: str) -> str:
+    """Who wrote a command or an answer (section 9): HMAC-SHA256 with the writer's key over
+
+        "aaw2-by" LF computer_id LF project_id LF kind LF id LF ts LF deliver_at LF H(first) LF H(second)
+
+    where H is the SHA-256 of the UTF-8 text in hex, `deliver_at` is 0 without one, and the
+    two texts are `args` and "" for a prompt, `question_id` and `answer` for an answer."""
+    def h(text: str) -> str:
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    message = "\n".join(("aaw2-by", computer_id, project_id, kind, id_, str(ts), str(deliver_at), h(first), h(second)))
+    return base64.urlsafe_b64encode(hmac.new(key, message.encode(), hashlib.sha256).digest()).rstrip(b"=").decode()
 
 
 def epoch_of(text: object) -> int:

@@ -10,6 +10,7 @@ what does not open is dropped, never passed on as text.
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import os
 import re
@@ -26,6 +27,8 @@ COMMAND_MAX_AGE_MS = 30 * 86_400_000   # COMMAND_TTL_DAYS: an older prompt is no
 REQUEST_WINDOW_S = 600                 # how far a request's clock may be from ours
 REQUESTS_REMEMBERED = 4096
 REVOKED_REMEMBERED = 256
+GUEST_LABEL_MAX = 64
+OWNER = "owner"                        # `_by` of a command an owner's phone or this computer signed
 GUEST_PREFIX = "guest_"
 
 # The fields of a project or computer document the relay may read: it routes, pushes and
@@ -55,6 +58,7 @@ class Level2:
         self.computer_id = computer_id
         self._root = root_key_b64
         self._kc = sealed.computer_key(root_key_b64)
+        self._ko: dict[str, bytes] = {}
         self._ks: dict[tuple[str, int], bytes] = {}
         self._rids: OrderedDict[str, float] = OrderedDict()
         # Where each session's guests and key epoch are kept (`Guests`). Without it every
@@ -83,6 +87,37 @@ class Level2:
         if key is None:
             key = self._ks[(project_id, epoch)] = sealed.session_key(self._root, project_id, epoch)
         return key
+
+    def ko(self, project_id: str) -> bytes:
+        key = self._ko.get(project_id)
+        if key is None:
+            key = self._ko[project_id] = sealed.owner_key(self._root, project_id)
+        return key
+
+    def _proof(self, key: bytes, project_id: str, kind: str, command_id: str, inner: dict) -> str:
+        """The proof of section 9 for what `inner` (with its `ts`) says."""
+        first, second = ((inner.get("question_id"), inner.get("answer")) if kind == "answer"
+                         else (inner.get("args"), ""))
+        return sealed.proof(key, self.computer_id, project_id, kind, command_id, inner.get("ts") or 0,
+                            inner.get("deliver_at") or 0, str(first or ""), str(second or ""))
+
+    def _writer(self, project_id: str, kind: str, command_id: str, inner: dict, by) -> str | None:
+        """Who a command's proof names: "owner" (an owner's phone, or this computer), a
+        guest's id, "" without a proof (a phone before 2.21), None for a proof that does
+        not hold or names somebody who is not a guest of the session now."""
+        if by is None:
+            return ""
+        if not isinstance(by, dict) or not isinstance(by.get("m"), str):
+            return None
+        guest = by.get("g")
+        if guest is None:
+            key, who = self.ko(project_id), OWNER
+        elif (isinstance(guest, str) and self._sessions_dir is not None
+              and guest in Guests(self._sessions_dir, project_id).guests()):
+            key, who = sealed.guest_key(self._root, project_id, guest), guest
+        else:
+            return None
+        return who if hmac.compare_digest(by["m"], self._proof(key, project_id, kind, command_id, inner)) else None
 
     def _seal_s(self, value, project_id: str, kind: str, id_: str = "", field: str = "",
                 dir_: str = FROM_COMPUTER) -> str:
@@ -151,7 +186,12 @@ class Level2:
         inner.pop("answer_enc", None)
         if doc.get("deliver_at"):
             inner["deliver_at"] = int(doc["deliver_at"])
-        out = dict(doc)
+        if "_proof" in doc:  # somebody else's, sealed again when the key moved: its proof stays as it was
+            if doc["_proof"] is not None:
+                inner["by"] = doc["_proof"]
+        else:  # this computer's own: it signs as the owner does
+            inner["by"] = {"m": self._proof(self.ko(project_id), project_id, kind, doc["id"], inner)}
+        out = {k: v for k, v in doc.items() if not k.startswith("_")}
         out["payload"] = {"sealed": self._seal_s(inner, project_id, kind, doc["id"])}
         return out
 
@@ -173,18 +213,23 @@ class Level2:
                 continue
         if not isinstance(inner, dict) or not isinstance(inner.get("ts"), int):
             return None
+        if inner.get("deliver_at") is not None and not isinstance(inner["deliver_at"], int):
+            return None
+        by = inner.pop("by", None)
+        writer = self._writer(project_id, kind, command_id, inner, by)
+        if writer is None:
+            return None
         ts = inner.pop("ts")
         deliver_at = inner.pop("deliver_at", None)
-        if deliver_at is not None and not isinstance(deliver_at, int):
-            return None
         at_ms = int(time.time() * 1000) if at_ms is None else at_ms
         if max(ts, deliver_at or 0) < at_ms - COMMAND_MAX_AGE_MS:
             return None
         if kind == "command" and inner.get("command") != "text":
             return None
-        out = {k: v for k, v in doc.items() if k not in ("payload", "deliver_at", "ts")}
+        out = {k: v for k, v in doc.items() if k not in ("payload", "deliver_at", "ts") and not k.startswith("_")}
         out["ts"] = ts
         out["payload"] = inner
+        out["_by"], out["_proof"] = writer, by
         if deliver_at:
             out["deliver_at"] = deliver_at
             out.setdefault("status", "scheduled")
@@ -388,22 +433,33 @@ class Guests:
     def revoked(self) -> list[str]:
         return [g for g in self._doc().get("revoked") or [] if isinstance(g, str)]
 
-    def _write(self, epoch: int, guests: list[str], revoked: list[str]) -> None:
+    def label(self, guest_id: str) -> str:
+        """The name the owner gave the guest, as the owner's phone told this computer."""
+        label = (self._doc().get("labels") or {}).get(guest_id)
+        return label if isinstance(label, str) else ""
+
+    def _write(self, epoch: int, guests: list[str], revoked: list[str], labels: dict | None = None) -> None:
+        labels = {g: n for g, n in ((self._doc().get("labels") or {}) if labels is None else labels).items()
+                  if g in guests and isinstance(n, str)}
         self.file.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.file.with_suffix(f".tmp{os.getpid()}")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
-            json.dump({"epoch": epoch, "guests": guests, "revoked": revoked[-REVOKED_REMEMBERED:]}, f)
+            json.dump({"epoch": epoch, "guests": guests, "revoked": revoked[-REVOKED_REMEMBERED:], "labels": labels}, f)
         tmp.replace(self.file)
 
-    def add(self, guest_id: str) -> bool:
+    def add(self, guest_id: str, label: str = "") -> bool:
         """False for an id that is not one, or one that was removed: a removed guest is
         invited again under a new id."""
         if not _ID.match(guest_id or "") or guest_id in self.revoked():
             return False
         guests = self.guests()
-        if guest_id not in guests:
-            self._write(self.epoch(), [*guests, guest_id], self.revoked())
+        label = " ".join(str(label or "").replace("[", " ").replace("]", " ").split())[:GUEST_LABEL_MAX].strip()
+        if guest_id not in guests or (label and label != self.label(guest_id)):
+            labels = {**(self._doc().get("labels") or {})}
+            if label:
+                labels[guest_id] = label
+            self._write(self.epoch(), guests if guest_id in guests else [*guests, guest_id], self.revoked(), labels)
         return True
 
     def remove(self, guest_id: str) -> int | None:

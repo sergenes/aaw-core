@@ -47,7 +47,14 @@ from aaw_core.transport.base import (
     select_deliverable,
     sender_of,
 )
-from aaw_core.transport.level2 import PLAIN_PROJECT_FIELDS, TRUSTED_PROJECT_FIELDS, Guests, Level2, Trust
+from aaw_core.transport.level2 import (
+    OWNER,
+    PLAIN_PROJECT_FIELDS,
+    TRUSTED_PROJECT_FIELDS,
+    Guests,
+    Level2,
+    Trust,
+)
 
 _REQUEST_TIMEOUT = 15.0
 # Questions whose text is kept so the answer's echo can quote it, and how much of it.
@@ -115,6 +122,7 @@ class RelayTransport:
         self._pending: dict[str, Future] = {}  # request id -> reply future
         self.requests: queue.Queue[dict] = queue.Queue()  # phone requests for the supervisor to answer
         # Set when a phone deleted this session (a forwarded project_delete frame).
+        self.last_answer_by = ""  # level 2: who the last answer's proof named ("owner", a guest id, "")
         self.delete_requested = threading.Event()
         self._buffer: list[dict] = []  # outbound frames queued before/without a loop
         self._queue: asyncio.Queue | None = None
@@ -321,7 +329,11 @@ class RelayTransport:
         elif kind == "project_delete" and frame.get("project_id") == self.project_id:
             # The phone removed this session: the relay already wiped its rows and is
             # forwarding the frame. The daemon polls this and stops the session for real.
-            self.delete_requested.set()
+            # At level 2 the frame is nobody's order: anybody at the relay could send it. A
+            # phone asks the computer with a sealed `delete_session`, and the supervisor ends
+            # the session itself.
+            if self._l2 is None:
+                self.delete_requested.set()
         elif kind == "request" and frame.get("req"):
             if self.serves_requests:  # an older relay still sends every request to every socket
                 if self._l2 is not None:
@@ -375,15 +387,39 @@ class RelayTransport:
             opened = self._l2.open_command(self.project_id, {**doc, "payload": fields["payload"]})
             if opened is None or opened["ts"] < doc.get("ts", 0):
                 return {}
-            out.update(ts=opened["ts"], payload=opened["payload"], deliver_at=opened.get("deliver_at"))
+            out.update(ts=opened["ts"], payload=opened["payload"], deliver_at=opened.get("deliver_at"),
+                       _by=opened["_by"], _proof=opened["_proof"])
         return out
 
     def decrypt_field(self, value: str) -> str:
         return decrypt_field(value, self._enc_key)
 
     def sender_of(self, doc: dict, prefix: str = "from") -> dict:
-        """The feed fields for the guest who sent a command (``sender_of`` in base)."""
-        return sender_of(doc or {}, self._enc_key, prefix)
+        """The feed fields for the guest who sent a command (``sender_of`` in base). At
+        level 2 a command says itself who wrote it (`_by`, from its proof), and a guest's
+        name is the one the owner's phone told this computer; the relay's stamp counts only
+        for a command without a proof, which a phone before 2.21 writes."""
+        doc = doc or {}
+        by = doc.get("_by") if self._l2 is not None and prefix == "from" else None
+        if by == OWNER:
+            return {}
+        if by:
+            out = {"from": by}
+            label = Guests(self._sessions_dir, self.project_id).label(by)
+            if label:
+                out["from_label"] = label
+            if isinstance(doc.get("from_platform"), str) and doc["from_platform"]:
+                out["from_platform"] = doc["from_platform"]
+            return out
+        return sender_of(doc, self._enc_key, prefix)
+
+    def answer_was_owners(self) -> bool | None:
+        """Whether the answer last taken was the owner's: at level 1 the relay's word, at
+        level 2 only a proof made with the owner's key. None at level 2 for an answer with
+        no proof at all, which is what a phone before 2.21 sends."""
+        if self._l2 is None:
+            return not self.last_answer_from
+        return True if self.last_answer_by == OWNER else (None if self.last_answer_by == "" else False)
 
     def expect_typed(self, typed: str, payload: dict | None) -> None:
         self._log.expect_typed(typed, payload)
@@ -400,6 +436,14 @@ class RelayTransport:
 
     def delete_local_log(self) -> None:
         self._log.delete()
+
+    def forget_project(self, project_id: str) -> None:
+        """A session was deleted on the owner's sealed request: its copies here go, and the
+        relay is told to drop its own (its document, feed, prompts and cursors)."""
+        LocalLog(self._sessions_dir, project_id).delete()
+        state.remove_project(self._mirror_dir, project_id)
+        Guests(self._sessions_dir, project_id).file.unlink(missing_ok=True)
+        self._send({"type": "project_delete", "project_id": project_id})
 
     def delete_local_mirror(self) -> None:
         """Forget this session's mirror document (shown by the desktop GUI)."""
@@ -512,11 +556,11 @@ class RelayTransport:
         slips = self._l2.guest_slips(project_id, Guests(self._sessions_dir, project_id).guests())
         self._send({"type": "state", "project_id": project_id, "fields": {"guest_keys": slips}})
 
-    def guest_add(self, project_id: str, guest_id: str) -> int | None:
+    def guest_add(self, project_id: str, guest_id: str, label: str = "") -> int | None:
         """The owner invited a guest: from now it gets a slip. The epoch, or None when the
         id cannot be a guest (it was removed before, or is not an id)."""
         guests = Guests(self._sessions_dir, project_id)
-        if self._l2 is None or not guests.add(guest_id):
+        if self._l2 is None or not guests.add(guest_id, label):
             return None
         self.publish_guest_keys(project_id)
         return guests.epoch()
@@ -541,7 +585,7 @@ class RelayTransport:
         for raw, opened in waiting:
             if raw.get("consumed") or not raw.get("id"):
                 continue
-            if opened is None or raw.get("from") == guest_id:
+            if opened is None or guest_id in (opened.get("_by"), raw.get("from")):
                 self._send({"type": "command_delete", "project_id": project_id, "command_id": raw["id"]})
             else:
                 self._send({"type": "command_update", "project_id": project_id, "command_id": raw["id"],
@@ -694,6 +738,7 @@ class RelayTransport:
         self.set_project_status("running", pending_question_id="")
         # Who answered: {} for the owner, the guest's feed fields in a shared session.
         self.last_answer_from = self.sender_of(doc)
+        self.last_answer_by = doc.get("_by", "")
         answer = self.decrypt_field(p["answer_enc"]) if p.get("answer_enc") else p.get("answer", "")
         # The answer's trace in the feed, once the question card is gone. The phone cannot
         # write events on the relay, so the computer does it. It carries its question (0.1.17):

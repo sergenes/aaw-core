@@ -64,6 +64,9 @@ guest key     Kg(p, g)   info = "guest:" + project_id + LF + guest_id
 The first protocol 2 phones (2.20) write `"kd": "session"` with `key` = `Ks(scope)` of epoch 0; a phone accepts that payload too, and such a guest reads the session until its key moves on.
 A guest has no `Kc` and cannot derive another session's key.
 
+A third key signs, and seals nothing: `Ko(p)`, `info = "owner:" + project_id`, with which an owner's phone proves a prompt or an answer is the owner's (section 9).
+A guest signs with its `Kg`.
+
 ## 4. The sealed string
 
 ```
@@ -134,7 +137,8 @@ The computer takes `ts` and `deliver_at` from inside and ignores the ones outsid
 It remembers the ids it has acted on and never acts on one twice, and it refuses a command whose `ts` and `deliver_at` are both more than 30 days old.
 An edit of a scheduled prompt is a `command_update` whose `fields.payload` is sealed again under the same id; the computer takes it when its `ts` is not older than the one it holds.
 Withdrawing a scheduled prompt is `command_delete`, or `status: "canceled"`, in the clear as in protocol 1: the relay could drop the command anyway.
-Who sent a command (`from`, `from_label_enc`, `from_platform`, `via`) is still the relay's word, and a guest's label stays a protocol 1 envelope under the paired key, which the owner's phone and the computer read.
+Who wrote a command is what the proof inside it says (`by`, section 9).
+The relay's `from`, `from_label_enc` and `via` count only for a command without a proof, which a phone before 2.21 writes; `from_platform` is still the relay's.
 
 A phone at level 2 writes no `state` frame.
 The auto-approve switch is the request `set_auto_approve` (below); the computer keeps the value itself and writes it to the project document.
@@ -181,8 +185,9 @@ These requests exist at level 2 only:
 | kind | payload | response payload |
 | --- | --- | --- |
 | `set_auto_approve` | `project_id`, `value` (true or false) | `result`: `ok` \| `not_found` \| `error`; `auto_approve` |
-| `share_add` | `project_id`, `guest_id` | `result`: `ok` \| `not_found` \| `error`; `epoch` |
+| `share_add` | `project_id`, `guest_id`, `label`? (the name the owner gave the guest) | `result`: `ok` \| `not_found` \| `error`; `epoch` |
 | `share_remove` | `project_id`, `guest_id` | `result`: `ok` \| `not_found` \| `error`; `epoch` |
+| `delete_session` | `project_id` | `result`: `deleted` \| `not_found` \| `error`; `session_id` |
 
 A guest may ask it for its own session; whatever `project_id` it names, its scope is used.
 
@@ -256,7 +261,7 @@ On `share_remove` the computer, in this order:
 
 1. reads the prompts that wait and the session's document, with the key of now;
 2. moves to the next epoch and takes the guest off its list;
-3. withdraws the waiting prompts the relay says the removed guest wrote, and seals the others again with the new key (a `command_update` of `payload` under the same id);
+3. withdraws the waiting prompts the removed guest wrote (by their proof, or by the relay's `from` for one without), and seals the others again with the new key (a `command_update` of `payload` under the same id);
 4. seals the document's fields again and writes `guest_keys` without the removed guest.
 
 Asking twice does not move the key twice, and an id that was removed cannot be added again.
@@ -274,9 +279,66 @@ A phone paired with the root key (every owner's phone, and a guest invited befor
 Until the computer has served `share_remove`, the removed guest's key is still the session's.
 What the removed guest read before, it has read.
 
+## 9. Who wrote it, and deleting a session
+
+Decided 2026-12-08, for the phone builds after 2.20 (iOS 79, Android 49).
+
+### The proof inside a command or an answer
+
+The owner and a guest hold the same session key, so the seal says "somebody of this session" and no more.
+Who of them it was, the relay used to say (`from`), and a relay that is not honest, working with a guest, could pass the guest's answer off as the owner's.
+So the writer signs.
+
+```
+Ko(p) = HKDF-SHA256(root, info "owner:" + p)          the owner's phones and the computer; never a guest
+
+prompt   {..., "ts", "deliver_at"?, "by": {"m": M}}                 an owner's phone, or the computer's own tools
+prompt   {..., "ts", "deliver_at"?, "by": {"m": M, "g": "<guest id>"}}      a guest's phone
+```
+
+`M` is HMAC-SHA256, base64url without padding, with `Ko(p)` for the owner and `Kg(p, g)` for a guest, over these nine lines joined by LF:
+
+```
+"aaw2-by"
+computer_id
+project_id
+kind                    "command" or "answer"
+id                      the command's id
+ts                      decimal
+deliver_at              decimal, 0 without one
+H(first)                a prompt: args            an answer: question_id
+H(second)               a prompt: ""              an answer: answer
+```
+
+`H` is the SHA-256 of the UTF-8 text, in lowercase hex.
+An edit of a scheduled prompt is signed again, with its new `ts`, `deliver_at` and text.
+
+The computer:
+
+- takes a command whose proof holds, and names its writer from it: the owner, or the guest `g`, who must be a guest of the session now;
+- drops a command whose `by` is there and does not hold;
+- takes a command without `by` as before, named by the relay's `from`, but never as the owner's where only the owner may answer.
+
+Only the owner may approve a message from one agent to another.
+At level 2 that answer needs the owner's proof; one without a proof is asked again with a note to update the phone.
+A guest's name in the feed is the `label` the owner's phone gave with `share_add`, which the computer keeps with its list of guests.
+When the key moves (section 8), a prompt that waits is sealed again with its `by` as it was.
+
+Test vectors: `tests/vectors/protocol2_proof.json`.
+
+### Deleting a session
+
+In protocol 1 a phone sends the relay `project_delete`; the relay drops its rows and forwards the frame, and the computer ends the session and deletes its local log.
+Anybody at the relay can send that frame, so at level 2 the computer does not act on it.
+
+The owner's phone asks the computer, sealed: `delete_session {project_id}`.
+The computer ends the session if it runs, deletes its local log and its list of guests, and sends the relay `project_delete` itself, which every phone then sees as before.
+A guest cannot ask it.
+If the computer is offline, the phone sends the relay `project_delete` as before: the relay's copy goes, the computer's stays, and a session that still runs shows again when the computer is back.
+A 2.20 phone that deletes a session of a computer at level 2 gets that same result.
+
 Known limits of protocol 2.
 The relay still sees who talks to whom, when and how much, the session ids, the event types and the fields listed as readable.
 It can drop or delay anything, so it can withhold the withdrawal or the edit of a scheduled prompt the computer already holds, and that prompt then runs as it was first written.
 It can show a phone a stale status.
-Who wrote a command in a shared session (`from`) is the relay's word, since owner and guest hold the same session key.
-A session's deletion (`project_delete`) is a frame in the clear that the computer obeys by ending the session.
+The relay can still delete its own copy of a session (its document, feed and waiting prompts); the session on the computer runs on and writes its document again.

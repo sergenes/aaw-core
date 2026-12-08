@@ -90,6 +90,21 @@ def test_the_rotation_vectors_open_with_the_keys_they_name():
             sealed.open_sealed(text, wrong, place)
 
 
+def test_the_proof_vectors_are_what_this_engine_makes():
+    """`protocol2_proof.json` is what the phones test section 9 against."""
+    v = json.loads((Path(__file__).parent / "vectors" / "protocol2_proof.json").read_text(encoding="utf-8"))
+    root, cid, pid, gid = v["root_key_b64"], v["computer_id"], v["project_id"], v["guest_id"]
+    ko, kg = sealed.owner_key(root, pid), sealed.guest_key(root, pid, gid)
+    assert ko.hex() == v["owner_key_hex"] and kg.hex() == v["guest_key_hex"]
+    assert ko not in (kg, sealed.session_key(root, pid), sealed.computer_key(root))
+    for c in v["proofs"]:
+        key = ko if c["by"] == "owner" else kg
+        made = sealed.proof(key, cid, pid, c["kind"], c["id"], c["ts"], c["deliver_at"], c["first"], c["second"])
+        assert made == c["m"], c["name"]
+        assert made != sealed.proof(key, cid, pid, c["kind"], c["id"], c["ts"] + 1, c["deliver_at"], c["first"], c["second"])
+    assert len({c["m"] for c in v["proofs"]}) == len(v["proofs"])
+
+
 def test_an_epoch_in_front_is_a_number_or_the_string_is_not_sealed():
     assert sealed.epoch_of("s2.AAAA") == 0 and sealed.epoch_of("s2.7.AAAA") == 7
     for bad in ("s2.07.AAAA", "s2.-1.AAAA", "s2.x.AAAA", "s2..AAAA", "s2.99999999.AAAA", "nothing"):

@@ -138,6 +138,11 @@ class Settings:
         supervisor knows to say so once."""
         return self.state_dir / "protocol2.since"
 
+    def delete_marker(self, project_id: str) -> Path:
+        """Left by the supervisor for a session's daemon: the owner deleted the session
+        (protocol 2, where the relay's `project_delete` frame is not an order)."""
+        return self.run_dir / f"delete.{project_id}"
+
     def daemon_pid_file(self, project_id: str) -> Path:
         return self.run_dir / f"daemon.{project_id}.pid"
 

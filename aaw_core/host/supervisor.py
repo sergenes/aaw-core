@@ -47,7 +47,8 @@ SEALED_NOTICE = ("This computer now seals everything it exchanges with your phon
                  "can carry it and cannot read it, change it or act on it. Your phones stay linked. They need "
                  "Agents At Work 2.20 or later; an older app shows nothing new until it is updated. Messages "
                  "from before this update stay on this computer (`aaw feed`) and are not shown on the phones.")
-SESSION_REQUESTS = frozenset({"start_session", "stop_session", "new_session", "share_add", "share_remove"})
+SESSION_REQUESTS = frozenset({"start_session", "stop_session", "new_session", "share_add", "share_remove",
+                              "delete_session"})
 # A guest of a shared session asks under these kinds (the relay renames its request and
 # adds `scope`, the session): the files are fenced to that session's folder.
 GUEST_PREFIX = "guest_"
@@ -377,6 +378,7 @@ class Supervisor:
             "fs_attach": self.req_fs_attach, "start_ollama": self.req_start_ollama,
             "set_auto_approve": self.req_set_auto_approve,
             "share_add": self.req_share_add, "share_remove": self.req_share_remove,
+            "delete_session": self.req_delete_session,
         }.get(kind)
         if handler is None:
             return {"error": "unknown_request"}
@@ -463,11 +465,44 @@ class Supervisor:
         self.transport.set_project_fields(pid, {"auto_approve": value})
         return {"result": "ok", "auto_approve": value}
 
+    def req_delete_session(self, payload: dict) -> dict:
+        """The phone's "delete session" at level 2, where the relay's `project_delete` frame
+        is nobody's order: end the session if it runs, forget it here, and have the relay
+        drop its rows. An owner's request only (it is sealed with the computer's key)."""
+        pid = payload.get("project_id")
+        if self.settings.protocol != 2 or self.transport is None:
+            return {"error": "unknown_request"}
+        if not safe_id(pid):
+            return {"result": "error"}
+        if pid not in self.cache:
+            self.refresh_cache()
+        if pid not in self.cache and not sessions.session_alive(pid):
+            return {"result": "not_found"}
+        # The session's daemon ends it the way it always has for a deletion: without writing
+        # a last status, which would put the document back. It learns from this marker.
+        marker = self.settings.delete_marker(pid)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+        try:
+            for line in sessions.stop_daemon(self.settings, pid):
+                self.log(line)
+            if sessions.session_alive(pid):  # no daemon was there to end it
+                for line in sessions.stop_session(self.settings, pid):
+                    self.log(line)
+            self.transport.forget_project(pid)
+        finally:
+            marker.unlink(missing_ok=True)
+        self.cache.pop(pid, None)
+        self.log(f"session {pid} deleted on the owner's request")
+        return {"result": "deleted", "session_id": pid}
+
     def req_share_add(self, payload: dict) -> dict:
         """The owner's phone invited a guest to a session (level 2): the guest's slip, with
         the session's keys, is written from now on. Never a guest's to ask: it is sealed
         with the computer's key, which a guest does not hold, and has no guest form."""
-        return self._guest_change(payload, self.transport.guest_add if self.transport else None)
+        label = payload.get("label") if isinstance(payload.get("label"), str) else ""
+        add = (lambda pid, gid: self.transport.guest_add(pid, gid, label)) if self.transport else None
+        return self._guest_change(payload, add)
 
     def req_share_remove(self, payload: dict) -> dict:
         """The owner's phone removed a guest: the session moves to a key that guest never
