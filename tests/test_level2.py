@@ -20,7 +20,7 @@ from aaw_core.encryption import encrypt, generate_key_b64
 from aaw_core.host.identity import load_or_create_identity
 from aaw_core.host.supervisor import Supervisor
 from aaw_core.sealed import Place
-from aaw_core.transport.level2 import Level2, Trust
+from aaw_core.transport.level2 import Guests, Level2, Trust
 from aaw_core.transport.relay import RelayTransport
 
 KEY = generate_key_b64()
@@ -476,7 +476,12 @@ def test_a_session_is_deleted_on_the_owners_sealed_word_only(world):
     session.update_project(status="stopped", agent="claude")
     session.flush()
     sup.refresh_cache()
+    gone = phone.request("share_remove", {"project_id": PID, "guest_id": "a" * 16})
+    assert phone.response(gone["req"], "share_remove") == {"result": "ok", "epoch": 1}
     frame = phone.request("delete_session", {"project_id": PID})
     assert phone.response(frame["req"], "delete_session") == {"result": "deleted", "session_id": PID}
     assert not session.has_local_log() and not settings.delete_marker(PID).exists()
+    # the epoch its key reached stays: the same folder started again has the same id, and
+    # must not go back to a key a removed guest holds
+    assert Guests(settings.sessions_dir, PID).epoch() == 1
     assert _poll_until(lambda: not phone.project().get("agent"), timeout=10)

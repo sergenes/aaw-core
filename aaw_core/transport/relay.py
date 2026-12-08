@@ -442,7 +442,9 @@ class RelayTransport:
         relay is told to drop its own (its document, feed, prompts and cursors)."""
         LocalLog(self._sessions_dir, project_id).delete()
         state.remove_project(self._mirror_dir, project_id)
-        Guests(self._sessions_dir, project_id).file.unlink(missing_ok=True)
+        # Its key's epoch, its guests and the ids it has acted on stay: a session started
+        # again in the same folder has the same id, and must not go back to a key a removed
+        # guest holds, nor run a prompt of the old one again.
         self._send({"type": "project_delete", "project_id": project_id})
 
     def delete_local_mirror(self) -> None:

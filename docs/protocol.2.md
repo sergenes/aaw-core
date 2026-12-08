@@ -332,7 +332,8 @@ In protocol 1 a phone sends the relay `project_delete`; the relay drops its rows
 Anybody at the relay can send that frame, so at level 2 the computer does not act on it.
 
 The owner's phone asks the computer, sealed: `delete_session {project_id}`.
-The computer ends the session if it runs, deletes its local log and its list of guests, and sends the relay `project_delete` itself, which every phone then sees as before.
+The computer ends the session if it runs, deletes its local log, and sends the relay `project_delete` itself, which every phone then sees as before.
+It keeps the epoch of the session's key, its guests and the ids it has acted on: a session started again in the same folder has the same id, and does not go back to a key a removed guest holds.
 A guest cannot ask it.
 If the computer is offline, the phone sends the relay `project_delete` as before: the relay's copy goes, the computer's stays, and a session that still runs shows again when the computer is back.
 A 2.20 phone that deletes a session of a computer at level 2 gets that same result.
