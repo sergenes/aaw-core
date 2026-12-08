@@ -549,3 +549,12 @@ def test_the_phone_can_start_ollama_and_gets_fresh_models(sup, monkeypatch):
     assert len(sup.transport.computer_updates) == before + 1  # nothing new to tell
     assert sup.handle_guest_request("start_ollama", {}, "proj") == {"error": "unknown_request"}
 
+
+
+def test_platform_name_per_os(monkeypatch):
+    from aaw_core import compat
+    from aaw_core.host import supervisor
+    for plat, windows, want in (("darwin", False, "macos"), ("linux", False, "linux"), ("win32", True, "windows")):
+        monkeypatch.setattr(supervisor.sys, "platform", plat)
+        monkeypatch.setattr(compat, "WINDOWS", windows)
+        assert supervisor.platform_name() == want
