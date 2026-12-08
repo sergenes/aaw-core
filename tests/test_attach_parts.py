@@ -203,7 +203,8 @@ def test_a_three_megabyte_pdf_reaches_the_computer_through_the_relay(tmp_path, c
     settings.session_key_file.write_text(KEY)
     ident = load_or_create_identity(settings)
     transport = RelayTransport(relay_url=capped_relay, token=ident.token, computer_id=ident.computer_id,
-                               project_id="_supervisor", sessions_dir=settings.sessions_dir, enc_key=KEY).start()
+                               project_id="_supervisor", sessions_dir=settings.sessions_dir, enc_key=KEY,
+                               serves_requests=True).start()
     sup = Supervisor(settings, transport=transport)
     serving = threading.Thread(target=sup._serve_loop, daemon=True)
     try:
