@@ -25,7 +25,7 @@ import pyte
 from aaw_core.host.detect import SESSION_ENDED_SENTINEL
 from aaw_core.host.winterm import registry
 from aaw_core.host.winterm.ptys import Pty
-from aaw_core.host.winterm.screen import Screen
+from aaw_core.host.winterm.screen import Screen, swallow
 
 
 class Host:
@@ -40,6 +40,7 @@ class Host:
         self.lock = threading.Lock()
         self.screen = Screen(self.cols, self.rows)
         self.stream = pyte.Stream(self.screen)
+        self.carry = ""  # an escape string cut off at the end of the last read
         self.ended = False
         self.closing = threading.Event()
         self.attached: list[Connection] = []
@@ -61,6 +62,7 @@ class Host:
     def feed(self, data: str) -> None:
         with self.lock:
             self.screen.note_modes(data)
+            data, self.carry = swallow(self.carry, data)
             try:
                 self.stream.feed(data)
             except Exception as e:  # noqa: BLE001 - one bad sequence must not stop the reading

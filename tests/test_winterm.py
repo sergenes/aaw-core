@@ -220,3 +220,23 @@ def test_a_session_outlives_the_process_that_started_it(term, tmp_path):
     assert tmux.has_session("aaw-o")
     tmux.send_keys("aaw-o", "s", "t", "i", "l", "l", "Enter")
     assert wait_for(lambda: "you said: still" in tmux.visible_pane("aaw-o"))
+
+
+def test_screen_swallows_what_tmux_swallows():
+    """Claude Code's kitty graphics query and keyboard stack showed as text (2026-12-07)."""
+    from aaw_core.host.winterm.screen import swallow
+    out, tail = swallow("", "a\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\b\x1b[>1uc\x1b[<ud\x1b[=1;1ue\x1b[1mf")
+    assert (out, tail) == ("abcde\x1b[1mf", "")
+
+
+def test_screen_swallow_keeps_a_cut_off_string_for_the_next_read():
+    from aaw_core.host.winterm.screen import swallow
+    out, tail = swallow("", "x\x1b_Gi=31,s=1")
+    assert (out, tail) == ("x", "\x1b_Gi=31,s=1")
+    out, tail = swallow(tail, ";AAAA\x1b")
+    assert (out, tail) == ("", "\x1b_Gi=31,s=1;AAAA\x1b")
+    out, tail = swallow(tail, "\\y")
+    assert (out, tail) == ("y", "")
+    out, tail = swallow("", "z\x1b")
+    assert (out, tail) == ("z", "\x1b")
+    assert swallow(tail, "[1m") == ("\x1b[1m", "")

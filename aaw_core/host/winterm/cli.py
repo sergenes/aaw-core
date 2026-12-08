@@ -169,7 +169,10 @@ def _spawn_host(spec_path: Path) -> None:
     log = open(registry.base_dir() / "host.log", "ab")  # noqa: SIM115 - handed to the child
     kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": log, "stderr": log, "close_fds": True}
     if registry.WINDOWS:
-        detached = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: a hidden console of its own. With none
+        # (DETACHED_PROCESS) pywinpty allocates one, and Windows Terminal shows it as an
+        # empty window titled python.exe (seen in the first VM run, 2026-12-07).
+        detached = 0x08000000 | 0x00000200
         try:  # out of the caller's job, so a service manager stopping the engine spares it
             subprocess.Popen(cmd, creationflags=detached | 0x01000000, **kwargs)  # CREATE_BREAKAWAY_FROM_JOB
             return
@@ -369,6 +372,9 @@ def main(argv: list[str] | None = None) -> int:
     if not argv:
         print(__doc__.strip(), file=sys.stderr)
         return 1
+    if registry.WINDOWS:  # the screen holds box drawing; the console code page cannot print it
+        for stream in (sys.stdout, sys.stderr):
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
     cmd, args = argv[0], argv[1:]
     fn = COMMANDS.get(cmd)
     if fn is None:

@@ -30,6 +30,26 @@ EXTRA_ANSWERS = {
 _DECRQM = re.compile(r"\x1b\[(\??)(\d+)\$p")                  # is mode N set?
 _PALETTE = re.compile(r"\x1b\]4;(\d+);\?(?:\x1b\\|\x07)")      # palette colour N
 BRACKETED_ON, BRACKETED_OFF = "\x1b[?2004h", "\x1b[?2004l"
+# What tmux swallows and pyte would print as text: APC strings such as the kitty graphics
+# query Claude Code sends (ESC _ G ... ESC \\), and the kitty keyboard stack (ESC [ > 1 u,
+# ESC [ < u, ESC [ = 1 ; 1 u). Seen as "Gi=31,s=1,..." and stray "u" lines, 2026-12-07.
+_SWALLOWED = re.compile(r"\x1b_[^\x1b\x07]*(?:\x1b\\|\x07)|\x1b\[[<=>][\d;:]*u")
+_MAX_CARRY = 1 << 16  # an APC string never closed is dropped, not kept forever
+
+
+def swallow(carry: str, data: str) -> tuple[str, str]:
+    """``data`` without what tmux swallows, and the unfinished tail to prepend next time:
+    an APC string or an escape cut off at the end of a read."""
+    data = carry + data
+    tail = ""
+    start = data.rfind("\x1b_")
+    if start != -1 and not _SWALLOWED.match(data, start):
+        data, tail = data[:start], data[start:]
+        if len(tail) > _MAX_CARRY:
+            tail = ""
+    elif data.endswith("\x1b"):
+        data, tail = data[:-1], "\x1b"
+    return _SWALLOWED.sub("", data), tail
 
 
 class Screen(pyte.HistoryScreen):

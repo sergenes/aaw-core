@@ -58,6 +58,9 @@ def tmux_run(args: list, **kwargs) -> subprocess.CompletedProcess:
     for i, a in enumerate(args[:-1]):
         if a == "-t" and not str(args[i + 1]).startswith("="):
             args[i + 1] = "=" + str(args[i + 1]) + ":"
+    if compat.WINDOWS and kwargs.get("text"):  # aaw-term prints UTF-8; the default is the code page
+        kwargs.setdefault("encoding", "utf-8")
+        kwargs.setdefault("errors", "replace")
     return subprocess.run([_TMUX_BIN, *args], check=kwargs.pop("check", False), **kwargs)
 
 
