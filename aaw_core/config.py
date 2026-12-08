@@ -112,7 +112,10 @@ class Settings:
     local_notifications: bool = True  # desktop banners (osascript / notify-send)
     waiting_alert_seconds: int = 0  # 0 = no "waiting for your answer" desktop alert
     peers: bool = False  # agents may propose notes and messages to other sessions (`aaw peers on`)
-    protocol: int = 1  # 2: every document sealed, nothing in the clear accepted (docs/protocol.2.md)
+    # 2 (the default since protocol 2 shipped): every document sealed, nothing in the clear
+    # accepted (docs/protocol.2.md). `"protocol": 1` in config.json keeps the old protocol for
+    # phones whose app is older than 2.20; a phone that has seen 2 never goes back to 1.
+    protocol: int = 1
 
     @property
     def sessions_dir(self) -> Path:
@@ -128,6 +131,12 @@ class Settings:
     def run_dir(self) -> Path:
         """Pid files of the daemons and the keep-awake helper."""
         return self.state_dir / "run"
+
+    @property
+    def sealed_since_file(self) -> Path:
+        """Written when this computer first ran at protocol 2; its absence is how the
+        supervisor knows to say so once."""
+        return self.state_dir / "protocol2.since"
 
     def daemon_pid_file(self, project_id: str) -> Path:
         return self.run_dir / f"daemon.{project_id}.pid"
@@ -218,5 +227,5 @@ def load_settings() -> Settings:
         local_notifications=flag("AAW_LOCAL_NOTIFICATIONS", "local_notifications", "true"),
         waiting_alert_seconds=max(0, waiting),
         peers=flag("AAW_PEERS", "peers", "false"),
-        protocol=2 if str(pick("AAW_PROTOCOL", "protocol", 1)) == "2" else 1,
+        protocol=1 if str(pick("AAW_PROTOCOL", "protocol", 2)) == "1" else 2,
     )

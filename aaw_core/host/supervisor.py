@@ -43,6 +43,10 @@ STUCK_COMMAND_AGE = 90
 SLOW_DUTY_S = 2.0  # a watchdog duty slower than this is logged, so a slow relay or tmux shows up
 # Requests that start or stop a daemon share the session lock with the watchdog's duties;
 # the file requests do not touch sessions and are answered at once, whatever the duties do.
+SEALED_NOTICE = ("This computer now seals everything it exchanges with your phones (protocol 2): the relay "
+                 "can carry it and cannot read it, change it or act on it. Your phones stay linked. They need "
+                 "Agents At Work 2.20 or later; an older app shows nothing new until it is updated. Messages "
+                 "from before this update stay on this computer (`aaw feed`) and are not shown on the phones.")
 SESSION_REQUESTS = frozenset({"start_session", "stop_session", "new_session"})
 # A guest of a shared session asks under these kinds (the relay renames its request and
 # adds `scope`, the session): the files are fenced to that session's folder.
@@ -139,6 +143,22 @@ class Supervisor:
         return encryption.encrypt(value, self.enc_key) if self.enc_key else value
 
     # ── duties ────────────────────────────────────────────────────────────────
+
+    def enter_protocol_2(self) -> None:
+        """At level 2: seal the documents an earlier engine wrote, and the first time, say
+        what changed. Phones stay linked (the key is the same); only the app must be 2.20."""
+        if self.settings.protocol != 2:
+            return
+        try:
+            moved = self.transport.reseal_projects()
+            if moved:
+                self.log(f"protocol 2: sealed the documents of {moved} sessions")
+        except Exception as e:  # noqa: BLE001 - the next start tries again
+            self.log(f"protocol 2: could not seal the older documents yet: {e}")
+        marker = self.settings.sealed_since_file
+        if not marker.exists():
+            marker.write_text(str(int(time.time())))
+            self.log(SEALED_NOTICE)
 
     def heartbeat(self) -> None:
         try:
@@ -641,6 +661,7 @@ class Supervisor:
             self.log("relay not reachable yet; continuing, the transport reconnects on its own")
         self.log(f"computer {self.computer_name} ({self.transport.computer_id[:8]}...)")
         self.heartbeat()
+        self.enter_protocol_2()
         self.refresh_cache()
         self.restart_all_daemons()
 

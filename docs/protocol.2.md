@@ -35,7 +35,7 @@ A pairing payload without `"sec": 2` for a computer whose level is pinned at 2 i
 A phone says that it knows protocol 2 with `"sealed": 2` in its relay hello.
 This is advice for the owner (the apps can show which phones are ready), not a security decision.
 
-When a computer moves to level 2 is the engine's choice and is not part of what a phone has to know.
+When a computer moves to level 2 is the engine's choice (section 7) and is not part of what a phone has to know.
 
 ## 3. Keys
 
@@ -188,10 +188,19 @@ A phone at level 2 shows the second as a failure and may send the request again,
 
 A phone with these behaves exactly as before with a computer at level 1.
 
-## 7. What is not decided here
+## 7. The move to level 2
 
-When an engine turns level 2 on, how it treats phones that cannot do it, the linked-phones list and revoking, invitations that carry a session key, and the relay's own limits and storage.
-None of these changes what a phone has to know.
+Decided 2026-12-08.
+
+- An engine with protocol 2 runs at level 2 from its first start after the update. `"protocol": 1` in `config.json` (or `AAW_PROTOCOL=1`) keeps level 1.
+- Phones stay linked: the key is the same, and a phone of 2.20 or later pins the level from the computer's sealed `sec`. No code is scanned again.
+- A phone with an older app reads nothing new from a computer at level 2 until the app is updated. For that reason the engine release that carries this default comes about a month after the 2.20 apps are public.
+- At its first start at level 2 the supervisor writes `<state dir>/protocol2.since` and says once what changed, in its log; `aaw status` has a `Security:` line, and `aaw status --json` carries `protocol` and `protocol_since` for an app that shows the notice (the Mac app's popup).
+- At every start the supervisor writes again, sealed, the path, summary and auto-approve of every session whose document an earlier engine wrote (`reseal_projects`).
+- Events from before the move stay protocol 1 envelopes on the relay, and a phone at level 2 does not show them. They remain on the computer (`aaw feed`, the Mac app).
+- Going back to level 1 is not supported for a phone that pinned level 2: it would have to remove the computer and pair again.
+
+Not decided yet: the linked-phones list with revoke, and showing the owner which phones said `"sealed": 2`.
 
 Known limits of protocol 2.
 The relay still sees who talks to whom, when and how much, the session ids, the event types and the fields listed as readable.

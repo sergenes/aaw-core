@@ -242,3 +242,36 @@ def test_a_command_is_claimed_once_across_processes(tmp_path):
     assert b.fields() == {"auto_approve": True}
     b.sweep(now=time.time() + 40 * 86_400)
     assert not a.was_done("abc")
+
+
+def test_the_documents_of_an_earlier_engine_are_sealed_at_the_move(tmp_path, live_relay):  # noqa: F811
+    """A computer updated to level 2: a stopped session's document still holds its path as
+    a protocol 1 envelope. The supervisor writes it again sealed, once."""
+    settings = Settings(state_dir=tmp_path / "state", relay_url=live_relay, computer_name="box", keep_awake=False)
+    settings.state_dir.mkdir()
+    settings.session_key_file.write_text(KEY)
+    ident = load_or_create_identity(settings)
+
+    def transport(level: int) -> RelayTransport:
+        t = RelayTransport(relay_url=live_relay, token=ident.token, computer_id=ident.computer_id, project_id="old-app",
+                           sessions_dir=settings.sessions_dir, enc_key=KEY, level=level).start()
+        assert t.wait_connected(10)
+        return t
+
+    before = transport(1)
+    before.update_project(status="stopped", agent="claude", auto_approve=True,
+                          project_path=before.encrypt_field("/home/me/old-app"))
+    before.flush()
+    _poll_until(lambda: before.get_project().get("status") == "stopped", timeout=10)
+    before.stop()
+
+    after = transport(2)
+    try:
+        assert "project_path" not in after.get_project()  # a phone at level 2 would see no path
+        assert after.reseal_projects() == 1
+        after.flush()
+        doc = _poll_until(lambda: (d := after.get_project()).get("project_path") and d, timeout=10)
+        assert doc["project_path"] == "/home/me/old-app" and doc["auto_approve"] is True and doc["sec"] == 2
+        assert after.reseal_projects() == 0
+    finally:
+        after.stop(flush_timeout=0)

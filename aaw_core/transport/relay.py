@@ -465,6 +465,30 @@ class RelayTransport:
         state.replace_projects(self._mirror_dir, {p: d for p, d in docs.items() if not p.startswith("_")},
                                self.decrypt_field)
 
+    def reseal_projects(self) -> int:
+        """After the move to level 2: the sessions' documents still hold their path and
+        summary as protocol 1 envelopes, which a phone at level 2 does not read. Write
+        them again, sealed, and take over auto-approve as it stood. A document that is
+        sealed already is left alone, so this may run at every start."""
+        if self._l2 is None:
+            return 0
+        docs = (self._request({"type": "projects"}).get("projects") or {})
+        done = 0
+        for pid, doc in docs.items():
+            if pid.startswith("_") or not state.safe_id(pid) or not isinstance(doc, dict) or "sec_s" in doc:
+                continue
+            fields: dict = {}
+            for name in state.ENCRYPTED_FIELDS:
+                value = doc.get(name)
+                if isinstance(value, str) and value and f"{name}_s" not in doc:
+                    plain = decrypt_field(value, self._enc_key)
+                    if not is_encrypted(plain):
+                        fields[name] = plain
+            fields["auto_approve"] = doc.get("auto_approve") is True
+            self.set_project_fields(pid, {**fields, "status": doc.get("status") or "stopped"})
+            done += 1
+        return done
+
     def clear_events(self) -> None:
         """Wipe this project's retained feed on the relay (the user ran /clear in the agent)."""
         self._send({"type": "clear_events", "project_id": self.project_id})
