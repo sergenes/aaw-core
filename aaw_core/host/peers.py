@@ -183,8 +183,14 @@ def _lock_path(settings: Settings, project: str) -> Path:
 
 def _lock_holder_alive(lock: Path) -> bool:
     try:
-        os.kill(int(lock.read_text(encoding="utf-8").strip()), 0)
+        pid = int(lock.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
+        return False
+    if compat.WINDOWS:  # kill -0 is Ctrl+C there; see compat.pid_alive
+        return compat.pid_alive(pid)
+    try:
+        os.kill(pid, 0)
+    except OSError:
         return False
     return True
 
@@ -284,8 +290,8 @@ def start_worker(settings: Settings, path: Path) -> None:
     log = settings.logs_dir / "peers.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "ab") as out:
-        subprocess.Popen([sys.executable, "-m", "aaw_core.host.peers", str(path)],
-                         stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+        compat.popen_detached([sys.executable, "-m", "aaw_core.host.peers", str(path)],
+                              stdin=subprocess.DEVNULL, stdout=out, stderr=out)
 
 
 def _log(settings: Settings, msg: str) -> None:
