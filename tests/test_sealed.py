@@ -65,3 +65,33 @@ def test_each_seal_uses_a_fresh_nonce_and_a_place_holds_no_line_feed():
         sealed.seal({}, key, replace(place, id="e1\nx"))
     with pytest.raises(ValueError):
         sealed.seal({}, key, replace(place, kind="nonsense"))
+
+
+def test_the_rotation_vectors_open_with_the_keys_they_name():
+    """`protocol2_rotation.json` is what the phones test section 8 against."""
+    v = json.loads((Path(__file__).parent / "vectors" / "protocol2_rotation.json").read_text(encoding="utf-8"))
+    root, cid, pid, gid = v["root_key_b64"], v["computer_id"], v["project_id"], v["guest_id"]
+    keys = {int(e): bytes.fromhex(k) for e, k in v["session_key_hex"].items()}
+    assert keys == {e: sealed.session_key(root, pid, e) for e in range(3)} and len(set(keys.values())) == 3
+    kg = sealed.guest_key(root, pid, gid)
+    assert kg.hex() == v["guest_key_hex"] and kg not in keys.values()
+
+    slip = sealed.open_sealed(v["project_fields"]["guest_keys"][gid], kg, sealed.Place("c", cid, pid, "key", gid))
+    assert slip["e"] == 2
+    handed = {int(e): base64.urlsafe_b64decode(k + "=" * (-len(k) % 4)) for e, k in slip["keys"].items()}
+    assert handed == keys
+
+    text = v["event"]["payload"]["sealed"]
+    assert text.startswith("s2.2.") and sealed.epoch_of(text) == 2
+    place = sealed.Place("c", cid, pid, "event", v["event"]["id"])
+    assert {k: x for k, x in sealed.open_sealed(text, keys[2], place).items() if k not in ("type", "ts")} == v["event_payload"]
+    for wrong in (keys[0], keys[1]):
+        with pytest.raises(sealed.NotSealed):
+            sealed.open_sealed(text, wrong, place)
+
+
+def test_an_epoch_in_front_is_a_number_or_the_string_is_not_sealed():
+    assert sealed.epoch_of("s2.AAAA") == 0 and sealed.epoch_of("s2.7.AAAA") == 7
+    for bad in ("s2.07.AAAA", "s2.-1.AAAA", "s2.x.AAAA", "s2..AAAA", "s2.99999999.AAAA", "nothing"):
+        with pytest.raises(sealed.NotSealed):
+            sealed.epoch_of(bad)

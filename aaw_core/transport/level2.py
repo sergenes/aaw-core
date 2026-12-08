@@ -9,6 +9,8 @@ what does not open is dropped, never passed on as text.
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 import re
 import time
@@ -23,6 +25,7 @@ PUSH_BODY_MAX = 300                    # characters of a question or a notice in
 COMMAND_MAX_AGE_MS = 30 * 86_400_000   # COMMAND_TTL_DAYS: an older prompt is not new
 REQUEST_WINDOW_S = 600                 # how far a request's clock may be from ours
 REQUESTS_REMEMBERED = 4096
+REVOKED_REMEMBERED = 256
 GUEST_PREFIX = "guest_"
 
 # The fields of a project or computer document the relay may read: it routes, pushes and
@@ -48,18 +51,66 @@ def sealed_name(field: str) -> str:
 
 
 class Level2:
-    def __init__(self, root_key_b64: str, computer_id: str):
+    def __init__(self, root_key_b64: str, computer_id: str, sessions_dir: Path | None = None):
         self.computer_id = computer_id
         self._root = root_key_b64
         self._kc = sealed.computer_key(root_key_b64)
-        self._ks: dict[str, bytes] = {}
+        self._ks: dict[tuple[str, int], bytes] = {}
         self._rids: OrderedDict[str, float] = OrderedDict()
+        # Where each session's guests and key epoch are kept (`Guests`). Without it every
+        # session is at epoch 0, which is right for a computer that never removed a guest.
+        self._sessions_dir = sessions_dir
+        self._epochs: dict[str, tuple[int, int]] = {}  # project -> (the record's mtime, its epoch)
 
-    def ks(self, project_id: str) -> bytes:
-        key = self._ks.get(project_id)
+    def epoch(self, project_id: str) -> int:
+        """The epoch of the session's key now. Another process (the supervisor) moves it,
+        so it is read from the record whenever that changed."""
+        if self._sessions_dir is None or not project_id:
+            return 0
+        guests = Guests(self._sessions_dir, project_id)
+        try:
+            stamp = guests.file.stat().st_mtime_ns
+        except (OSError, ValueError):
+            return 0
+        held = self._epochs.get(project_id)
+        if held is None or held[0] != stamp:
+            held = self._epochs[project_id] = (stamp, guests.epoch())
+        return held[1]
+
+    def ks(self, project_id: str, epoch: int | None = None) -> bytes:
+        epoch = self.epoch(project_id) if epoch is None else epoch
+        key = self._ks.get((project_id, epoch))
         if key is None:
-            key = self._ks[project_id] = sealed.session_key(self._root, project_id)
+            key = self._ks[(project_id, epoch)] = sealed.session_key(self._root, project_id, epoch)
         return key
+
+    def _seal_s(self, value, project_id: str, kind: str, id_: str = "", field: str = "",
+                dir_: str = FROM_COMPUTER) -> str:
+        """Seal with the session's key of now."""
+        epoch = self.epoch(project_id)
+        return sealed.seal(value, self.ks(project_id, epoch), self._place(dir_, project_id, kind, id_, field),
+                           epoch=epoch)
+
+    def _open_s(self, text, project_id: str, kind: str, id_: str = "", field: str = "",
+                dir_: str = FROM_COMPUTER, current_only: bool = False):
+        """Open with the session key the string names. What this computer wrote opens at
+        any epoch it has been through; what a phone wrote only at the one of now, since an
+        older key is one a removed guest still holds."""
+        epoch = sealed.epoch_of(text)
+        current = self.epoch(project_id)
+        if epoch > current or (current_only and epoch != current):
+            raise NotSealed("not a key of this session now")
+        return sealed.open_sealed(text, self.ks(project_id, epoch), self._place(dir_, project_id, kind, id_, field))
+
+    def guest_slips(self, project_id: str, guests: list[str]) -> dict:
+        """`guest_keys` of a project document: for every guest, the session's keys sealed
+        with that guest's own key. A removed guest has no slip for the epochs after it."""
+        current = self.epoch(project_id)
+        keys = {str(e): base64.urlsafe_b64encode(self.ks(project_id, e)).rstrip(b"=").decode()
+                for e in range(current + 1)}
+        slip = {"e": current, "keys": keys, "ts": int(time.time() * 1000)}
+        return {g: sealed.seal(slip, sealed.guest_key(self._root, project_id, g),
+                               self._place(FROM_COMPUTER, project_id, "key", g)) for g in guests}
 
     def _place(self, dir_: str, project_id: str, kind: str, id_: str = "", field: str = "") -> Place:
         return Place(dir_, self.computer_id, project_id, kind, id_, field)
@@ -69,23 +120,20 @@ class Level2:
     def seal_event(self, project_id: str, event_id: str, event_type: str, ts: int, payload: dict) -> dict:
         """The stored payload of an event: the whole event sealed, and next to it only what
         the relay pushes by."""
-        key = self.ks(project_id)
-        out = {"sealed": sealed.seal({"type": event_type, "ts": ts, **payload}, key,
-                                     self._place(FROM_COMPUTER, project_id, "event", event_id))}
+        out = {"sealed": self._seal_s({"type": event_type, "ts": ts, **payload}, project_id, "event", event_id)}
         for field in EVENT_PUSH_FIELDS:
             if payload.get(field):
                 out[field] = payload[field]
         body = payload.get("question") if event_type == "question" else payload.get("message")
         if body and event_type in ("question", "notification"):
-            out["push_s"] = sealed.seal({"body": str(body)[:PUSH_BODY_MAX]}, key,
-                                        self._place(FROM_COMPUTER, project_id, "push", event_id))
+            out["push_s"] = self._seal_s({"body": str(body)[:PUSH_BODY_MAX]}, project_id, "push", event_id)
         return out
 
     def open_event(self, project_id: str, doc: dict) -> dict | None:
         """The flattened entry ({id, type, ts, ...payload}) of a stored event, or None."""
         try:
-            inner = sealed.open_sealed((doc.get("payload") or {}).get("sealed"), self.ks(project_id),
-                                       self._place(FROM_COMPUTER, project_id, "event", str(doc.get("id") or "")))
+            inner = self._open_s((doc.get("payload") or {}).get("sealed"), project_id, "event",
+                                 str(doc.get("id") or ""))
         except (NotSealed, ValueError):
             return None
         if not isinstance(inner, dict) or inner.get("type") != doc.get("type") or inner.get("ts") != doc.get("ts"):
@@ -104,8 +152,7 @@ class Level2:
         if doc.get("deliver_at"):
             inner["deliver_at"] = int(doc["deliver_at"])
         out = dict(doc)
-        out["payload"] = {"sealed": sealed.seal(inner, self.ks(project_id),
-                                                self._place(FROM_COMPUTER, project_id, kind, doc["id"]))}
+        out["payload"] = {"sealed": self._seal_s(inner, project_id, kind, doc["id"])}
         return out
 
     def open_command(self, project_id: str, doc: dict, at_ms: int | None = None) -> dict | None:
@@ -120,7 +167,7 @@ class Level2:
         inner = None
         for dir_ in (FROM_PHONE, FROM_COMPUTER):
             try:
-                inner = sealed.open_sealed(text, self.ks(project_id), self._place(dir_, project_id, kind, command_id))
+                inner = self._open_s(text, project_id, kind, command_id, dir_=dir_, current_only=True)
                 break
             except (NotSealed, ValueError):
                 continue
@@ -146,7 +193,7 @@ class Level2:
     # ── project and computer documents ────────────────────────────────────────
 
     def _seal_fields(self, fields: dict, plain: frozenset, key: bytes, project_id: str, kind: str,
-                     hints: tuple = ()) -> dict:
+                     hints: tuple = (), epoch: int = 0) -> dict:
         ts = int(time.time() * 1000)
         out = {}
         for name, value in fields.items():
@@ -155,7 +202,7 @@ class Level2:
                 continue
             base = name.removesuffix("_enc")
             out[base + "_s"] = sealed.seal({"v": value, "ts": ts}, key,
-                                           self._place(FROM_COMPUTER, project_id, kind, "", base))
+                                           self._place(FROM_COMPUTER, project_id, kind, "", base), epoch=epoch)
             if name in hints:
                 out[name] = value
         return out
@@ -163,8 +210,9 @@ class Level2:
     def seal_project_fields(self, project_id: str, fields: dict) -> dict:
         """`auto_approve` also goes in the clear, as a hint: the relay does not push a
         permission question the computer answers itself. Nobody acts on the hint."""
-        return self._seal_fields(fields, PLAIN_PROJECT_FIELDS, self.ks(project_id), project_id, "project",
-                                 hints=("auto_approve",))
+        epoch = self.epoch(project_id)
+        return self._seal_fields(fields, PLAIN_PROJECT_FIELDS, self.ks(project_id, epoch), project_id, "project",
+                                 hints=("auto_approve",), epoch=epoch)
 
     def seal_computer_fields(self, fields: dict) -> dict:
         return self._seal_fields(fields, PLAIN_COMPUTER_FIELDS, self._kc, "", "computer")
@@ -181,8 +229,7 @@ class Level2:
                 continue
             base = name[:-2]
             try:
-                inner = sealed.open_sealed(value, self.ks(project_id),
-                                           self._place(FROM_COMPUTER, project_id, "project", "", base))
+                inner = self._open_s(value, project_id, "project", "", base)
             except (NotSealed, ValueError):
                 continue
             if isinstance(inner, dict) and "v" in inner:
@@ -202,10 +249,12 @@ class Level2:
         if guest and (not isinstance(scope, str) or not scope):
             return None
         field = kind[len(GUEST_PREFIX):] if guest else kind
-        key = self.ks(scope) if guest else self._kc
+        text = (frame.get("payload") or {}).get("sealed")
         try:
-            inner = sealed.open_sealed((frame.get("payload") or {}).get("sealed"), key,
-                                       self._place(FROM_PHONE, scope, "request", "", field))
+            if guest:
+                inner = self._open_s(text, scope, "request", "", field, dir_=FROM_PHONE, current_only=True)
+            else:
+                inner = sealed.open_sealed(text, self._kc, self._place(FROM_PHONE, "", "request", "", field))
         except (NotSealed, ValueError):
             return None
         if not isinstance(inner, dict):
@@ -218,7 +267,7 @@ class Level2:
             return None
         while self._rids and next(iter(self._rids.values())) < now - 2 * REQUEST_WINDOW_S:
             self._rids.popitem(last=False)
-        if rid in self._rids:
+        if rid in self._rids or not self._claim_request(rid, now):
             return None
         self._rids[rid] = now
         while len(self._rids) > REQUESTS_REMEMBERED:
@@ -227,9 +276,28 @@ class Level2:
 
     def seal_response(self, request: dict, payload: dict) -> dict:
         seal = request["_seal"]
-        key = self.ks(seal["project_id"]) if seal["project_id"] else self._kc
-        return {"sealed": sealed.seal({**payload, "rid": seal["rid"]}, key,
-                                      self._place(FROM_COMPUTER, seal["project_id"], "response", "", seal["field"]))}
+        inner = {**payload, "rid": seal["rid"]}
+        if seal["project_id"]:
+            return {"sealed": self._seal_s(inner, seal["project_id"], "response", "", seal["field"])}
+        return {"sealed": sealed.seal(inner, self._kc, self._place(FROM_COMPUTER, "", "response", "", seal["field"]))}
+
+    def _claim_request(self, rid: str, now: float) -> bool:
+        """A request is served once, also across a restart of the supervisor inside the
+        window in which its clock still passes: the ids are kept on disk for that long."""
+        if self._sessions_dir is None:
+            return True
+        seen = self._sessions_dir / "_requests.seen"
+        try:
+            seen.mkdir(parents=True, exist_ok=True, mode=0o700)
+            for entry in os.scandir(seen):
+                if entry.stat().st_mtime < now - 2 * REQUEST_WINDOW_S:
+                    os.unlink(entry.path)
+            os.close(os.open(seen / rid, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        except FileExistsError:
+            return False
+        except OSError:
+            return True  # a disk that cannot record must not stop the requests
+        return True
 
 
 # ── what this computer remembers on its own ──────────────────────────────────
@@ -245,7 +313,6 @@ class Trust:
         self._seen = sessions_dir / f"{project_id}.seen"
 
     def fields(self) -> dict:
-        import json
         try:
             doc = json.loads(self._file.read_text())
         except (OSError, ValueError):
@@ -253,7 +320,6 @@ class Trust:
         return doc if isinstance(doc, dict) else {}
 
     def remember(self, fields: dict) -> None:
-        import json
         kept = {k: v for k, v in fields.items() if k in TRUSTED_PROJECT_FIELDS}
         if not kept:
             return
@@ -294,3 +360,59 @@ class Trust:
                     os.unlink(entry.path)
         except OSError:
             pass
+
+
+class Guests:
+    """Who a session is shared with and which of its keys is in use (docs/protocol.2.md,
+    section 8), in `<state dir>/sessions/<project>.guests.json`. Only the supervisor
+    writes it, on the owner's sealed request; every process of the session reads the epoch."""
+
+    def __init__(self, sessions_dir: Path, project_id: str):
+        bad = not project_id or project_id.startswith(".") or any(c in project_id for c in "/\\\0\n")
+        self.file = sessions_dir / (f"{project_id}.guests.json" if not bad else ".none.guests.json")
+
+    def _doc(self) -> dict:
+        try:
+            doc = json.loads(self.file.read_text())
+        except (OSError, ValueError):
+            return {}
+        return doc if isinstance(doc, dict) else {}
+
+    def epoch(self) -> int:
+        epoch = self._doc().get("epoch")
+        return epoch if isinstance(epoch, int) and 0 <= epoch <= sealed.MAX_EPOCH else 0
+
+    def guests(self) -> list[str]:
+        return [g for g in self._doc().get("guests") or [] if isinstance(g, str) and _ID.match(g)]
+
+    def revoked(self) -> list[str]:
+        return [g for g in self._doc().get("revoked") or [] if isinstance(g, str)]
+
+    def _write(self, epoch: int, guests: list[str], revoked: list[str]) -> None:
+        self.file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.file.with_suffix(f".tmp{os.getpid()}")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"epoch": epoch, "guests": guests, "revoked": revoked[-REVOKED_REMEMBERED:]}, f)
+        tmp.replace(self.file)
+
+    def add(self, guest_id: str) -> bool:
+        """False for an id that is not one, or one that was removed: a removed guest is
+        invited again under a new id."""
+        if not _ID.match(guest_id or "") or guest_id in self.revoked():
+            return False
+        guests = self.guests()
+        if guest_id not in guests:
+            self._write(self.epoch(), [*guests, guest_id], self.revoked())
+        return True
+
+    def remove(self, guest_id: str) -> int | None:
+        """Take the guest off and move to the next epoch. None when it was removed before:
+        asking twice does not move the key twice. An id that was never added moves it too,
+        which is how a guest of the first protocol 2 phones (one that holds the key of
+        epoch 0 itself) is removed."""
+        if not _ID.match(guest_id or "") or guest_id in self.revoked():
+            return None
+        epoch = self.epoch() + 1
+        self._write(epoch, [g for g in self.guests() if g != guest_id], [*self.revoked(), guest_id])
+        return epoch

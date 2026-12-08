@@ -47,7 +47,7 @@ from aaw_core.transport.base import (
     select_deliverable,
     sender_of,
 )
-from aaw_core.transport.level2 import TRUSTED_PROJECT_FIELDS, Level2, Trust
+from aaw_core.transport.level2 import PLAIN_PROJECT_FIELDS, TRUSTED_PROJECT_FIELDS, Guests, Level2, Trust
 
 _REQUEST_TIMEOUT = 15.0
 # Questions whose text is kept so the answer's echo can quote it, and how much of it.
@@ -99,7 +99,7 @@ class RelayTransport:
         self._enc_key = enc_key
         # Protocol 2 (docs/protocol.2.md): every document is sealed at this edge, and what
         # the relay hands over is accepted only when it opens. None at level 1.
-        self._l2 = Level2(enc_key, computer_id) if level == 2 and enc_key else None
+        self._l2 = Level2(enc_key, computer_id, sessions_dir) if level == 2 and enc_key else None
         self._sessions_dir = sessions_dir
         self._trust = Trust(sessions_dir, project_id) if self._l2 else None
         self._log = LocalLog(sessions_dir, project_id)
@@ -477,17 +477,81 @@ class RelayTransport:
         for pid, doc in docs.items():
             if pid.startswith("_") or not state.safe_id(pid) or not isinstance(doc, dict) or "sec_s" in doc:
                 continue
+            # An envelope of protocol 1 is not bound to its session, so the relay could have
+            # put another session's path here: this computer's own copy counts where it has one.
+            own = state.read_project(self._mirror_dir, pid)
             fields: dict = {}
             for name in state.ENCRYPTED_FIELDS:
                 value = doc.get(name)
-                if isinstance(value, str) and value and f"{name}_s" not in doc:
+                if isinstance(own.get(name), str) and own[name] and not is_encrypted(own[name]):
+                    fields[name] = own[name]
+                elif isinstance(value, str) and value and f"{name}_s" not in doc:
                     plain = decrypt_field(value, self._enc_key)
                     if not is_encrypted(plain):
                         fields[name] = plain
-            fields["auto_approve"] = doc.get("auto_approve") is True
+            # Auto-approve was a field anybody at the relay could set. It starts off here,
+            # and is switched on again by a sealed request.
+            fields["auto_approve"] = False
             self.set_project_fields(pid, {**fields, "status": doc.get("status") or "stopped"})
             done += 1
         return done
+
+    # ── guests and the session key's epoch (docs/protocol.2.md, section 8) ─────
+
+    def sessions_with_guests(self) -> list[str]:
+        try:
+            names = [p.name.removesuffix(".guests.json") for p in self._sessions_dir.glob("*.guests.json")]
+        except OSError:
+            return []
+        return [pid for pid in names if state.safe_id(pid) and Guests(self._sessions_dir, pid).guests()]
+
+    def publish_guest_keys(self, project_id: str) -> None:
+        """Write `guest_keys` of a session's document: every guest's slip, for the epoch of now."""
+        if self._l2 is None:
+            return
+        slips = self._l2.guest_slips(project_id, Guests(self._sessions_dir, project_id).guests())
+        self._send({"type": "state", "project_id": project_id, "fields": {"guest_keys": slips}})
+
+    def guest_add(self, project_id: str, guest_id: str) -> int | None:
+        """The owner invited a guest: from now it gets a slip. The epoch, or None when the
+        id cannot be a guest (it was removed before, or is not an id)."""
+        guests = Guests(self._sessions_dir, project_id)
+        if self._l2 is None or not guests.add(guest_id):
+            return None
+        self.publish_guest_keys(project_id)
+        return guests.epoch()
+
+    def guest_remove(self, project_id: str, guest_id: str) -> int | None:
+        """The owner removed a guest: the session moves to its next key, which that guest
+        never gets. What is still to be read or done is sealed again with it: the
+        document's fields and the prompts that wait, except the removed guest's own,
+        which are withdrawn. The epoch after, or None when the id is not one."""
+        if self._l2 is None:
+            return None
+        guests = Guests(self._sessions_dir, project_id)
+        if guest_id in guests.revoked():
+            return guests.epoch()
+        waiting = [(raw, self._l2.open_command(project_id, raw))
+                   for raw in self._request({"type": "commands", "project_id": project_id}).get("commands") or []]
+        doc = self._l2.open_project(
+            project_id, self._request({"type": "project", "project_id": project_id}).get("fields") or {})
+        epoch = guests.remove(guest_id)
+        if epoch is None:
+            return None
+        for raw, opened in waiting:
+            if raw.get("consumed") or not raw.get("id"):
+                continue
+            if opened is None or raw.get("from") == guest_id:
+                self._send({"type": "command_delete", "project_id": project_id, "command_id": raw["id"]})
+            else:
+                self._send({"type": "command_update", "project_id": project_id, "command_id": raw["id"],
+                            "fields": {"payload": self._l2.seal_command(project_id, opened)["payload"]}})
+        kept = {k: v for k, v in doc.items() if k not in PLAIN_PROJECT_FIELDS}
+        kept.update({k: v for k, v in Trust(self._sessions_dir, project_id).fields().items()
+                     if k not in PLAIN_PROJECT_FIELDS})
+        self.set_project_fields(project_id, {**kept, **self._l2.level_field()})
+        self.publish_guest_keys(project_id)
+        return epoch
 
     def clear_events(self) -> None:
         """Wipe this project's retained feed on the relay (the user ran /clear in the agent)."""

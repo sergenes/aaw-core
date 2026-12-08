@@ -50,15 +50,33 @@ session key   Ks(p)   info = "session:" + project_id      (UTF-8)
 `Ks(p)` seals everything that belongs to one session: its events, its commands, its project document, a guest's file requests.
 `Kc` seals everything else: the computer document and an owner's requests.
 
-A guest pairing may carry a session key in place of the root: the payload then has `"kd": "session"`, and its `key` is `Ks(scope)`.
-Such a phone has no `Kc` and cannot derive another session's key.
-A phone must accept both kinds of guest payload.
+A session's key has an epoch, which goes up when a guest is removed (section 8).
+`Ks(p)` above is the key of epoch 0; the key of epoch `e` from 1 on has `info = "session:" + project_id + LF + e`, `e` in decimal.
+A session's id cannot hold a line feed, so no two sessions share a key.
+
+A guest pairing does not carry the root.
+It has `"kd": "guest"` and its `key` is the guest's own key, which opens only that guest's slip (section 8):
+
+```
+guest key     Kg(p, g)   info = "guest:" + project_id + LF + guest_id
+```
+
+The first protocol 2 phones (2.20) write `"kd": "session"` with `key` = `Ks(scope)` of epoch 0; a phone accepts that payload too, and such a guest reads the session until its key moves on.
+A guest has no `Kc` and cannot derive another session's key.
 
 ## 4. The sealed string
 
 ```
 sealed = "s2." + base64url_no_padding( nonce(12 random bytes) || ciphertext || tag(16 bytes) )
 ```
+
+A string sealed with a session key of epoch 1 or later names the epoch in front:
+
+```
+sealed = "s2." + epoch + "." + base64url_no_padding( ... )        epoch in decimal, no leading zero
+```
+
+The epoch only says which key to try: a changed one picks a key that does not open the string.
 
 AES-256-GCM with a derived key.
 The plaintext is one JSON value, compact, UTF-8.
@@ -73,8 +91,8 @@ aad = "aaw2" LF dir LF computer_id LF project_id LF kind LF id LF field        (
 | `dir` | `c` written by the computer, `p` written by a phone |
 | `computer_id` | as in the pairing payload |
 | `project_id` | the session, or empty for the computer's own scope |
-| `kind` | `event`, `push`, `command`, `answer`, `project`, `computer`, `request`, `response` |
-| `id` | the event id or command id; empty for the other kinds |
+| `kind` | `event`, `push`, `command`, `answer`, `project`, `computer`, `request`, `response`, `key` |
+| `id` | the event id or command id; the guest id for `key`; empty for the other kinds |
 | `field` | the field name for `project` and `computer`; the request kind for `request` and `response`; empty otherwise |
 
 No part may hold a line feed; a writer refuses to seal one that does.
@@ -158,11 +176,13 @@ The computer refuses a request whose `ts` is more than 10 minutes from its own c
 A file travels in parts only (`parts: true`, or `download`): every frame is one sealed response with one chunk and its `part`.
 An upload part is one sealed request with its one chunk.
 
-One request exists at level 2 only:
+These requests exist at level 2 only:
 
 | kind | payload | response payload |
 | --- | --- | --- |
 | `set_auto_approve` | `project_id`, `value` (true or false) | `result`: `ok` \| `not_found` \| `error`; `auto_approve` |
+| `share_add` | `project_id`, `guest_id` | `result`: `ok` \| `not_found` \| `error`; `epoch` |
+| `share_remove` | `project_id`, `guest_id` | `result`: `ok` \| `not_found` \| `error`; `epoch` |
 
 A guest may ask it for its own session; whatever `project_id` it names, its scope is used.
 
@@ -172,7 +192,7 @@ A phone at level 2 shows the second as a failure and may send the request again,
 ### Pairing payload
 
 ```
-{"v": 1, "sec": 2, "computer_id", "name", "relay_url", "key", "token", "scope"?, "kd"?: "session", "owner_plan"?}
+{"v": 1, "sec": 2, "computer_id", "name", "relay_url", "key", "token", "scope"?, "kd"?: "guest" | "session", "owner_plan"?}
 ```
 
 `v` stays 1 so that a phone without protocol 2 still reads the payload and can say that the app needs an update.
@@ -185,6 +205,7 @@ A phone at level 2 shows the second as a failure and may send the request again,
 4. At level 2: write commands, answers and requests in the sealed forms of section 5, switch auto-approve with `set_auto_approve`, ask for files in parts, and ignore the protocol 1 forms on reading.
 5. `"sealed": 2` in the relay hello.
 6. Guest pairings with `"kd": "session"`.
+7. From 2.21: section 8 (key epochs, guest keys and slips, `share_add` and `share_remove`). A 2.20 phone works with every session whose key is still of epoch 0.
 
 A phone with these behaves exactly as before with a computer at level 1.
 
@@ -202,8 +223,60 @@ Decided 2026-12-08.
 
 Not decided yet: the linked-phones list with revoke, and showing the owner which phones said `"sealed": 2`.
 
+## 8. Guests, and a key that moves when one is removed
+
+Decided 2026-12-08.
+Removing a guest at the relay closes its sockets, and a relay that is not honest could keep serving it.
+So the key moves too: after a removal the session speaks with a key the removed guest never held.
+
+**Who is a guest.**
+A guest's id is the first 16 hex characters of the SHA-256 of its relay token, which is also the relay's share id and the `from` it stamps on what the guest writes.
+The owner's phone mints the token, so it knows the id before anything is sent.
+The computer keeps, for every session, the list of its guests and the epoch of its key (`<state dir>/sessions/<project>.guests.json`), and changes them only on the owner's sealed request.
+
+**Inviting.**
+The owner's phone registers the guest's token at the relay (`share`, as in protocol 1), asks the computer `share_add`, and only then shows the code, which carries `Kg` and never a session key.
+If the computer does not answer, the phone takes the share back and shows no code: a guest is invited while the computer is online.
+
+**The slip.**
+The project document has a field `guest_keys`, a map from guest id to a sealed string of kind `key`, key `Kg`, `id` the guest id:
+
+```
+{"e": <the epoch of now>, "keys": {"0": K, "1": K, ...}, "ts": <ms>}        K = base64url without padding
+```
+
+It holds the session's key of every epoch so far, so a guest reads the session's history like the owner does.
+The computer writes the map again whenever a guest is added or removed, and at its start.
+A guest's phone opens its own slip, keeps the keys with the pairing, and never takes a slip whose `e` is lower than one it has seen.
+
+**Removing.**
+The owner's phone sends `revoke_share` to the relay and `share_remove` to the computer.
+If the computer is offline the phone keeps the request and sends it when the computer is back; until then the guest is cut off by the relay alone, as in protocol 1.
+On `share_remove` the computer, in this order:
+
+1. reads the prompts that wait and the session's document, with the key of now;
+2. moves to the next epoch and takes the guest off its list;
+3. withdraws the waiting prompts the relay says the removed guest wrote, and seals the others again with the new key (a `command_update` of `payload` under the same id);
+4. seals the document's fields again and writes `guest_keys` without the removed guest.
+
+Asking twice does not move the key twice, and an id that was removed cannot be added again.
+Removing an id the computer never added moves the key as well, which is how a guest invited by a 2.20 phone (who holds the key of epoch 0) is removed.
+
+**Which key is used.**
+The computer seals with the key of now.
+What it wrote itself (events, document fields) opens at any epoch it has been through.
+What a phone wrote (a prompt, an answer, a guest's request) opens only at the epoch of now.
+A phone seals with the highest epoch it has opened something of the computer's with, for that session, and never a lower one again; the owner's phones derive any epoch from the root.
+A prompt a phone sealed just before the move, and that reached the computer after it, is dropped: the phone shows it as not delivered, and sending it again seals it with the new key.
+
+**What this does not do.**
+A phone paired with the root key (every owner's phone, and a guest invited before the computer was at level 2) derives every key: such a guest is removed for good only by pairing the computer anew.
+Until the computer has served `share_remove`, the removed guest's key is still the session's.
+What the removed guest read before, it has read.
+
 Known limits of protocol 2.
 The relay still sees who talks to whom, when and how much, the session ids, the event types and the fields listed as readable.
 It can drop or delay anything, so it can withhold the withdrawal or the edit of a scheduled prompt the computer already holds, and that prompt then runs as it was first written.
 It can show a phone a stale status.
 Who wrote a command in a shared session (`from`) is the relay's word, since owner and guest hold the same session key.
+A session's deletion (`project_delete`) is a frame in the clear that the computer obeys by ending the session.

@@ -6,6 +6,7 @@ string belongs: who wrote it, for which computer and session, as which kind of d
 under which id and field. Moved anywhere else, it does not open.
 
     sealed = "s2." + base64url_no_padding(nonce(12) || ciphertext || tag(16))
+    sealed = "s2." + epoch + "." + base64url_no_padding(...)      a session key of epoch 1 or later
     aad    = "aaw2" LF dir LF computer_id LF project_id LF kind LF id LF field
 
 The phone apps implement the same; `tests/vectors/protocol2.json` is shared with them.
@@ -31,7 +32,8 @@ TAG_BYTES = 16
 
 FROM_COMPUTER = "c"
 FROM_PHONE = "p"
-KINDS = frozenset({"event", "push", "command", "answer", "project", "computer", "request", "response"})
+KINDS = frozenset({"event", "push", "command", "answer", "project", "computer", "request", "response", "key"})
+MAX_EPOCH = 1_000_000
 
 
 class NotSealed(ValueError):
@@ -47,9 +49,18 @@ def computer_key(root_b64: str) -> bytes:
     return _derive(base64.b64decode(root_b64), "computer")
 
 
-def session_key(root_b64: str, project_id: str) -> bytes:
-    """Ks: seals one session's events, commands, project document and a guest's requests."""
-    return _derive(base64.b64decode(root_b64), "session:" + project_id)
+def session_key(root_b64: str, project_id: str, epoch: int = 0) -> bytes:
+    """Ks: seals one session's events, commands, project document and a guest's requests.
+    The epoch goes up each time a guest is removed (section 8); the key of epoch 0 is the
+    one of the first protocol 2 phones. A line feed cannot be part of a session's id."""
+    info = "session:" + project_id + (f"\n{epoch}" if epoch else "")
+    return _derive(base64.b64decode(root_b64), info)
+
+
+def guest_key(root_b64: str, project_id: str, guest_id: str) -> bytes:
+    """Kg: one guest's own key. It opens nothing but the slip that hands that guest the
+    session's keys, so taking the slip away takes the session away."""
+    return _derive(base64.b64decode(root_b64), "guest:" + project_id + "\n" + guest_id)
 
 
 @dataclass(frozen=True)
@@ -76,19 +87,33 @@ def is_sealed(value: object) -> bool:
     return isinstance(value, str) and value.startswith(PREFIX)
 
 
-def seal(value, key: bytes, place: Place, *, nonce: bytes | None = None) -> str:
-    """Seal one JSON value for `place`. `nonce` is for test vectors only."""
+def seal(value, key: bytes, place: Place, *, epoch: int = 0, nonce: bytes | None = None) -> str:
+    """Seal one JSON value for `place`. `epoch` says which of a session's keys `key` is, and
+    is written in front for the reader to pick the same. `nonce` is for test vectors only."""
     nonce = nonce or os.urandom(NONCE_BYTES)
     plain = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()
     blob = nonce + AESGCM(key).encrypt(nonce, plain, place.aad())
-    return PREFIX + base64.urlsafe_b64encode(blob).rstrip(b"=").decode()
+    return PREFIX + (f"{epoch}." if epoch else "") + base64.urlsafe_b64encode(blob).rstrip(b"=").decode()
+
+
+def epoch_of(text: object) -> int:
+    """Which session key a sealed string asks for: 0 without an epoch in front. It is the
+    relay's to change, and all a change does is pick a key that does not open the string."""
+    if not is_sealed(text):
+        raise NotSealed("not a sealed string")
+    head, dot, _ = text[len(PREFIX):].partition(".")
+    if not dot:
+        return 0
+    if not head.isascii() or not head.isdigit() or head[0] == "0" or int(head) > MAX_EPOCH:
+        raise NotSealed("not an epoch")
+    return int(head)
 
 
 def open_sealed(text: object, key: bytes, place: Place):
     """The JSON value inside, or NotSealed. Never returns the input as it came."""
     if not is_sealed(text):
         raise NotSealed("not a sealed string")
-    body = text[len(PREFIX):]
+    body = text[len(PREFIX):].rpartition(".")[2]
     try:
         blob = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
         if len(blob) < NONCE_BYTES + TAG_BYTES:

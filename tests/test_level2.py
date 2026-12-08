@@ -246,7 +246,8 @@ def test_a_command_is_claimed_once_across_processes(tmp_path):
 
 def test_the_documents_of_an_earlier_engine_are_sealed_at_the_move(tmp_path, live_relay):  # noqa: F811
     """A computer updated to level 2: a stopped session's document still holds its path as
-    a protocol 1 envelope. The supervisor writes it again sealed, once."""
+    a protocol 1 envelope. The supervisor writes it again sealed, once. Auto-approve, which
+    anybody at the relay could have set, starts off."""
     settings = Settings(state_dir=tmp_path / "state", relay_url=live_relay, computer_name="box", keep_awake=False)
     settings.state_dir.mkdir()
     settings.session_key_file.write_text(KEY)
@@ -271,7 +272,111 @@ def test_the_documents_of_an_earlier_engine_are_sealed_at_the_move(tmp_path, liv
         assert after.reseal_projects() == 1
         after.flush()
         doc = _poll_until(lambda: (d := after.get_project()).get("project_path") and d, timeout=10)
-        assert doc["project_path"] == "/home/me/old-app" and doc["auto_approve"] is True and doc["sec"] == 2
+        assert doc["project_path"] == "/home/me/old-app" and doc["auto_approve"] is False and doc["sec"] == 2
         assert after.reseal_projects() == 0
     finally:
         after.stop(flush_timeout=0)
+
+
+def test_removing_a_guest_moves_the_session_to_a_key_it_never_gets(world):
+    """Two guests of one session. One is removed: the session's key moves on, the guest
+    that stays is handed the new one, and what the removed one still holds opens nothing
+    new and writes nothing the computer takes."""
+    import hashlib
+
+    phone, session, host, live = world["phone"], world["session"], world["host"], world["settings"].relay_url
+    cid = phone.cid
+
+    def invite(token: str):
+        gid = hashlib.sha256(token.encode()).hexdigest()[:16]
+        phone.send({"type": "share", "req": "s-" + token, "project_id": PID, "guest_token": token})
+        _recv_until(phone.ws, lambda f: f.get("type") == "shares" and f.get("req") == "s-" + token)
+        assert phone.response(phone.request("share_add", {"project_id": PID, "guest_id": gid})["req"], "share_add") \
+            == {"result": "ok", "epoch": 0}
+        return gid, sealed.guest_key(KEY, PID, gid), _phone_connect(live, token)
+
+    def slip(gid: str, kg: bytes):
+        text = (phone.project().get("guest_keys") or {}).get(gid)
+        return sealed.open_sealed(text, kg, Place("c", cid, PID, "key", gid)) if text else None
+
+    def key_of(found: dict, epoch: int) -> bytes:
+        import base64
+        k = found["keys"][str(epoch)]
+        return base64.urlsafe_b64decode(k + "=" * (-len(k) % 4))
+
+    anna, anna_key, anna_ws = invite("anna-token")
+    ben, ben_key, ben_ws = invite("ben-token")
+    # a guest holds nothing but its own key, and its slip gives it the session's
+    first = _poll_until(lambda: slip(ben, ben_key), timeout=10)
+    assert first["e"] == 0 and key_of(first, 0) == phone.ks
+    assert key_of(slip(anna, anna_key), 0) == phone.ks
+    with pytest.raises(sealed.NotSealed):  # one guest's key does not open another's slip
+        sealed.open_sealed(phone.project()["guest_keys"][anna], ben_key, Place("c", cid, PID, "key", anna))
+
+    later = now_ms() + 3_600_000
+    owners = phone.command("", inner={"command": "text", "args": "the owner's, at night", "source": "phone",
+                                      "ts": now_ms(), "deliver_at": later})
+    annas = uuid.uuid4().hex
+    anna_ws.send(json.dumps({"type": "command", "project_id": PID, "command": {
+        "id": annas, "type": "command", "ts": now_ms(), "consumed": False, "payload": {"sealed": sealed.seal(
+            {"command": "text", "args": "anna's, at night", "source": "phone", "ts": now_ms(), "deliver_at": later},
+            phone.ks, Place("p", cid, PID, "command", annas))}}}))
+    _poll_until(lambda: len(session.list_scheduled()) == 2, timeout=10)
+
+    # the owner removes Anna: at the relay, and with the computer
+    phone.send({"type": "revoke_share", "req": "r1", "project_id": PID, "share_id": anna})
+    assert phone.response(phone.request("share_remove", {"project_id": PID, "guest_id": anna})["req"], "share_remove") \
+        == {"result": "ok", "epoch": 1}
+    k1 = sealed.session_key(KEY, PID, 1)
+    assert k1 != phone.ks
+
+    # the document is sealed again with the new key, and only Ben has a slip
+    doc = _poll_until(lambda: (d := phone.project()).get("sec_s", "").startswith("s2.1.") and d, timeout=10)
+    assert doc["project_path_s"].startswith("s2.1.") and set(doc["guest_keys"]) == {ben}
+    assert sealed.open_sealed(doc["sec_s"], k1, Place("c", cid, PID, "project", "", "sec"))["v"] == 2
+    with pytest.raises(sealed.NotSealed):
+        sealed.open_sealed(doc["sec_s"], phone.ks, Place("c", cid, PID, "project", "", "sec"))
+    after = slip(ben, ben_key)
+    assert after["e"] == 1 and key_of(after, 1) == k1 and key_of(after, 0) == phone.ks
+    assert slip(anna, anna_key) is None
+
+    # what the session says from now on, Anna's key does not open
+    session.write_event("message", {"role": "assistant", "content": "after Anna left", "agent": "claude"})
+    event = _recv_until(ben_ws, lambda f: f.get("type") == "event" and f["event"]["type"] == "message")["event"]
+    assert event["payload"]["sealed"].startswith("s2.1.")
+    place = Place("c", cid, PID, "event", event["id"])
+    assert sealed.open_sealed(event["payload"]["sealed"], k1, place)["content"] == "after Anna left"
+    with pytest.raises(sealed.NotSealed):
+        sealed.open_sealed(event["payload"]["sealed"], phone.ks, place)
+
+    # the owner's prompt that waited is kept, sealed again; Anna's is withdrawn
+    _poll_until(lambda: len(session.list_scheduled()) == 1, timeout=10)
+    assert session.list_scheduled() == [{"id": owners["id"], "deliver_at": later, "text": "the owner's, at night"}]
+    assert [c["id"] for c in host.list_commands(PID)] == [owners["id"]]
+
+    # a prompt sealed with the old key, as Anna could still write with a relay's help, is not taken
+    phone.command("with the key Anna holds")
+    fresh = uuid.uuid4().hex
+    phone.send({"type": "command", "project_id": PID, "command": {
+        "id": fresh, "type": "command", "ts": now_ms(), "consumed": False, "payload": {"sealed": sealed.seal(
+            {"command": "text", "args": "with the new key", "source": "phone", "ts": now_ms()},
+            k1, Place("p", cid, PID, "command", fresh), epoch=1)}}})
+    got = _poll_until(session.poll_commands, timeout=10)
+    assert [c["payload"]["args"] for c in got] == ["with the new key"]
+
+    # asking again does not move the key again, and a removed id is not invited again
+    assert phone.response(phone.request("share_remove", {"project_id": PID, "guest_id": anna})["req"], "share_remove") \
+        == {"result": "ok", "epoch": 1}
+    assert phone.response(phone.request("share_add", {"project_id": PID, "guest_id": anna})["req"], "share_add") \
+        == {"result": "error"}
+    for ws in (anna_ws, ben_ws):
+        ws.close()
+
+
+def test_a_request_is_served_once_even_after_the_supervisor_starts_again(tmp_path):
+    cid, sessions_dir = "c" * 32, tmp_path / "sessions"
+    frame = {"req": "r1", "kind": "stop_session", "payload": {"sealed": sealed.seal(
+        {"project_id": PID, "rid": "r1", "ts": now_ms()}, sealed.computer_key(KEY),
+        Place("p", cid, "", "request", "", "stop_session"))}}
+    assert Level2(KEY, cid, sessions_dir).open_request(frame) is not None
+    assert Level2(KEY, cid, sessions_dir).open_request(frame) is None  # a new process, the same request

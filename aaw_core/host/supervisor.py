@@ -47,7 +47,7 @@ SEALED_NOTICE = ("This computer now seals everything it exchanges with your phon
                  "can carry it and cannot read it, change it or act on it. Your phones stay linked. They need "
                  "Agents At Work 2.20 or later; an older app shows nothing new until it is updated. Messages "
                  "from before this update stay on this computer (`aaw feed`) and are not shown on the phones.")
-SESSION_REQUESTS = frozenset({"start_session", "stop_session", "new_session"})
+SESSION_REQUESTS = frozenset({"start_session", "stop_session", "new_session", "share_add", "share_remove"})
 # A guest of a shared session asks under these kinds (the relay renames its request and
 # adds `scope`, the session): the files are fenced to that session's folder.
 GUEST_PREFIX = "guest_"
@@ -155,6 +155,11 @@ class Supervisor:
                 self.log(f"protocol 2: sealed the documents of {moved} sessions")
         except Exception as e:  # noqa: BLE001 - the next start tries again
             self.log(f"protocol 2: could not seal the older documents yet: {e}")
+        try:  # a document the relay lost, or one made anew, has no slips for its guests
+            for pid in self.transport.sessions_with_guests():
+                self.transport.publish_guest_keys(pid)
+        except Exception as e:  # noqa: BLE001
+            self.log(f"protocol 2: could not write the guests' keys: {e}")
         marker = self.settings.sealed_since_file
         if not marker.exists():
             marker.write_text(str(int(time.time())))
@@ -371,6 +376,7 @@ class Supervisor:
             "new_session": self.req_new_session, "fs_browse": self.req_fs_browse, "fs_fetch": self.req_fs_fetch,
             "fs_attach": self.req_fs_attach, "start_ollama": self.req_start_ollama,
             "set_auto_approve": self.req_set_auto_approve,
+            "share_add": self.req_share_add, "share_remove": self.req_share_remove,
         }.get(kind)
         if handler is None:
             return {"error": "unknown_request"}
@@ -456,6 +462,33 @@ class Supervisor:
             return {"result": "not_found"}
         self.transport.set_project_fields(pid, {"auto_approve": value})
         return {"result": "ok", "auto_approve": value}
+
+    def req_share_add(self, payload: dict) -> dict:
+        """The owner's phone invited a guest to a session (level 2): the guest's slip, with
+        the session's keys, is written from now on. Never a guest's to ask: it is sealed
+        with the computer's key, which a guest does not hold, and has no guest form."""
+        return self._guest_change(payload, self.transport.guest_add if self.transport else None)
+
+    def req_share_remove(self, payload: dict) -> dict:
+        """The owner's phone removed a guest: the session moves to a key that guest never
+        gets (`RelayTransport.guest_remove`)."""
+        return self._guest_change(payload, self.transport.guest_remove if self.transport else None)
+
+    def _guest_change(self, payload: dict, change) -> dict:
+        pid, guest_id = payload.get("project_id"), payload.get("guest_id")
+        if self.settings.protocol != 2 or change is None:
+            return {"error": "unknown_request"}
+        if not safe_id(pid) or not isinstance(guest_id, str):
+            return {"result": "error"}
+        if pid not in self.cache:
+            self.refresh_cache()
+        if pid not in self.cache:
+            return {"result": "not_found"}
+        epoch = change(pid, guest_id)
+        if epoch is None:
+            return {"result": "error"}
+        self.log(f"session {pid}: guests changed, its key is of epoch {epoch}")
+        return {"result": "ok", "epoch": epoch}
 
     def req_start_ollama(self, payload: dict) -> dict:
         """The phone's "Start Ollama" next to a scoot whose Ollama models are missing
