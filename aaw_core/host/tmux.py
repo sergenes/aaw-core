@@ -433,7 +433,10 @@ def create_session(session: str, project_dir, agent: str, project_id: str,
     full_cmd = (f"{cmd}; stty sane 2>/dev/null; echo '{SESSION_ENDED_SENTINEL}'; "
                 f"printf 'Press Enter to close '; read -r _aaw_done")
     if compat.WINDOWS:
-        full_cmd = cmd  # aaw-term's host writes the ended line and waits for Enter itself
+        # aaw-term's host writes the ended line and waits for Enter itself. It starts the
+        # program with no shell, so the shell builtin in front of Gemini's command would
+        # be taken for the program's name.
+        full_cmd = cmd.removeprefix("command ")
     env = {"AAW_PROJECT": project_id, "AAW_AGENT": agent, "PATH": os.environ.get("PATH", "")}
     env.update(extra_env or {})
     # A detached session is 80x24 unless told otherwise, and nobody attaches a terminal
