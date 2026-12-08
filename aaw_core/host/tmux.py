@@ -31,9 +31,9 @@ from aaw_core.host.detect import (
 
 def _aaw_term_bin() -> str:
     """Windows has no tmux. aaw-term (host/winterm) takes the same arguments and answers the
-    same way; it is installed next to this Python when not on PATH (python -m runs)."""
+    same way. The copy next to this Python first: another Python's on PATH may be older."""
     here = Path(sys.executable).parent
-    for path in (shutil.which("aaw-term"), here / "aaw-term.exe", here / "Scripts" / "aaw-term.exe"):
+    for path in (here / "aaw-term.exe", here / "Scripts" / "aaw-term.exe", shutil.which("aaw-term")):
         if path and Path(path).is_file():
             return str(path)
     return "aaw-term"

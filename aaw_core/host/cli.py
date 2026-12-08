@@ -10,7 +10,7 @@
   aaw scheduled ID [...]            list, edit or delete scheduled prompts
   aaw mobile-mode on|off|status     route permission prompts to the phone
   aaw supervisor                    run the always-on part in the foreground
-  aaw service install               ... or as a login service (systemd --user / launchd)
+  aaw service install               ... or as a login service (systemd --user / launchd / Task Scheduler)
   aaw quit | uninstall              turn the host off / remove it from this machine
 """
 
@@ -906,7 +906,7 @@ def cmd_shell_init(a, settings: Settings) -> None:
 
 
 def cmd_service(a, settings: Settings) -> None:
-    """The supervisor as a login service: systemd --user on Linux, launchd on macOS."""
+    """The supervisor as a login service: systemd --user on Linux, launchd on macOS, Task Scheduler on Windows."""
     if a.action == "install":
         lines = service.install(settings)
         print("\n".join(lines))
@@ -1004,7 +1004,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=textwrap.dedent("""\
             examples:
               aaw link                               show the QR code that pairs a phone
-              aaw service install                    run the supervisor at every login (systemd --user / launchd)
+              aaw service install                    run the supervisor at every login (systemd --user / launchd / Task Scheduler)
               aaw start ~/proj                      start the only installed agent (Claude when several)
               aaw start ~/proj --agent codex         a second agent on the same folder runs alongside as proj-codex
               aaw start ~/proj --agent scoot --model ollama/qwen2.5:latest
@@ -1139,7 +1139,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_parser("shell-init", help="print the shell functions (for eval in a shell rc)").set_defaults(
         fn=cmd_shell_init)
     sp.add_parser("supervisor", help="run the supervisor in the foreground").set_defaults(fn=cmd_supervisor)
-    s = sp.add_parser("service", help="the supervisor as a login service (systemd --user / launchd)")
+    s = sp.add_parser("service", help="the supervisor as a login service (systemd --user / launchd / Task Scheduler)")
     s.add_argument("action", choices=["install", "uninstall", "start", "stop", "status"])
     s.set_defaults(fn=cmd_service)
     sp.add_parser("quit", help="turn the host off (stop the supervisor and every session); stays installed"
