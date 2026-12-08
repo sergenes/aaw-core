@@ -73,14 +73,8 @@ def _alive(pid: int) -> bool:
     """False once the process has exited. A child of this process that exited is a zombie
     until reaped, and kill -0 still answers for it (macOS has no /proc to tell), so reap
     our own children here: the supervisor spawns daemons and must see them go."""
-    if compat.reaped(pid):
+    if compat.reaped(pid) or not compat.pid_alive(pid):
         return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
     return not _is_zombie(pid)
 
 
@@ -249,8 +243,8 @@ def start_daemon(settings: Settings, project_dir: Path, project: str, agent: str
     if new_agent:
         cmd.append("--new-agent")
     with log_file.open("ab") as log:
-        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                start_new_session=True, close_fds=True)
+        proc = compat.popen_detached(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                     close_fds=True)
     pid_file.write_text(str(proc.pid), encoding="utf-8")
     out.append(f"  daemon started (pid {proc.pid}); log: {log_file}")
     return out

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import platform
+import subprocess
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -85,3 +86,58 @@ def reaped(pid: int) -> bool:
         return done == pid
     except OSError:  # ChildProcessError included: not our child
         return False
+
+
+def pid_alive(pid: int) -> bool:
+    """True while process ``pid`` runs (or runs as another user, whom we may not signal).
+
+    Unix: ``kill -0``. Never on Windows: there signal 0 is CTRL_C_EVENT, which Windows
+    sends to every process on the console, the engine's own included. Windows asks the
+    process handle instead."""
+    if not WINDOWS:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+    return _win_pid_alive(pid)  # pragma: no cover - exercised by the Windows CI job
+
+
+def _win_pid_alive(pid: int) -> bool:  # pragma: no cover - Windows only
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    query_limited, synchronize, access_denied, wait_timeout = 0x1000, 0x00100000, 5, 0x102
+    handle = kernel32.OpenProcess(query_limited | synchronize, False, pid)
+    if not handle:
+        return ctypes.get_last_error() == access_denied
+    try:
+        return kernel32.WaitForSingleObject(handle, 0) == wait_timeout
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+_WIN_DETACH = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+_WIN_BREAKAWAY = 0x01000000  # CREATE_BREAKAWAY_FROM_JOB
+
+
+def popen_detached(cmd: list[str], **kwargs) -> subprocess.Popen:
+    """Start a process that outlives its caller and its terminal.
+
+    Unix: its own session (``start_new_session``), as before. Windows: its own process
+    group on a hidden console, so a Ctrl+C or a closed window in the terminal that started
+    the engine does not reach it (its console children, the agents' hooks, share that
+    hidden console and open no window); out of the caller's job when the job allows it."""
+    if not WINDOWS:
+        return subprocess.Popen(cmd, start_new_session=True, **kwargs)
+    try:  # pragma: no cover - Windows only
+        return subprocess.Popen(cmd, creationflags=_WIN_DETACH | _WIN_BREAKAWAY, **kwargs)
+    except OSError:  # pragma: no cover - a job that forbids breakaway
+        return subprocess.Popen(cmd, creationflags=_WIN_DETACH, **kwargs)

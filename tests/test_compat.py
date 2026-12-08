@@ -105,3 +105,37 @@ def test_uid_and_ownership_on_this_system():
 
 def test_reaped_is_false_for_a_process_that_is_not_our_child():
     assert compat.reaped(os.getpid()) is False
+
+
+def test_pid_alive_sees_a_running_and_a_finished_process():
+    import subprocess
+    import sys
+    assert compat.pid_alive(os.getpid())
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait()
+    assert not compat.pid_alive(child.pid)
+
+
+def test_pid_alive_never_signals_on_windows(monkeypatch):
+    """os.kill(pid, 0) is Ctrl+C to the whole console on Windows: it stopped the
+    supervisor and every daemon in the first real Windows run."""
+    if not compat.WINDOWS:
+        return
+    monkeypatch.setattr(os, "kill", lambda *a: (_ for _ in ()).throw(AssertionError("os.kill called")))
+    assert compat.pid_alive(os.getpid())
+
+
+def test_popen_detached_runs_in_its_own_session_or_group(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    out = tmp_path / "out.txt"
+    proc = compat.popen_detached([sys.executable, "-c", f"open({str(out)!r}, 'w').write('ok')"])
+    assert proc.wait(timeout=30) == 0
+    assert out.read_text() == "ok"
+    seen: dict = {}
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: seen.update(kw))
+    compat.popen_detached(["x"], stdin=subprocess.DEVNULL)
+    if compat.WINDOWS:
+        assert seen["creationflags"] & 0x00000200  # CREATE_NEW_PROCESS_GROUP
+    else:
+        assert seen["start_new_session"] is True
