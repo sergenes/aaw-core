@@ -26,7 +26,7 @@ At level 2 every document the computer and its phones exchange is sealed as desc
 A phone learns that a computer is at level 2 from either of:
 
 - the pairing payload, which carries `"sec": 2`;
-- the field `sec_s` (section 6) in the computer document or in a project document, which only a holder of the key can write.
+- the field `sec_s` (section 5) in the computer document or in a project document, which only a holder of the key can write.
 
 A phone that has seen level 2 for a computer remembers it for good (it "pins" the level) and never goes back, whatever the relay sends later.
 Only removing the computer from the phone forgets the pin.
@@ -95,7 +95,8 @@ A plaintext field next to it exists only because the relay needs it to route or 
 `S` is kind `event`, key `Ks`, and opens to the whole event: `{"type", "ts", ...every payload field in the clear}`.
 The reader checks that `type` and `ts` inside equal the ones outside, and uses the payload from inside; `options` is a plain list there.
 `kind`, `level` and `agent` outside are for the relay's push decision.
-`push_s` is kind `push`, same key and id, and opens to `{"body": "<at most 600 characters>"}`: the relay puts it in the push as `encrypted_body`, and the notification code on the phone opens it.
+`push_s` is on a question and a notification only, is kind `push` with the same key and id, and opens to `{"body": "<the first 300 characters of the question or the message>"}`.
+The relay puts it in the push as `encrypted_body`, and the notification code on the phone opens it with the `computer_id`, `project_id` and `event_id` of the same push.
 
 ### Commands and answers (phone to computer, and the computer's own tools)
 
@@ -108,14 +109,17 @@ The reader checks that `type` and `ts` inside equal the ones outside, and uses t
 ```
 prompt   {"command": "text", "args": "<text>", "source": "phone" | "cli", "ts": <ms>, "deliver_at"?: <ms>}
 answer   {"question_id": "<event id>", "answer": "<text>", "question"?: "<text>", "ts": <ms>}
-setting  {"command": "set", "key": "auto_approve", "value": true | false, "ts": <ms>}
-cancel   {"command": "cancel", "ts": <ms>}
 ```
 
-The computer uses `ts` and `deliver_at` from inside, remembers the ids it has acted on, and refuses an id twice and a prompt whose `ts` is too old to be new.
-An edit of a scheduled prompt is a `command_update` whose `payload` is sealed again under the same id with a later `ts`; the later one wins.
-Withdrawing a scheduled prompt is a `command_update` with the `cancel` value sealed under the same id, next to the plaintext `status: "canceled"` the relay acts on.
-A phone at level 2 writes no `state` frame: the auto-approve switch is the `setting` command, and the computer writes the result to the project document.
+The id is 1 to 64 characters of `A-Za-z0-9_-`.
+The computer takes `ts` and `deliver_at` from inside and ignores the ones outside.
+It remembers the ids it has acted on and never acts on one twice, and it refuses a command whose `ts` and `deliver_at` are both more than 30 days old.
+An edit of a scheduled prompt is a `command_update` whose `fields.payload` is sealed again under the same id; the computer takes it when its `ts` is not older than the one it holds.
+Withdrawing a scheduled prompt is `command_delete`, or `status: "canceled"`, in the clear as in protocol 1: the relay could drop the command anyway.
+Who sent a command (`from`, `from_label_enc`, `from_platform`, `via`) is still the relay's word, and a guest's label stays a protocol 1 envelope under the paired key, which the owner's phone and the computer read.
+
+A phone at level 2 writes no `state` frame.
+The auto-approve switch is the request `set_auto_approve` (below); the computer keeps the value itself and writes it to the project document.
 
 ### The project document and the computer document
 
@@ -123,14 +127,19 @@ These are merged field by field by several writers, so they are sealed field by 
 A sealed field `<name>_s` is kind `project` (key `Ks`) or `computer` (key `Kc`), `field` the name, and opens to `{"v": <value>, "ts": <ms>}`.
 A reader that opens `<name>_s` uses its `v` as the field `<name>`, and ignores one whose `ts` is older than the newest it has seen for that field.
 
-At level 2 these fields count only when sealed, and their plaintext or protocol 1 forms are ignored:
+A protocol 1 field `<name>_enc` is `<name>_s` at level 2, holding the same text in the clear (`scoot_errors_enc` becomes `scoot_errors_s`).
 
-- project: `project_path`, `last_event_summary`, `pending_message`, `auto_approve`, `sec`
-- computer: `name`, `scoot_errors`, `scoot_update`, `engine_update`, `sec`
+The relay may read these, and they stay in the clear:
 
-Any other field may be sealed too, and then the sealed one wins.
+- project: `project_id`, `status`, `agent`, `model`, `app`, `background_agents`, `last_event_ts`, `pending_question_id`, `pending_command_id`, `pending_from`, `pending_from_label_enc`, `pending_from_platform`, `scheduled_count`, `next_scheduled_at`
+- computer: `computer_id`, `status`, `last_seen`, `platform`, `detected_agents`, `scoot_models`, `daemon_version`, `session_pct`, `weekly_pct`, `extra_pct`
+
+Every other field is sealed, so a field added later is private unless it is added to this list.
+At level 2 a reader takes a field that is not on the list from its sealed form only, and ignores it in the clear or as a protocol 1 envelope: `project_path`, `last_event_summary`, `pending_message`, `auto_approve` and `sec` of a project; `name`, `scoot_errors`, `scoot_update`, `engine_update` and `sec` of a computer.
+`auto_approve` is also written in the clear as a hint for the relay (it does not push a permission question the computer answers itself); nobody acts on the hint.
 `sec_s` opens to `{"v": 2, "ts"}` and is what pins the level (section 2).
 A project document carries its own `sec_s`, sealed with `Ks`, so a guest learns the level too.
+The computer acts on its own record of `auto_approve` and of a queued message, never on what the relay holds.
 
 ### Requests and responses
 
@@ -142,11 +151,23 @@ response  {"req", "kind", "payload": {"sealed": S}}       S: kind "response", fi
 The key is `Kc` and `project_id` empty for an owner; for a guest the key is `Ks(scope)` and `project_id` the scope.
 The relay rewrites a guest's `req` and `kind`, so neither is in the associated data as sent: `field` is the kind without the `guest_` prefix, and the request's own id travels inside.
 
-The request opens to its protocol 1 payload in the clear (`path` in place of `path_enc`, and so on) plus `{"rid": "<the phone's request id>", "ts": <ms>}`.
-The response opens to its protocol 1 payload in the clear plus `{"rid": "<the same id>"}`, and the phone drops one whose `rid` is not a request it has open.
-A file travels in parts only: every frame is one sealed response holding one chunk as plain base64 and its `part`.
-An upload part is one sealed request holding its chunk the same way.
-The errors the relay itself answers (`offline`) stay in the clear; they carry nothing and start nothing.
+The request opens to its protocol 1 payload plus `{"rid": "<the request's id, 1 to 64 of A-Za-z0-9_->", "ts": <ms>}`.
+The response opens to its protocol 1 payload plus `{"rid": "<the same id>"}`, and the phone drops one whose `rid` is not a request it has open.
+The field names are the protocol 1 names, and a field that was encrypted there (`path_enc`, `name_enc`, each of `chunks`) holds its value in the clear: the seal covers the whole payload.
+The computer refuses a request whose `ts` is more than 10 minutes from its own clock, and a `rid` it has served.
+A file travels in parts only (`parts: true`, or `download`): every frame is one sealed response with one chunk and its `part`.
+An upload part is one sealed request with its one chunk.
+
+One request exists at level 2 only:
+
+| kind | payload | response payload |
+| --- | --- | --- |
+| `set_auto_approve` | `project_id`, `value` (true or false) | `result`: `ok` \| `not_found` \| `error`; `auto_approve` |
+
+A guest may ask it for its own session; whatever `project_id` it names, its scope is used.
+
+Two answers come in the clear, carry nothing and start nothing: the relay's `{"error": "offline"}`, and the computer's `{"error": "sealed_required"}` for a request that did not open, was of another time, or was seen before.
+A phone at level 2 shows the second as a failure and may send the request again, sealed anew.
 
 ### Pairing payload
 
@@ -161,7 +182,7 @@ The errors the relay itself answers (`offline`) stay in the clear; they carry no
 1. The key derivation of section 3 and the sealed string of section 4, with the test vectors in `tests/vectors/protocol2.json`.
 2. Reading: whenever a document holds `sealed`, `push_s` or a `<name>_s` field, open it and use what is inside, at any level.
 3. The pin of section 2, kept with the pairing.
-4. At level 2: write commands, answers, the auto-approve setting and requests in the sealed forms of section 5, and ignore the protocol 1 forms on reading.
+4. At level 2: write commands, answers and requests in the sealed forms of section 5, switch auto-approve with `set_auto_approve`, ask for files in parts, and ignore the protocol 1 forms on reading.
 5. `"sealed": 2` in the relay hello.
 6. Guest pairings with `"kd": "session"`.
 
@@ -172,4 +193,8 @@ A phone with these behaves exactly as before with a computer at level 1.
 When an engine turns level 2 on, how it treats phones that cannot do it, the linked-phones list and revoking, invitations that carry a session key, and the relay's own limits and storage.
 None of these changes what a phone has to know.
 
-Known limits of protocol 2: the relay still sees who talks to whom, when, how much, the session ids and the event types; it can drop or delay anything; and who wrote a command in a shared session (`from`) is the relay's word, since owner and guest hold the same session key.
+Known limits of protocol 2.
+The relay still sees who talks to whom, when and how much, the session ids, the event types and the fields listed as readable.
+It can drop or delay anything, so it can withhold the withdrawal or the edit of a scheduled prompt the computer already holds, and that prompt then runs as it was first written.
+It can show a phone a stale status.
+Who wrote a command in a shared session (`from`) is the relay's word, since owner and guest hold the same session key.

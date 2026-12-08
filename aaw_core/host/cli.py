@@ -67,7 +67,7 @@ def _transport(settings: Settings, project: str, *, wait: float = 10.0) -> Relay
         die(NO_KEY_MESSAGE.format(path=settings.session_key_file))
     t = RelayTransport(relay_url=settings.relay_url, token=ident.token, computer_id=ident.computer_id,
                        project_id=project, sessions_dir=settings.sessions_dir,
-                       computer_name=ident.computer_name, enc_key=read_key(settings)).start()
+                       computer_name=ident.computer_name, enc_key=read_key(settings), level=settings.protocol).start()
     if not t.wait_connected(wait):
         t.stop(flush_timeout=0)
         die(f"could not reach the relay at {settings.relay_url}")
@@ -106,9 +106,11 @@ def _known(settings: Settings):
 def qr_payload(settings: Settings, phone_token: str) -> str:
     ident = load_or_create_identity(settings)
     key = load_or_create_key(settings.session_key_file)
-    return json.dumps({"v": QR_VERSION, "computer_id": ident.computer_id, "name": ident.computer_name,
-                       "relay_url": settings.relay_url, "key": key, "token": phone_token},
-                      sort_keys=True, separators=(",", ":"))
+    payload = {"v": QR_VERSION, "computer_id": ident.computer_id, "name": ident.computer_name,
+               "relay_url": settings.relay_url, "key": key, "token": phone_token}
+    if settings.protocol == 2:
+        payload["sec"] = 2  # a phone that pairs here never speaks protocol 1 to this computer
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
 def deep_link(payload: str) -> str:

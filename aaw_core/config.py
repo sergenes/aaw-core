@@ -112,6 +112,7 @@ class Settings:
     local_notifications: bool = True  # desktop banners (osascript / notify-send)
     waiting_alert_seconds: int = 0  # 0 = no "waiting for your answer" desktop alert
     peers: bool = False  # agents may propose notes and messages to other sessions (`aaw peers on`)
+    protocol: int = 1  # 2: every document sealed, nothing in the clear accepted (docs/protocol.2.md)
 
     @property
     def sessions_dir(self) -> Path:
@@ -217,4 +218,5 @@ def load_settings() -> Settings:
         local_notifications=flag("AAW_LOCAL_NOTIFICATIONS", "local_notifications", "true"),
         waiting_alert_seconds=max(0, waiting),
         peers=flag("AAW_PEERS", "peers", "false"),
+        protocol=2 if str(pick("AAW_PROTOCOL", "protocol", 1)) == "2" else 1,
     )

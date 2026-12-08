@@ -110,6 +110,7 @@ class Supervisor:
                     relay_url=self.settings.relay_url, token=ident.token, computer_id=ident.computer_id,
                     project_id=SUPERVISOR_PROJECT, sessions_dir=self.settings.sessions_dir,
                     computer_name=ident.computer_name, enc_key=self.enc_key, serves_requests=True,
+                    level=self.settings.protocol,
                 ).start()
                 return True
             if time.time() - warned > 60:
@@ -121,6 +122,8 @@ class Supervisor:
     def decrypt(self, value) -> str:
         """Plaintext, or "" when the value is encrypted and cannot be read here (no key, or a
         re-paired key). Ciphertext is never returned as if it were a path."""
+        if self.settings.protocol == 2:
+            return value if isinstance(value, str) else ""  # the request was opened whole
         if isinstance(value, str) and encryption.is_encrypted(value):
             if not self.enc_key:
                 return ""
@@ -131,8 +134,8 @@ class Supervisor:
         return value or ""
 
     def encrypt(self, value: str | None) -> str | None:
-        if not value:
-            return value
+        if not value or self.settings.protocol == 2:
+            return value  # at level 2 the response is sealed whole
         return encryption.encrypt(value, self.enc_key) if self.enc_key else value
 
     # ── duties ────────────────────────────────────────────────────────────────
@@ -347,6 +350,7 @@ class Supervisor:
             "start_session": self.req_start_session, "stop_session": self.req_stop_session,
             "new_session": self.req_new_session, "fs_browse": self.req_fs_browse, "fs_fetch": self.req_fs_fetch,
             "fs_attach": self.req_fs_attach, "start_ollama": self.req_start_ollama,
+            "set_auto_approve": self.req_set_auto_approve,
         }.get(kind)
         if handler is None:
             return {"error": "unknown_request"}
@@ -371,6 +375,8 @@ class Supervisor:
         session's folder and nothing above or beside it (a link that leaves it is outside
         too, the fence compares real paths). An attachment is written where every phone's
         goes; the guest already holds the session it is for."""
+        if kind == "set_auto_approve":  # a guest's switch is its own session's, whatever it names
+            return self.handle_request(kind, {**(payload or {}), "project_id": scope})
         if kind not in GUEST_FILE_REQUESTS:
             return {"error": "unknown_request"}
         if kind == "fs_attach":
@@ -415,6 +421,21 @@ class Supervisor:
         self.transport.set_project_fields(pid, {"status": "stopped", "last_event_ts": int(time.time()),
                                                 "pending_question_id": ""})
         return {"result": "stopped", "session_id": pid}
+
+    def req_set_auto_approve(self, payload: dict) -> dict:
+        """The phone's auto-approve switch at level 2 (at level 1 it writes the field of
+        the document itself). The computer keeps the value and says so on the document."""
+        pid, value = payload.get("project_id"), payload.get("value")
+        if self.settings.protocol != 2:
+            return {"error": "unknown_request"}
+        if not safe_id(pid) or not isinstance(value, bool):
+            return {"result": "error"}
+        if pid not in self.cache:
+            self.refresh_cache()
+        if pid not in self.cache:
+            return {"result": "not_found"}
+        self.transport.set_project_fields(pid, {"auto_approve": value})
+        return {"result": "ok", "auto_approve": value}
 
     def req_start_ollama(self, payload: dict) -> dict:
         """The phone's "Start Ollama" next to a scoot whose Ollama models are missing

@@ -196,7 +196,7 @@ GUEST_SESSION_FRAMES = frozenset({"subscribe", "ack", "history", "commands", "co
 # `guest_<kind>`, with `scope`, the guest's session: an engine older than 0.1.16 does not
 # know the kind and answers `unknown_request`, so it can never serve a guest the whole
 # computer by ignoring a field it has not heard of.
-GUEST_REQUEST_KINDS = frozenset({"fs_browse", "fs_fetch", "fs_attach"})
+GUEST_REQUEST_KINDS = frozenset({"fs_browse", "fs_fetch", "fs_attach", "set_auto_approve"})
 GUEST_REQUEST_PREFIX = "guest_"
 GUEST_REQUEST_TTL_S = 120.0          # how long a guest's request waits for its response frames
 GUEST_REQUESTS_OPEN_MAX = 64         # per guest socket; the oldest is forgotten past that
@@ -679,10 +679,17 @@ class Relay:
                     log.warning("computer hello refused (%s): %s from %s", refused, computer_id, addr)
                     await self._error(ws, "unauthorized")
                     return None
-                # Trust on first use: the token binds to this computer_id from now on.
+                # Trust on first use: the token binds to this computer_id from now on. Two
+                # sockets of a new computer may say hello at once (its supervisor and a
+                # session): the second insert is a no-op, and the binding is read back.
                 await self._exec(
-                    "INSERT INTO devices(token, computer_id, role, computer_name, last_seen) VALUES(?,?,?,?,?)",
+                    "INSERT OR IGNORE INTO devices(token, computer_id, role, computer_name, last_seen) "
+                    "VALUES(?,?,?,?,?)",
                     (token, computer_id, "computer", hello.get("computer_name", ""), _now_s()))
+                bound = await self._fetchone("SELECT computer_id, role FROM devices WHERE token=?", (token,))
+                if bound is None or bound["computer_id"] != computer_id or bound["role"] != "computer":
+                    await self._error(ws, "unauthorized")
+                    return None
                 log.info("computer %s (%s) registered, token %s", computer_id, hello.get("computer_name", ""),
                          _short(token))
             elif row["computer_id"] != computer_id or row["role"] != "computer":
