@@ -8,7 +8,8 @@ numbers, timestamps).
 Frames are JSON text messages with a ``type``:
 
   client -> relay
-    hello            {role: computer|phone, token, computer_id, computer_name?, platform?, push_token?}
+    hello            {role: computer|phone, token, computer_id, computer_name?, platform?, push_token?,
+                      serves?}  serves: true from the computer socket that answers phone requests
     register_phone   {phone_token}                              (computer) allow a phone token
     event            {project_id, event}                        (computer) new feed item
     state            {project_id, fields}                       (either)   project doc merge; a phone may
@@ -44,7 +45,7 @@ Frames are JSON text messages with a ``type``:
     project {req, project_id, fields}; projects {req, projects}; computer {req, fields}; clear_events {project_id};
     project_delete {project_id}; forgotten {req}; notify_pause {req, project_id, paused}; shares {req, project_id?, shares[{id, project_id, label_enc, platform, created, last_seen}]};
     request {req, kind, payload} (to the computer); response {req, kind, payload} (to the phones;
-    the relay itself answers {error: "offline"} when no computer socket is live);
+    the relay itself answers {error: "offline"} when no socket that answers requests is live);
     pong; error {message} (then the socket closes)
 
 A request is live-only: the computer must be connected to answer it, and the
@@ -232,9 +233,15 @@ WS_PING_TIMEOUT_S = 60.0             # is closed by uvicorn: a dead one is reape
 HISTORY_MAX_EVENTS = 1000            # hard cap on one history response, whatever the client asks
 HISTORY_MAX_BYTES = 8 * 1024 * 1024  # and on its payload bytes (newest events win)
 FRAMES_PER_MINUTE = 1200             # per-connection budget for incoming frames
+ACKS_PER_MINUTE = 12000              # acks have their own budget and never close the socket: the apps
+                                     # up to 2.19 ack every event, so a catch-up alone passed 1200
+REPLAY_MAX_EVENTS = 500              # a subscribe replays the newest this many; history holds the rest
 STORED_BYTES_MAX = 64 * 1024 * 1024  # event payload plus command document bytes retained per computer
+PROJECTS_MAX = 500                   # project documents per computer
+DOC_MAX_BYTES = 512 * 1024           # one project or computer document, merged
 COMMANDS_OPEN_MAX = 500              # unconsumed commands per computer; the rest is refused
 PUSHES_PER_MINUTE = 20               # per computer, mirroring the client-side contract
+PAIRING_CODE_TTL_S = 30 * 60         # an owner's pairing code nobody scanned stops working after this
 REGISTRATIONS_PER_HOUR = 10          # new computer tokens per client address
 CONNECTIONS_PER_ADDR = 40            # concurrent sockets per client address
 REBIND_IDLE_DAYS = 30                # a new token may claim a computer_id only this long after
@@ -249,6 +256,16 @@ def _bad_str(value, kind: str, *, required: bool = True) -> bool:
     if value is None or value == "":
         return required
     return not isinstance(value, str) or len(value) > MAX_FIELD_LEN[kind]
+
+
+def _unsafe_project_id(value) -> bool:
+    """A project id is a file name on the computer (its mirror document, its daemon's pid
+    and log files): never one that names another folder. The engine mints ids from
+    [A-Za-z0-9_-]; this refuses only what could leave the folder, so older ids pass."""
+    if value is None or value == "":
+        return False  # the handlers that need one check for it themselves
+    return (not isinstance(value, str) or len(value) > MAX_FIELD_LEN["project_id"] or value.startswith(".")
+            or any(c in value for c in "/\\") or any(ord(c) < 32 for c in value))
 
 # How long a live phone socket gets to ack an event before the phone is pushed anyway. A
 # socket whose app was killed from the switcher (no clean close) or whose network is gone
@@ -307,9 +324,13 @@ class Conn:
     role: str
     computer_id: str
     scope: str = ""  # a guest phone: the one project_id it may see; "" for everything
+    # A computer socket's `serves` from its hello: True answers phone requests (the
+    # supervisor), False does not (a daemon, a hook), None never said (an engine before 0.1.35).
+    serves: bool | None = None
     id: str = field(default_factory=lambda: uuid.uuid4().hex)  # one token may hold several sockets
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     frames: RateLimiter = field(default_factory=lambda: RateLimiter(FRAMES_PER_MINUTE, 60))
+    acks: RateLimiter = field(default_factory=lambda: RateLimiter(ACKS_PER_MINUTE, 60))
 
     async def send(self, frame: dict) -> None:
         async with self.send_lock:
@@ -347,6 +368,8 @@ class Relay:
         # moment) each read the old document and the second write lost the first's field.
         self.merge_lock = asyncio.Lock()
         self.live: dict[str, dict[str, Conn]] = {}  # computer_id -> connection id -> Conn
+        # An owner's request in flight: (computer, req) -> (the asking socket's id, when it lapses).
+        self._owner_requests: dict[tuple[str, str], tuple[str, float]] = {}
         self._ack_waiters: dict[tuple[str, str], list[_AckWaiter]] = {}  # (computer, project) -> events in flight
         self._tasks: set[asyncio.Task] = set()
         self._conns_per_addr: dict[str, int] = {}
@@ -519,8 +542,19 @@ class Relay:
         except (WebSocketDisconnect, RuntimeError, OSError):
             return 0
 
+    @staticmethod
+    def _pairing_code_lapsed(row) -> bool:
+        """An owner's phone token that no phone ever connected with, PAIRING_CODE_TTL_S after
+        it was shown. A guest's invitation travels by message and may wait; a token from
+        before 0.1.35 has no `created` and is left alone."""
+        return (not row["scope"] and not row["last_seen"] and bool(row["created"])
+                and _now_s() - row["created"] > PAIRING_CODE_TTL_S)
+
     async def _cleanup(self) -> None:
         now = _now_s()
+        await self._exec(
+            "DELETE FROM devices WHERE role='phone' AND scope='' AND last_seen=0 AND created>0 AND created<?",
+            (now - PAIRING_CODE_TTL_S,))
         await self._exec("DELETE FROM events WHERE expires_at < ?", (now,))
         await self._exec("DELETE FROM commands WHERE expires_at < ?", (now,))
         self._stored_bytes.clear()
@@ -534,14 +568,16 @@ class Relay:
         return ws.client.host if ws.client else "?"
 
     async def _stored_for(self, computer_id: str) -> int:
-        """Bytes this computer keeps on the relay: event payloads and command documents."""
+        """Bytes this computer keeps on the relay: event payloads, command and project documents."""
         cached = self._stored_bytes.get(computer_id)
         if cached is None:
             events = await self._fetchone(
                 "SELECT COALESCE(SUM(LENGTH(payload)), 0) AS n FROM events WHERE computer_id=?", (computer_id,))
             commands = await self._fetchone(
                 "SELECT COALESCE(SUM(LENGTH(doc)), 0) AS n FROM commands WHERE computer_id=?", (computer_id,))
-            cached = int(events["n"]) + int(commands["n"])
+            projects = await self._fetchone(
+                "SELECT COALESCE(SUM(LENGTH(doc)), 0) AS n FROM projects WHERE computer_id=?", (computer_id,))
+            cached = int(events["n"]) + int(commands["n"]) + int(projects["n"])
             self._stored_bytes[computer_id] = cached
         return cached
 
@@ -583,6 +619,10 @@ class Relay:
                 await self._replay_commands(conn)
             while True:
                 frame = json.loads(await ws.receive_text())
+                if isinstance(frame, dict) and frame.get("type") == "ack":
+                    if conn.acks.allow():
+                        await self._dispatch(conn, frame)
+                    continue
                 if not conn.frames.allow():
                     log.warning("connection closed: %s %s over the frame budget", conn.role, conn.computer_id)
                     await self._error(ws, "rate limited")
@@ -626,7 +666,8 @@ class Relay:
             await self._error(ws, "invalid hello")
             return None
         token = _token_hash(token)  # the raw token never touches the store or the logs
-        row = await self._fetchone("SELECT computer_id, role, scope FROM devices WHERE token=?", (token,))
+        row = await self._fetchone(
+            "SELECT computer_id, role, scope, created, last_seen FROM devices WHERE token=?", (token,))
         if role == "computer":
             computer_id = hello.get("computer_id")
             if _bad_str(computer_id, "computer_id"):
@@ -652,10 +693,18 @@ class Relay:
                 await self._exec("UPDATE devices SET computer_name=?, last_seen=? WHERE token=?",
                                  (hello.get("computer_name", ""), _now_s(), token))
                 log.info("computer %s (%s) connected", computer_id, hello.get("computer_name", ""))
-            return Conn(ws=ws, token=token, role="computer", computer_id=computer_id)
+            serves = hello.get("serves") if isinstance(hello.get("serves"), bool) else None
+            return Conn(ws=ws, token=token, role="computer", computer_id=computer_id, serves=serves)
         if row is None or row["role"] != "phone":
             log.warning("phone hello refused: unknown token %s", _short(token))
             await self._error(ws, "unknown phone token; pair with the computer's QR code")
+            return None
+        if self._pairing_code_lapsed(row):
+            # A code on a screen share, in a photo or in terminal scrollback used to work
+            # for good. One that paired a phone keeps working; one nobody used does not.
+            await self._exec("DELETE FROM devices WHERE token=?", (token,))
+            log.warning("phone hello refused: pairing code %s was never used and has lapsed", _short(token))
+            await self._error(ws, "this pairing code has expired; show a new one on the computer")
             return None
         # A hello without a push token keeps the stored one: an app often connects before its
         # push token is ready, and wiping it would leave the phone unreachable once it goes to
@@ -728,6 +777,9 @@ class Relay:
             # With its `req`, so a client asking a relay older than itself learns at once.
             await conn.send({"type": "error", "message": f"unknown frame type {kind!r}", "req": frame.get("req")})
             return
+        if _unsafe_project_id(frame.get("project_id")):
+            await conn.send({"type": "error", "message": "invalid project id", "req": frame.get("req")})
+            return
         if conn.scope and not self._guest_may(conn, kind, frame):
             await conn.send({"type": "error", "message": "not allowed for a shared session", "req": frame.get("req")})
             return
@@ -761,8 +813,8 @@ class Relay:
             return
         token = _token_hash(token)
         await self._exec(
-            "INSERT OR REPLACE INTO devices(token, computer_id, role, last_seen) VALUES(?,?,?,?)",
-            (token, conn.computer_id, "phone", 0))
+            "INSERT OR REPLACE INTO devices(token, computer_id, role, last_seen, created) VALUES(?,?,?,?,?)",
+            (token, conn.computer_id, "phone", 0, _now_s()))
         log.info("computer %s registered phone token %s (QR shown)", conn.computer_id, _short(token))
 
     async def _on_event(self, conn: Conn, frame: dict) -> None:
@@ -916,12 +968,30 @@ class Relay:
             except Exception as e:  # noqa: BLE001 - a push failure must never break routing
                 print(f"[relay] push failed: {e}", file=sys.stderr, flush=True)
 
-    async def _merge_doc(self, table: str, key_sql: str, key: tuple, fields: dict, insert_sql: str) -> dict:
+    async def _merge_doc(self, table: str, key_sql: str, key: tuple, fields: dict, insert_sql: str) -> dict | None:
+        """Merge `fields` into a stored document; None when the result may not be stored.
+
+        Documents used to sit outside every limit: a registered computer could add project
+        rows of a megabyte each without end. One document is capped, a computer's project
+        documents are counted, and their bytes count toward its storage quota."""
         async with self.merge_lock:
             row = await self._fetchone(f"SELECT doc FROM {table} WHERE {key_sql}", key)
             doc = json.loads(row["doc"]) if row else {}
             doc.update(fields)
-            await self._exec(insert_sql, (*key, json.dumps(doc)))
+            doc_json = json.dumps(doc)
+            growth = len(doc_json) - (len(row["doc"]) if row else 0)
+            if growth > 0:
+                if len(doc_json) > DOC_MAX_BYTES:
+                    return None
+                if table == "projects":
+                    if row is None:
+                        count = await self._fetchone("SELECT COUNT(*) AS n FROM projects WHERE computer_id=?",
+                                                     (key[0],))
+                        if int(count["n"]) >= PROJECTS_MAX:
+                            return None
+                    if await self._over_quota(key[0], growth):
+                        return None
+            await self._exec(insert_sql, (*key, doc_json))
             return doc
 
     async def _on_state(self, conn: Conn, frame: dict) -> None:
@@ -934,8 +1004,11 @@ class Relay:
                 return
             if "pending_message" in fields:  # who queued it, for the echo once it is typed
                 fields.update(await self._sender(conn, PENDING_SENDER_FIELDS))
-        await self._merge_doc("projects", "computer_id=? AND project_id=?", (conn.computer_id, project_id), fields,
-                              "INSERT OR REPLACE INTO projects(computer_id, project_id, doc) VALUES(?,?,?)")
+        if await self._merge_doc(
+                "projects", "computer_id=? AND project_id=?", (conn.computer_id, project_id), fields,
+                "INSERT OR REPLACE INTO projects(computer_id, project_id, doc) VALUES(?,?,?)") is None:
+            await conn.send({"type": "error", "message": "storage quota exceeded"})
+            return
         await self._forward(conn.computer_id, {"type": "state", "project_id": project_id, "fields": fields},
                             exclude=conn.id, role="phone")
 
@@ -947,8 +1020,10 @@ class Relay:
                              "fields": json.loads(row["doc"]) if row else {}})
             return
         fields = frame.get("fields") or {}
-        await self._merge_doc("computers", "computer_id=?", (conn.computer_id,), fields,
-                              "INSERT OR REPLACE INTO computers(computer_id, doc) VALUES(?,?)")
+        if await self._merge_doc("computers", "computer_id=?", (conn.computer_id,), fields,
+                                 "INSERT OR REPLACE INTO computers(computer_id, doc) VALUES(?,?)") is None:
+            await conn.send({"type": "error", "message": "storage quota exceeded"})
+            return
         await self._forward(conn.computer_id, {"type": "computer", "fields": fields}, role="phone")
 
     async def _on_forget_phone(self, conn: Conn, frame: dict) -> None:
@@ -1160,10 +1235,14 @@ class Relay:
             "SELECT last_ack_seq FROM cursors WHERE token=? AND computer_id=? AND project_id=?",
             (conn.token, conn.computer_id, project_id))
         after = cur["last_ack_seq"] if cur else 0
+        # The newest REPLAY_MAX_EVENTS only. A phone linked a minute ago has no cursor, and
+        # was sent the whole retained feed (3,505 events, 2026-12-08); the apps load older
+        # events through `history` anyway.
         rows = await self._fetchall(
-            "SELECT id, seq, ts, type, payload FROM events WHERE computer_id=? AND project_id=? AND seq>? ORDER BY seq",
-            (conn.computer_id, project_id, after))
-        for r in rows:
+            "SELECT id, seq, ts, type, payload FROM events WHERE computer_id=? AND project_id=? AND seq>?"
+            " ORDER BY seq DESC LIMIT ?",
+            (conn.computer_id, project_id, after, REPLAY_MAX_EVENTS))
+        for r in reversed(rows):
             out = {"type": "event", "project_id": project_id, "seq": r["seq"],
                    "event": {"id": r["id"], "type": r["type"], "ts": r["ts"], "payload": json.loads(r["payload"])}}
             # An event this phone missed is replayed as quietly as it would have arrived.
@@ -1176,8 +1255,12 @@ class Relay:
         if conn.role != "phone":
             return
         project_id, seq = frame["project_id"], int(frame["seq"])
+        # The cursor only moves forward: acks sent one task each can arrive out of order,
+        # and a lower one used to bring back events the phone already had.
         await self._exec(
-            "INSERT OR REPLACE INTO cursors(token, computer_id, project_id, last_ack_seq) VALUES(?,?,?,?)",
+            "INSERT INTO cursors(token, computer_id, project_id, last_ack_seq) VALUES(?,?,?,?)"
+            " ON CONFLICT(token, computer_id, project_id)"
+            " DO UPDATE SET last_ack_seq = MAX(last_ack_seq, excluded.last_ack_seq)",
             (conn.token, conn.computer_id, project_id, seq))
         for waiter in self._ack_waiters.get((conn.computer_id, project_id), []):
             if waiter.seq <= seq:
@@ -1233,8 +1316,9 @@ class Relay:
 
     async def _on_request(self, conn: Conn, frame: dict) -> None:
         """A phone asks the computer for something only the computer can do. Live-only:
-        with no computer socket the relay answers on its behalf, so the phone never
-        waits on a request nobody will see.
+        with no socket that answers requests (see `_forward_request`) the relay answers on
+        its behalf, so the phone does not wait on a request nobody will see. A supervisor
+        that is connected but does not answer still costs the phone its own timeout.
 
         A guest's request (a file request; `_guest_may` refused the rest) is forwarded as
         `guest_<kind>` with `scope` and under an id of the relay's own, so its response
@@ -1246,9 +1330,45 @@ class Relay:
         if conn.scope:
             out["req"] = self._track_guest_request(conn, req, kind)
             out["kind"], out["scope"] = GUEST_REQUEST_PREFIX + kind, conn.scope
-        if await self._forward(conn.computer_id, out, role="computer") == 0:
+        elif isinstance(req, str) and req:
+            self._track_owner_request(conn, req)
+        if await self._forward_request(conn.computer_id, out) == 0:
             self._guest_requests.pop(out["req"], None)
+            self._owner_requests.pop((conn.computer_id, req) if isinstance(req, str) else None, None)
             await conn.send({"type": "response", "req": req, "kind": kind, "payload": {"error": "offline"}})
+
+    async def _forward_request(self, computer_id: str, frame: dict) -> int:
+        """Hand a phone request to the sockets that answer it; the count that took it.
+
+        Every session daemon and every hook of a computer holds a computer socket too, and
+        none of them answers. A request used to go to all of them, so while the supervisor's
+        own socket was down (a Mac swapping hard, 2026-12-08) the request still "reached"
+        the computer, nobody answered, and the phone waited out its timeout. A computer
+        whose supervisor says `serves` gets its requests on that socket alone, and `offline`
+        at once when it is not connected. One that never said it (an engine before 0.1.35)
+        gets every computer socket, as before.
+
+        What the live sockets said in their own hellos decides, nothing remembered: an
+        engine put back to an older version is served the old way from its next connect.
+        Two supervisors (a reconnect overlapping the socket it replaces) would both
+        answer, so the newest one alone is asked."""
+        peers = self._peers(computer_id, role="computer")
+        serving = [c for c in peers if c.serves is True]
+        for conn in reversed(serving):
+            if await self._send_to(conn, frame):
+                return 1
+        if any(c.serves is None for c in peers):
+            return await self._forward(computer_id, frame, role="computer")
+        return 0
+
+    def _track_owner_request(self, conn: Conn, req: str) -> None:
+        """Remember which phone asked, so the answer (a file part can be 0.7 MB) goes to
+        that phone and not to every phone of the owner."""
+        now = time.monotonic()
+        if len(self._owner_requests) > 4096:
+            for key in [k for k, v in self._owner_requests.items() if v[1] < now]:
+                del self._owner_requests[key]
+        self._owner_requests[(conn.computer_id, req)] = (conn.id, now + GUEST_REQUEST_TTL_S)
 
     def _track_guest_request(self, conn: Conn, req, kind: str) -> str:
         now = time.monotonic()
@@ -1275,9 +1395,15 @@ class Relay:
             if guest is not None:
                 await self._send_to(guest, {"type": "response", "req": req, "kind": kind, "payload": payload})
             return
-        await self._forward(conn.computer_id, {"type": "response", "req": frame.get("req"),
-                                               "kind": frame.get("kind"), "payload": payload},
-                            role="phone")
+        out = {"type": "response", "req": frame.get("req"), "kind": frame.get("kind"), "payload": payload}
+        asked = self._owner_requests.get((conn.computer_id, frame.get("req") or ""))
+        if asked is not None and asked[1] >= time.monotonic():
+            self._owner_requests[(conn.computer_id, frame["req"])] = (asked[0], time.monotonic() + GUEST_REQUEST_TTL_S)
+            phone = self.live.get(conn.computer_id, {}).get(asked[0])
+            if phone is not None:
+                await self._send_to(phone, out)
+            return
+        await self._forward(conn.computer_id, out, role="phone")
 
     async def _on_clear_events(self, conn: Conn, frame: dict) -> None:
         """Wipe a project's retained feed (the user ran /clear); sequence numbers start over."""

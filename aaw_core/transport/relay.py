@@ -80,7 +80,7 @@ def new_token() -> str:
 class RelayTransport:
     def __init__(self, *, relay_url: str, token: str, computer_id: str, project_id: str,
                  sessions_dir: Path, computer_name: str = "", enc_key: str | None = None,
-                 announces_name: bool = True):
+                 announces_name: bool = True, serves_requests: bool = False):
         self.relay_url = relay_url
         self.token = token
         self.computer_id = computer_id
@@ -90,6 +90,10 @@ class RelayTransport:
         # (one under load fell back to the hostname) had the phones flip between
         # "Serge's m1 MacBook Pro" and "Serges-m1-MacBook-Pro" with every heartbeat.
         self.announces_name = announces_name
+        # Only the supervisor answers phone requests (a folder listing, a file, a start). It
+        # says so in its hello, and the relay sends requests to its socket alone; the other
+        # sockets of this computer (session daemons, hooks) never see them.
+        self.serves_requests = serves_requests
         self.project_id = project_id
         self._enc_key = enc_key
         self._log = LocalLog(sessions_dir, project_id)
@@ -174,7 +178,7 @@ class RelayTransport:
                     await ws.send(json.dumps({
                         "type": "hello", "role": "computer", "token": self.token,
                         "computer_id": self.computer_id, "computer_name": self.computer_name,
-                        "proto": PROTO_VERSION,
+                        "proto": PROTO_VERSION, "serves": self.serves_requests,
                     }))
                     welcome = json.loads(await asyncio.wait_for(ws.recv(), _REQUEST_TIMEOUT))
                     if welcome.get("type") != "welcome":
@@ -313,7 +317,8 @@ class RelayTransport:
             # forwarding the frame. The daemon polls this and stops the session for real.
             self.delete_requested.set()
         elif kind == "request" and frame.get("req"):
-            self.requests.put(frame)
+            if self.serves_requests:  # an older relay still sends every request to every socket
+                self.requests.put(frame)
         elif kind == "error":
             print(f"[relay] error: {frame.get('message')}", file=sys.stderr, flush=True)
 
