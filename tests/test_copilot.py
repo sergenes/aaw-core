@@ -74,6 +74,38 @@ TRUST = """
 │ ↑/↓ to navigate · enter to select · esc to cancel                                                          │
 ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 """
+MODEL_PICKER = """
+ [Current]  Sessions   Issues   Pull requests   Gists
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+   Copilot Fusion chooses models and workflows based on your task. Learn more
+
+   Optimize for
+     Standard — Prioritizes versatile models for efficient everyday coding.
+     High — Prioritizes capable models for challenging tasks and deeper reasoning.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Session only. Copilot Fusion chooses a model; it does not change Autopilot or Assisted Permissions. Use `/config
+ model` for future sessions.
+
+                         Tier                                                                                         ┃
+ ❯ Copilot Fusion ✓      ← Standard →                                                                                 ┃
+                                                                                                                      ┃
+                         Status                                                                                       ┃
+   Local and self-hosted                                                                                              ┃
+   llama3.2:latest       Discovered                                                                                   ┃
+   qwen2.5:latest        Discovered                                                                                   ┃
+                                                                                                                      ┃
+   Unavailable models                                                                                                 ┃
+   gpt-6.2-sol                                                                                                        ┃
+
+ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯  Search models…
+ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ↑/↓ to navigate · ←/→ routing profile · shift+tab group: recommended · ctrl+r rescan providers · ctrl+x → a add ·
+ ctrl+x → m manage · enter to select · esc to cancel
+"""
 
 
 # ── the agent is known ───────────────────────────────────────────────────────
@@ -267,3 +299,27 @@ def test_the_trust_dialog_has_its_own_reader():
     # The numbered-question reader leaves it to this one.
     assert detect.detect_agent_menu(TRUST, "copilot") is None
     assert detect.detect_trust_dialog(PERMISSION, "copilot") is None
+
+
+def test_the_model_picker_becomes_a_card_of_the_models_that_can_be_chosen():
+    card = detect.detect_agent_menu(MODEL_PICKER, "copilot")
+    assert card is not None
+    assert card["question"] == "Choose the model"
+    # Group titles and the models the plan does not include are not rows the cursor stops on.
+    assert card["options"] == ["Copilot Fusion ✓ · Standard", "llama3.2:latest · Discovered", "qwen2.5:latest · Discovered"]
+    assert (card["cursor"], card["arrows"], card["menu"]) == (0, True, True)
+    # The cursor on another row is the same menu: the arrows around the tier move with it.
+    moved = MODEL_PICKER.replace(" ❯ Copilot Fusion ✓      ← Standard →", "   Copilot Fusion ✓      Standard    ") \
+        .replace("   llama3.2:latest ", " ❯ llama3.2:latest ")
+    again = detect.detect_agent_menu(moved, "copilot")
+    assert (again["cursor"], again["hash"], again["options"]) == (1, card["hash"], card["options"])
+    # One wide line of footer, as in a 200 column session.
+    wide = MODEL_PICKER.replace(" add ·\n ctrl+x", " add · ctrl+x")
+    assert detect.detect_agent_menu(wide, "copilot")["options"] == card["options"]
+    assert detect.detect_idle_prompt(MODEL_PICKER, "copilot") is False
+    assert detect.detect_idle_prompt(wide, "copilot") is False
+
+
+def test_a_plan_with_one_model_still_gets_its_card():
+    only = "\n".join(ln for ln in MODEL_PICKER.split("\n") if "Discovered" not in ln and "self-hosted" not in ln)
+    assert detect.detect_agent_menu(only, "copilot")["options"] == ["Copilot Fusion ✓ · Standard"]

@@ -161,7 +161,7 @@ _RULE = re.compile(r"^\s*─{10,}\d*─?\s*$")
 
 
 def _menu_result(title: str, options: list[str], cursor: int | None, agent: str) -> dict | None:
-    if len(options) < 2 and agent != "grok":
+    if len(options) < 2 and agent not in ("grok", "copilot"):
         return None
     if not options:
         return None
@@ -283,6 +283,46 @@ def _scoot_model_list(lines: list[str]) -> dict | None:
             "cursor": cursor, "menu": True, "answer_text": "/model {}"}
 
 
+_COPILOT_PICKER_ROW = re.compile(r"^ (?P<cursor>❯| ) (?P<text>\S.*?)\s*$")
+
+
+def _copilot_model_menu(lines: list[str]) -> dict | None:
+    """Copilot CLI's model picker (/model, seen with 1.0.123 on 2026-12-09): a list above a
+    search field, with a footer that offers "routing profile". A model's row has a second
+    column (its tier or status) and "❯" in front when the cursor is on it; a group's title
+    ("Local and self-hosted") and the models the plan does not include have one column,
+    and the cursor steps over them. The list scrolls: the card shows the rows on screen."""
+    lines = [ln.rstrip().rstrip("┃").rstrip() for ln in lines]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    footer = "\n".join(lines[-3:])
+    if "routing profile" not in footer or "enter to select" not in footer:
+        return None
+    search = next((i for i in range(len(lines) - 1, max(-1, len(lines) - 8), -1)
+                   if lines[i].lstrip().startswith("❯") and i > 0 and _RULE.match(lines[i - 1])), None)
+    if search is None:
+        return None
+    options: list[str] = []
+    cursor = None
+    for ln in lines[max(0, search - 40):search - 1]:
+        if _RULE.match(ln):
+            options, cursor = [], None  # what is above a rule is the picker's explanation
+            continue
+        m = _COPILOT_PICKER_ROW.match(ln)
+        if not m:
+            continue
+        # The arrows around the tier are drawn on the cursor's row only.
+        text = m.group("text").replace("← ", "").replace(" →", "").strip()
+        if m.group("cursor") == "❯":
+            cursor = len(options)
+        elif not re.search(r"\S\s{2,}\S", text):
+            continue
+        options.append(text)
+    if cursor is None:
+        return None
+    return _menu_result("Choose the model", options, cursor, "copilot")
+
+
 def detect_agent_menu(content: str, agent: str) -> dict | None:
     """A selection menu Codex, Gemini CLI or Grok Build opened (/model and the like), in
     the shape detect_permission_prompt returns for Claude Code's, with "arrows": the
@@ -298,7 +338,7 @@ def detect_agent_menu(content: str, agent: str) -> dict | None:
     elif agent == "scoot":
         return _scoot_model_list(lines)
     elif agent == "copilot":
-        found = None  # no reader of its own yet: its dialogs are all the numbered kind
+        found = _copilot_model_menu(lines)
     else:
         return None
     return found or detect_screen_question(content, agent)
@@ -816,7 +856,8 @@ def _other_agent_idle(pane: str, agent: str) -> bool:
     if agent == "copilot":
         # The input row sits between two rules above the footer, also while a turn runs;
         # the footer then reads "Working ... ctrl+c interrupt". A dialog replaces the row.
-        return (bool(tail) and "ctrl+c interrupt" not in tail[-1]
+        # A picker's search field looks like the input row; its footer ends "esc to cancel".
+        return (bool(tail) and "ctrl+c interrupt" not in tail[-1] and "esc to cancel" not in tail[-1]
                 and any(ln.startswith("❯") for ln in tail[-3:-1]))
     return False
 
