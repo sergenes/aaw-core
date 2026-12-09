@@ -23,8 +23,13 @@ What this daemon does itself, and what it leaves to the hooks:
   the phone in place of the desktop dialog. Here there is no dialog: the agent sends
   every request it would have shown to this daemon, which is then the only one asking.
 
-An engine restart ends the agent with the daemon; the next daemon starts it again in
-the same conversation (`--resume`). A turn in flight at that moment is lost.
+The agent is this daemon's child, so it ends when the daemon does; the next daemon starts
+it again in the same conversation (`--resume`), and a turn in flight at that moment is
+lost. So an engine update does not end a daemon whose agent is working (0.1.36): the
+supervisor leaves a wish in the session's record (`restart`), and the daemon goes when
+the turn is over, starting its successor itself. While a turn runs the record says so
+(`working`). A daemon that has to end in the middle of a turn all the same, or finds
+that its predecessor did, says in the feed that the turn was cut off.
 """
 
 from __future__ import annotations
@@ -56,6 +61,11 @@ LOOP_SLEEP_S = 0.2
 COMMAND_POLL_S = 2.0
 HEARTBEAT_S = 30.0
 STOP_GRACE_S = 5.0
+# A prompt handed to the agent that the agent never announced as a turn (it folded it into
+# the turn it was in): how long it still counts as work to come.
+UNANNOUNCED_PROMPT_S = 60.0
+CUT_OFF = ("The engine restarted while Claude Code was working, so its turn was cut off. "
+           "Send the prompt again to continue.")
 DENIED = "Denied by the user."
 
 
@@ -277,6 +287,12 @@ def run_app_session(settings: Settings, project_dir: Path, agent: str, project_i
         log(f"init failed: {e}", err=True)
 
     session = AppSession(settings, transport, project_dir, agent, project_id)
+    if record.get("working") or record.get("restart"):
+        if record.get("working"):
+            # The daemon before this one ended in the middle of a turn and could not say so.
+            log("the previous daemon ended while the agent was working; saying so in the feed")
+            session.say_cut_off()
+        appsessions.write(settings, project_id, working=0, restart=False)
     if not session.start_agent(conversation):
         session.ended("could not be started")
         transport.stop()
@@ -285,6 +301,7 @@ def run_app_session(settings: Settings, project_dir: Path, agent: str, project_i
     last_heartbeat = 0.0
     last_cmd_poll = 0.0
     backoff_until = 0.0
+    hand_over = False
     while running:
         now = time.time()
         if now - last_heartbeat >= HEARTBEAT_S:
@@ -312,10 +329,16 @@ def run_app_session(settings: Settings, project_dir: Path, agent: str, project_i
             session.finished = True
             break
 
-        if not appsessions.exists(settings, project_id):
+        record = appsessions.read(settings, project_id)
+        if record is None or record.get("stopped"):
             # `aaw stop`, or a stop from the phone through the supervisor.
             log("the session was stopped; ending the agent")
             session.stop()
+            break
+        if record.get("restart") and not session.busy:
+            # The engine was updated while the agent worked. The turn is over: go now.
+            log("restarting for the updated engine, now that the agent is not working")
+            hand_over = True
             break
 
         try:
@@ -355,12 +378,21 @@ def run_app_session(settings: Settings, project_dir: Path, agent: str, project_i
         # Told to go (an engine restart, the host turned off): the agent ends with this
         # daemon and the record stays, so the next daemon continues the conversation.
         log("daemon ending; the agent ends with it and resumes with the next daemon")
+        if session.busy:
+            log("the agent was working: its turn is cut off", err=True)
+            session.say_cut_off()
         session.agent_proc.end()
     try:
         transport.update_computer(status="offline")
     except Exception as e:  # noqa: BLE001
         log(f"could not update the stop status: {e}", err=True)
     transport.stop()
+    if hand_over:
+        from aaw_core.host import sessions
+        try:
+            sessions.spawn_daemon(settings, project_dir, project_id, agent)
+        except OSError as e:  # the supervisor starts one for a session that has none
+            log(f"could not start the next daemon: {e}", err=True)
     return 0
 
 
@@ -386,6 +418,38 @@ class AppSession:
         self.model_asked: dict[str, dict] = {}
         self.finished = False  # the session is over: stopped, or its agent ended
         self.retried_fresh = False
+        # Is the agent working? A prompt handed over waits to be announced (the agent says
+        # `system/init` when it takes one up); a turn runs from there to its `result`.
+        self.prompts_waiting = 0
+        self.in_turn = False
+        self.last_turn_event = 0.0  # the last prompt handed over or turn finished
+        self.marked_working = False
+
+    # ── is the agent working ───────────────────────────────────────────────
+
+    @property
+    def busy(self) -> bool:
+        """True while a turn runs, a prompt waits for its turn, or a card is open."""
+        if self.in_turn or self.current is not None or self.requests:
+            return True
+        return self.prompts_waiting > 0 and time.time() - self.last_turn_event < UNANNOUNCED_PROMPT_S
+
+    def mark_working(self) -> None:
+        """Keep the record's `working` in step: the supervisor reads it before it replaces
+        this daemon, and the next daemon reads it to learn that a turn was cut off."""
+        busy = self.busy
+        if busy != self.marked_working:
+            self.marked_working = busy
+            appsessions.write(self.settings, self.project_id, working=int(time.time()) if busy else 0)
+
+    def say_cut_off(self) -> None:
+        try:
+            self.transport.write_notification(CUT_OFF, level="error")
+            self.transport.set_project_status("idle", pending_question_id="")
+        except Exception as e:  # noqa: BLE001
+            log(f"could not say that the turn was cut off: {e}", err=True)
+        self.marked_working = False
+        appsessions.write(self.settings, self.project_id, working=0)
 
     # ── the agent's process ────────────────────────────────────────────────
 
@@ -444,6 +508,7 @@ class AppSession:
             answer = self.transport.poll_perm_answer_once(self.model_card)
             if answer is not None:
                 self.model_answered(answer)
+        self.mark_working()
 
     def on_message(self, msg: dict) -> None:
         kind = msg.get("type")
@@ -451,6 +516,9 @@ class AppSession:
             self.on_agent_exit()
         elif kind == "system" and msg.get("subtype") == "init":
             self.agent_proc.ready = True
+            if self.prompts_waiting:  # it takes up a prompt (it also says init when it starts)
+                self.prompts_waiting -= 1
+                self.in_turn = True
             conversation = str(msg.get("session_id") or "")
             if conversation:
                 appsessions.write(self.settings, self.project_id, conversation=conversation)
@@ -465,11 +533,14 @@ class AppSession:
             self.on_control_response(msg.get("response") or {})
         elif kind == "control_cancel_request":
             self.cancel(str(msg.get("request_id") or ""))
-        elif kind == "result" and self.current is None and not self.requests:
-            # The turn is over. The Stop hook has written the answer and its summary; the
-            # status is written here too, for a turn whose hook did not run.
-            self.command_answered(str(msg.get("result") or ""))
-            self.transport.set_project_status("idle")
+        elif kind == "result":
+            self.in_turn = False
+            self.last_turn_event = time.time()
+            if self.current is None and not self.requests:
+                # The turn is over. The Stop hook has written the answer and its summary;
+                # the status is written here too, for a turn whose hook did not run.
+                self.command_answered(str(msg.get("result") or ""))
+                self.transport.set_project_status("idle")
 
     def on_agent_exit(self) -> None:
         code = self.agent_proc.proc.wait()
@@ -670,6 +741,8 @@ class AppSession:
             self.transport.write_notification("Claude Code is no longer running. Restart the session to continue.",
                                               level="error")
             return
+        self.prompts_waiting += 1
+        self.last_turn_event = time.time()
         self.transport.write_event("message", payload, via="daemon", typed=typed)
         self.transport.set_project_status("running")
         self.local_command = text.split()[0] if text.startswith("/") and len(text) > 1 else None
@@ -682,6 +755,7 @@ class AppSession:
         self.agent_proc.drain()
         self.requests.clear()
         self.current = None
+        self.prompts_waiting, self.in_turn = 0, False
         update_subagents(self.settings, self.project_id, clear=True)
         if not self.start_agent(str(record.get("conversation") or "") or None):
             self.ended("could not be restarted")
