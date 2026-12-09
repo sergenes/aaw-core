@@ -234,7 +234,7 @@ LANDING_WAIT_S = 20.0
 LATE_TEXT_S = 180.0
 SLOW_LANDING_S = 3.0  # typed text that took this long to show: the computer is busy
 BUSY_FOR_S = 120.0
-_unconfirmed: dict[str, tuple[str, float]] = {}  # session -> (probe, when it was typed)
+_unconfirmed: dict[str, tuple[str, float, str]] = {}  # session -> (probe, when it was typed, its end)
 _slow_at = 0.0  # the last time this computer was seen to be slow
 
 
@@ -259,13 +259,13 @@ def late_text(session: str, before_enter=None) -> bool:
     Enter, once. True when it did. Only text that can be read in the input counts (its
     start, in the bottom rows): an input that merely holds something may be the user's.
     ``before_enter`` runs when the text is found, before the key."""
-    probe, since = _unconfirmed.get(session, ("", 0.0))
+    probe, since, end = _unconfirmed.get(session, ("", 0.0, ""))
     if not probe:
         return False
     if time.monotonic() - since > LATE_TEXT_S:
         _unconfirmed.pop(session, None)
         return False
-    if not _probe_in_input(session, probe):
+    if not _probe_in_input(session, probe, end):
         return False
     _unconfirmed.pop(session, None)
     if before_enter:
@@ -314,14 +314,38 @@ def _text_landed(before: tuple[int, bool | None], after: tuple[int, bool | None]
     return after[0] > before[0] or (before[1] is True and after[1] is False)
 
 
-def _probe_in_input(session: str, probe: str) -> bool:
-    """The text shows in the bottom rows of the pane, where every agent draws its input.
-    The count in _text_landed misses it when the pane is full and the typed text pushed an
-    older copy of the same words off the top."""
+INPUT_ROWS = 10  # the bottom rows of a pane, where every agent draws its input
+END_CHARS = 40   # how much of a text's end is looked for, without its spaces
+
+
+def _end_of(text: str) -> str:
+    """The end of a long text without its white space, to find it across the rows it wraps
+    over. A text too short to fill a terminal has none: its start is in view."""
+    squeezed = "".join(text.split())
+    return squeezed[-END_CHARS:] if len(squeezed) >= 3 * END_CHARS else ""
+
+
+def _end_shows(pane_now: str, end: str) -> bool:
+    """The end of a text is in the bottom rows. A long prompt in a small terminal (a
+    tiled window of 80 by 8) fills it: the agent keeps the end of its input in view, and
+    the start, with the "❯" in front, scrolls away (seen 2026-12-09: a prompt of 600
+    characters sat in Claude Code's input, reported as not delivered)."""
+    if not end:
+        return False
+    rows = [ln for ln in pane_now.splitlines() if ln.strip()]
+    return end in "".join("".join(rows[-INPUT_ROWS:]).split())
+
+
+def _probe_in_input(session: str, probe: str, end: str = "") -> bool:
+    """The text shows in the bottom rows of the pane, where every agent draws its input:
+    its start, or the end of a long one whose start is out of view. The count in
+    _text_landed misses the start when the pane is full and the typed text pushed an older
+    copy of the same words off the top."""
     if not probe:
         return False
-    rows = [ln for ln in visible_pane(session).splitlines() if ln.strip()]
-    return any(probe in ln for ln in rows[-10:])
+    pane_now = visible_pane(session)
+    rows = [ln for ln in pane_now.splitlines() if ln.strip()]
+    return any(probe in ln for ln in rows[-INPUT_ROWS:]) or _end_shows(pane_now, end)
 
 
 def _landing_is_checkable(agent: str, probe: str, use_paste: bool, before: tuple[int, bool | None]) -> bool:
@@ -372,6 +396,10 @@ def send_text(text: str, session: str, agent: str = "claude") -> bool:
     # The start of the text as the pane would show it; too short to tell apart is no probe.
     probe = next((ln.strip()[:40] for ln in text.split("\n") if ln.strip()), "")
     probe = probe if len(probe) >= 4 else ""
+    # The end of a long text, unless the pane shows those words already (the same prompt
+    # sent twice): then only the start can say that this one arrived.
+    end = _end_of(text) if probe else ""
+    end = "" if _end_shows(visible_pane(session), end) else end
     before = _input_state(session, agent, probe)
     typed = False
     for attempt in range(1, SEND_ATTEMPTS + 1):
@@ -400,7 +428,7 @@ def send_text(text: str, session: str, agent: str = "claude") -> bool:
         landed = False
         typed_at = time.monotonic()
         while time.monotonic() - typed_at < LANDING_WAIT_S:
-            if _text_landed(before, _input_state(session, agent, probe)) or _probe_in_input(session, probe):
+            if _text_landed(before, _input_state(session, agent, probe)) or _probe_in_input(session, probe, end):
                 landed = True
                 break
             time.sleep(0.3)
@@ -414,7 +442,7 @@ def send_text(text: str, session: str, agent: str = "claude") -> bool:
             print(f"[daemon] the text never showed in the agent's input in {int(took)} s; not pressing Enter",
                   file=sys.stderr, flush=True)
             if probe:
-                _unconfirmed[session] = (probe, typed_at)
+                _unconfirmed[session] = (probe, typed_at, end)
             return False
         if took >= SLOW_LANDING_S:
             print(f"[daemon] the text took {took:.1f} s to show in the agent's input", flush=True)
