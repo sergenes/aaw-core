@@ -45,6 +45,11 @@ from aaw_core.transport.base import typed_for
 from aaw_core.transport.relay import RelayTransport
 
 UNDELIVERED_NOTICE = "Your message did not reach the session. Please send it again."
+# The same on a computer that is very busy: the text may be drawn late and go after all
+# (2026-12-09: a prompt sent again on the first notice went twice, as one).
+BUSY_UNDELIVERED_NOTICE = ("This computer is very busy, and your message may not have reached the session. "
+                           "Look at the session before you send it again.")
+LATE_NOTICE = "Your message reached the session after all: this computer was slow."
 # The agent exited or was killed and its pane is still open (tmux.agent_gone).
 AGENT_GONE_CHECK_S = 2.0
 AGENT_GONE_STREAK = 3  # checks in a row before the session is called stopped
@@ -178,6 +183,7 @@ def forward_text(transport: RelayTransport, session: str, agent: str, text: str,
     payload = {"role": "user", "content": text, "agent": agent, **(sender or {})}
     if command_id:
         payload["command_id"] = command_id
+    deliver_late(transport, session)  # an earlier prompt still in the input goes first, alone
     # The agent's prompt hook reports the same prompt and may be first: it writes this entry.
     transport.expect_typed(typed, payload)
     if tmux.send_text(typed, session, agent):
@@ -188,8 +194,33 @@ def forward_text(transport: RelayTransport, session: str, agent: str, text: str,
             turn_watch["text"], turn_watch["ts"] = typed, time.monotonic()
         return True
     transport.expect_typed(typed, None)
+    _late[session] = (typed, payload)  # tmux.late_text looks for it a while longer
     log(f"message NOT delivered after {tmux.SEND_ATTEMPTS} attempts: {text[:60]!r}", err=True)
     return False
+
+
+_late: dict[str, tuple[str, dict]] = {}  # session -> the prompt reported as not delivered
+
+
+def deliver_late(transport: RelayTransport, session: str) -> bool:
+    """A prompt reported as not delivered has shown in the agent's input after all (a
+    computer too busy to draw it in time): it is sent, and the feed says so. Left there,
+    it would go out glued to the front of the next prompt. True when one was sent."""
+    if session not in _late:
+        return False
+    typed, payload = _late[session]
+    # As in forward_text: the agent's prompt hook may report the prompt first.
+    if not tmux.late_text(session, before_enter=lambda: transport.expect_typed(typed, payload)):
+        if session not in tmux._unconfirmed:  # too long ago, it never could be read, or Enter failed
+            _late.pop(session, None)
+        return False
+    _late.pop(session, None)
+    try:
+        transport.write_event("message", payload, via="daemon", typed=typed)
+        transport.write_notification(LATE_NOTICE, level="info")
+    except Exception as e:  # noqa: BLE001
+        log(f"could not write the late prompt to the feed: {e}", err=True)
+    return True
 
 
 AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini CLI", "grok": "Grok",
@@ -206,7 +237,8 @@ def agent_gone_notice(agent: str) -> str:
 
 def report_undelivered(transport: RelayTransport) -> None:
     try:
-        transport.write_notification(UNDELIVERED_NOTICE, level="error")
+        transport.write_notification(BUSY_UNDELIVERED_NOTICE if tmux.computer_is_busy() else UNDELIVERED_NOTICE,
+                                     level="error")
     except Exception as e:  # noqa: BLE001
         log(f"could not post the undelivered notice: {e}", err=True)
 
@@ -828,6 +860,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
         turn_watch["slash_since"] = time.monotonic()
     while running:
         now = time.time()
+        deliver_late(transport, session)
 
         if now - last_heartbeat >= HEARTBEAT_S:
             if not settings.enabled_flag.exists():

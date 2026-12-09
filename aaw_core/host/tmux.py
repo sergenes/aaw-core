@@ -225,6 +225,58 @@ def _paste(text: str, session: str) -> tuple[bool, str]:
 
 
 TMUX_BACK_S = 30.0  # how long to wait for a tmux server that stopped answering
+# How long typed text may take to show in the agent's input. An agent draws it at once; on
+# a computer that is very busy it can take seconds (2026-12-09: over 1.8 s, the old wait,
+# with a load average over 150).
+LANDING_WAIT_S = 20.0
+# Text that never showed in that time is looked for a while longer (late_text): it may
+# still be drawn, and text left in the input is sent along with the next prompt.
+LATE_TEXT_S = 180.0
+SLOW_LANDING_S = 3.0  # typed text that took this long to show: the computer is busy
+BUSY_FOR_S = 120.0
+_unconfirmed: dict[str, tuple[str, float]] = {}  # session -> (probe, when it was typed)
+_slow_at = 0.0  # the last time this computer was seen to be slow
+
+
+def computer_is_busy() -> bool:
+    """True when the computer was slow a moment ago (typed text drawn late, or tmux not
+    answering in time), or its load is far over what its processors can do."""
+    if time.monotonic() - _slow_at < BUSY_FOR_S and _slow_at:
+        return True
+    try:
+        return os.getloadavg()[0] > 4 * (os.cpu_count() or 1)
+    except (AttributeError, OSError):  # Windows has no load average
+        return False
+
+
+def _saw_slow() -> None:
+    global _slow_at
+    _slow_at = time.monotonic()
+
+
+def late_text(session: str, before_enter=None) -> bool:
+    """Text that send_text gave up on has shown in the agent's input after all: press
+    Enter, once. True when it did. Only text that can be read in the input counts (its
+    start, in the bottom rows): an input that merely holds something may be the user's.
+    ``before_enter`` runs when the text is found, before the key."""
+    probe, since = _unconfirmed.get(session, ("", 0.0))
+    if not probe:
+        return False
+    if time.monotonic() - since > LATE_TEXT_S:
+        _unconfirmed.pop(session, None)
+        return False
+    if not _probe_in_input(session, probe):
+        return False
+    _unconfirmed.pop(session, None)
+    if before_enter:
+        before_enter()
+    try:
+        ok = tmux_run(["send-keys", "-t", session, "Enter"], capture_output=True, timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    print(f"[daemon] the text showed in the agent's input {int(time.monotonic() - since)} s late; "
+          + ("sent it" if ok else "Enter failed"), flush=True)
+    return ok
 
 
 def _timed_out(err: str) -> bool:
@@ -327,6 +379,7 @@ def send_text(text: str, session: str, agent: str = "claude") -> bool:
         if not ok and _timed_out(err):
             print(f"[daemon] tmux send timed out ({attempt}/{SEND_ATTEMPTS}): {err[:160]}; "
                   "waiting for tmux before typing again", file=sys.stderr, flush=True)
+            _saw_slow()
             if not _wait_for_tmux():
                 continue
             time.sleep(0.5)  # the agent draws what it was handed
@@ -345,16 +398,26 @@ def send_text(text: str, session: str, agent: str = "claude") -> bool:
     time.sleep(min(2.0, 0.2 + len(text) / 1000.0))  # let the TUI absorb the text before Enter
     if _landing_is_checkable(agent, probe, use_paste, before):
         landed = False
-        for _ in range(6):
+        typed_at = time.monotonic()
+        while time.monotonic() - typed_at < LANDING_WAIT_S:
             if _text_landed(before, _input_state(session, agent, probe)) or _probe_in_input(session, probe):
                 landed = True
                 break
             time.sleep(0.3)
+        took = time.monotonic() - typed_at
+        if landed and took >= SLOW_LANDING_S:  # text that never shows says nothing about speed
+            _saw_slow()
         if not landed:
             # The keys went somewhere that is not the input (a view, a menu, a pager): Enter
-            # there could pick something, and the prompt is not in the agent. Say so.
-            print("[daemon] the text never showed in the agent's input; not pressing Enter", file=sys.stderr, flush=True)
+            # there could pick something, and the prompt is not in the agent. Say so. Or the
+            # computer is too busy to draw it: late_text sends it when it shows.
+            print(f"[daemon] the text never showed in the agent's input in {int(took)} s; not pressing Enter",
+                  file=sys.stderr, flush=True)
+            if probe:
+                _unconfirmed[session] = (probe, typed_at)
             return False
+        if took >= SLOW_LANDING_S:
+            print(f"[daemon] the text took {took:.1f} s to show in the agent's input", flush=True)
     for attempt in range(1, SEND_ATTEMPTS + 1):
         unsent = visible_pane(session)
         ok, err = run(["send-keys", "-t", session, "Enter"])
