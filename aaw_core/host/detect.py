@@ -297,6 +297,8 @@ def detect_agent_menu(content: str, agent: str) -> dict | None:
         found = _grok_build_menu(lines)
     elif agent == "scoot":
         return _scoot_model_list(lines)
+    elif agent == "copilot":
+        found = None  # no reader of its own yet: its dialogs are all the numbered kind
     else:
         return None
     return found or detect_screen_question(content, agent)
@@ -314,7 +316,7 @@ def detect_screen_question(content: str, agent: str) -> dict | None:
     question on the phone or the Mac (2026-12-06); Gemini and Grok Build ask theirs the
     same way when no hook decides. The specific readers go first; this is what is left.
     The answer walks the cursor from where it is when the answer comes."""
-    if agent not in ("codex", "gemini", "grok", "cursor"):
+    if agent not in ("codex", "gemini", "grok", "cursor", "copilot"):
         return None
     if detect_trust_dialog(content, agent) or (agent == "codex" and detect_codex_update_dialog(content)):
         return None  # their own readers answer these
@@ -322,7 +324,9 @@ def detect_screen_question(content: str, agent: str) -> dict | None:
     while lines and not lines[-1].strip():
         lines.pop()
     def inner(ln: str) -> str:
-        return ln.strip().strip("│┃").strip()
+        s = ln.strip().strip("│┃").strip()
+        # Copilot draws a box inside the dialog's box, and a scroll bar next to both.
+        return s.strip("│┃").strip() if agent == "copilot" else s
     # the bottom-most run of numbered rows, and what lies below it
     last = next((i for i in range(len(lines) - 1, max(-1, len(lines) - 8), -1)
                  if _QUESTION_ROW.match(inner(lines[i]))), None)
@@ -353,6 +357,12 @@ def detect_screen_question(content: str, agent: str) -> dict | None:
     above: list[str] = []
     for ln in reversed(lines[max(0, first - 14):first]):
         s = inner(ln)
+        if agent == "copilot":
+            if ln.lstrip().startswith("╭"):  # the top of the dialog's own box
+                break
+            if not set(s) <= set("─╭╮╰╯ "):  # the rules and the inner box's frame say nothing
+                above.insert(0, s)
+            continue
         if s.startswith(("•", "›", "✦")) or _RULE.match(ln):
             break
         above.insert(0, s)
@@ -360,7 +370,9 @@ def detect_screen_question(content: str, agent: str) -> dict | None:
     if q is None:
         q = next((k for k in range(len(above) - 1, -1, -1) if above[k]), None)
     title = above[q] if q is not None else "Choose one"
-    context = [ln for ln in (above[q + 1:] if q is not None else []) if ln][:8]
+    # Copilot says what the question is about (a title, the command) before it asks.
+    around = above[:q] if agent == "copilot" else above[q + 1:]
+    context = [ln for ln in (around if q is not None else []) if ln][:8]
     options = [_SHORTCUT.sub("", text) for _, text, _ in rows]
     yes_no = any(re.match(r"yes\b", o, re.IGNORECASE) for o in options) and \
         any(re.match(r"no\b", o, re.IGNORECASE) for o in options)
@@ -613,6 +625,35 @@ def detect_grok_trust_dialog(pane: str) -> dict | None:
             "keys": {GROK_TRUST_YES: ["y"], GROK_TRUST_NO: ["n"]}}
 
 
+COPILOT_TRUST_QUESTION = "Do you trust the files in this folder?"
+
+
+def detect_copilot_trust_dialog(pane: str) -> dict | None:
+    """Copilot CLI's question on the first open of a folder: a numbered menu in a box (Yes,
+    Yes and remember this folder, No), ❯ on the selected row, arrow keys and Enter (seen
+    with 1.0.123, 2026-12-09). Returns the same shape as the Claude one."""
+    if COPILOT_TRUST_QUESTION not in pane or "Confirm folder trust" not in pane:
+        return None
+    rows, selected = [], 0
+    after = pane.split(COPILOT_TRUST_QUESTION, 1)[1]
+    for ln in after.split("\n"):
+        m = _QUESTION_ROW.match(ln.strip().strip("│┃").strip())
+        if m and int(m.group("n")) == len(rows) + 1:
+            if m.group("cursor"):
+                selected = len(rows)
+            rows.append(_SHORTCUT.sub("", m.group("text")).strip())
+    if len(rows) < 2:
+        return None
+    question = ("Copilot asks whether to trust the files in this folder. In a trusted folder it can read files and, "
+                "with your permission, edit them or run code and shell commands.")
+    keys = {}
+    for i, row in enumerate(rows):
+        move = "Down" if i > selected else "Up"
+        keys[row] = [move] * abs(i - selected) + ["Enter"]
+    return {"question": question, "options": rows, "folder": "",
+            "hash": hashlib.sha1(f"trust:copilot:{'|'.join(rows)}".encode()).hexdigest(), "keys": keys}
+
+
 def detect_trust_dialog(pane: str, agent: str) -> dict | None:
     """The agent's own "trust this folder" question, for the agents that ask one (Codex
     and Cursor are started trusting; scoot does not ask). {question, options, folder,
@@ -623,6 +664,8 @@ def detect_trust_dialog(pane: str, agent: str) -> dict | None:
         return detect_gemini_trust_dialog(pane)
     if agent == "grok":
         return detect_grok_trust_dialog(pane)
+    if agent == "copilot":
+        return detect_copilot_trust_dialog(pane)
     return None
 
 
@@ -770,6 +813,11 @@ def _other_agent_idle(pane: str, agent: str) -> bool:
     if agent in ("grok", "cursor"):
         return (any("[unified]" in ln for ln in tail) and "Ctrl+c:cancel" not in pane
                 and any(re.match(r"^│\s*❯", ln) for ln in tail))
+    if agent == "copilot":
+        # The input row sits between two rules above the footer, also while a turn runs;
+        # the footer then reads "Working ... ctrl+c interrupt". A dialog replaces the row.
+        return (bool(tail) and "ctrl+c interrupt" not in tail[-1]
+                and any(ln.startswith("❯") for ln in tail[-3:-1]))
     return False
 
 
@@ -1067,6 +1115,11 @@ def interrupt_key(pane: str, agent: str) -> str | None:
             return "C-c"
         if "[unified]" in footer or "Shift+Tab:mode" in footer:  # Grok Build at rest
             return None
+    if agent == "copilot":
+        # Copilot ignores Escape mid-turn too and stops on Ctrl+C, which its footer offers
+        # only while a turn runs (1.0.123, 2026-12-09); at rest there is nothing to stop.
+        rows = [ln for ln in pane.splitlines() if ln.strip()]
+        return "C-c" if rows and "ctrl+c interrupt" in rows[-1] else None
     return "Escape"
 
 

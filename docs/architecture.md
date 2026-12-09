@@ -6,7 +6,7 @@ Everything runs on your computer except the relay, which sees only ciphertext an
 flowchart LR
   subgraph computer["your computer (aaw-core)"]
     direction TB
-    agent["agent in tmux<br/>(claude, codex, gemini, grok, cursor, scoot)"]
+    agent["agent in tmux<br/>(claude, codex, gemini, grok, cursor, scoot, copilot)"]
     hooks["hooks<br/>(Stop, PreToolUse, Notification, ...)"]
     daemon["daemon, one per session<br/>pane detection, commands, questions"]
     supervisor["supervisor<br/>watchdogs, heartbeat, phone requests"]

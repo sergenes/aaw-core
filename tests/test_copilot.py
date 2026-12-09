@@ -1,0 +1,269 @@
+"""GitHub Copilot CLI: its hooks file, its permission request, its session record, and
+its screens (captured from 1.0.123 on 2026-12-09)."""
+
+from __future__ import annotations
+
+import json
+import sys
+
+import pytest
+
+from aaw_core.hooks import on_pre_tool, on_stop_claude, on_stop_copilot
+from aaw_core.host import detect, sessions, tmux
+from aaw_core.host import hooks_installer as hi
+
+RULE = "─" * 110
+INPUT = f""" /home/me/project [⎇ main]                                                    Session: 0.21 AIC used
+{RULE}
+❯
+{RULE}"""
+IDLE = f"""
+ ● Sleep six seconds and write probe file · 6s
+
+ done.
+
+{INPUT}
+ ← open sidebar · Interactive · Manual Approval · / commands · tab next tab Copilot Fusion → mai-code-2-flash
+"""
+WORKING = f"""
+ ❯ Write a 600 word essay about rivers. No tools.                                                      09:45
+
+{INPUT}
+ ◎ Working · 139 B ctrl+c interrupt                                         Copilot Fusion → mai-code-2-flash
+"""
+PERMISSION = """
+ ❯ Run the shell command: sleep 6 && echo done-probe > p.txt . Then say done.                          09:44 ┃
+                                                                                                             ┃
+ ! Sleep six seconds and write probe file · awaiting approval                                                ┃
+                                                                                                             ┃
+╭────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Sleep six seconds and write probe file                                                                     │
+│ ────────────────────────────────────────────────────────────────────────────────────────────────────────── │
+│ ╭────────────────────────────────────────────────────────────────────────────────────────────────────────╮ │
+│ │ sleep 6 && echo done-probe > p.txt                                                                     │ │
+│ ╰────────────────────────────────────────────────────────────────────────────────────────────────────────╯ │
+│                                                                                                            │
+│ Do you want to run this command?                                                                           │
+│                                                                                                            │
+│ ❯ 1. Yes                                                                                                   │
+│   2. Yes, and don't ask again for `sleep` in this repo (/home/me/project)                                  │
+│   3. No, and tell Copilot what to do differently (Esc to stop)                                             │
+│                                                                                                            │
+│ ↑/↓ to navigate · enter to select · esc to cancel                                                          │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+"""
+TRUST = """
+ ● No Copilot instructions found for this repository. Run /init to generate them.                            ┃
+                                                                                                             ┃
+╭────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Confirm folder trust                                                                                       │
+│ ────────────────────────────────────────────────────────────────────────────────────────────────────────── │
+│ ╭────────────────────────────────────────────────────────────────────────────────────────────────────────╮ │
+│ │ /home/me/project                                                                                       │ │
+│ ╰────────────────────────────────────────────────────────────────────────────────────────────────────────╯ │
+│                                                                                                            │
+│ Copilot can read files in this folder and, with your permission, edit them or run code and shell commands. │
+│ It will remember your permissions for the rest of this session.                                            │
+│                                                                                                            │
+│ Do you trust the files in this folder?                                                                     │
+│                                                                                                            │
+│ ❯ 1. Yes                                                                                                   │
+│   2. Yes, and remember this folder for future sessions                                                     │
+│   3. No (Esc)                                                                                              │
+│                                                                                                            │
+│ ↑/↓ to navigate · enter to select · esc to cancel                                                          │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+"""
+
+
+# ── the agent is known ───────────────────────────────────────────────────────
+
+
+def test_copilot_is_an_agent_and_starts_plain():
+    assert "copilot" in sessions.AGENTS
+    assert sessions.AGENT_BINARIES["copilot"] == "copilot"
+    assert tmux.agent_command("copilot", None) == "copilot"
+    assert tmux.resumes_conversation("copilot", "/home/me/project") is False
+
+
+# ── the hooks file ───────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setattr(hi, "home", lambda: tmp_path)
+    monkeypatch.delenv("COPILOT_HOME", raising=False)
+    return tmp_path
+
+
+def test_the_hooks_file_is_ours_and_names_python_without_a_shell(home):
+    path = hi.update_copilot_hooks()
+    assert path == home / ".copilot" / "hooks" / "aaw-core.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["version"] == 1
+    assert set(data["hooks"]) == {"PermissionRequest", "PostToolUse", "Stop", "SessionEnd", "UserPromptSubmit",
+                                  "SessionStart", "Notification"}
+    ask = data["hooks"]["PermissionRequest"][0]
+    assert ask == {"type": "command", "exec": sys.executable, "args": ["-m", "aaw_core.hooks.on_pre_tool"],
+                   "timeoutSec": hi.PRE_TOOL_TIMEOUT}
+    # No PreToolUse: that one fires for every tool, also those Copilot would not ask about.
+    assert "PreToolUse" not in data["hooks"]
+    for entries in data["hooks"].values():
+        assert all("bash" not in e and "powershell" not in e and "command" not in e for e in entries)
+
+
+def test_the_hooks_file_follows_copilot_home(home, tmp_path, monkeypatch):
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path / "elsewhere"))
+    assert hi.update_copilot_hooks() == tmp_path / "elsewhere" / "hooks" / "aaw-core.json"
+
+
+def test_uninstall_removes_our_file_and_leaves_another(home):
+    ours = hi.update_copilot_hooks()
+    theirs = ours.with_name("mine.json")
+    theirs.write_text('{"version": 1, "hooks": {}}', encoding="utf-8")
+    assert str(ours) in hi.remove_all()
+    assert not ours.exists() and theirs.exists()
+
+
+def test_a_file_of_that_name_that_is_not_ours_stays(home):
+    path = hi.copilot_hooks_file()
+    path.parent.mkdir(parents=True)
+    path.write_text('{"version": 1, "hooks": {"Stop": [{"bash": "echo mine"}]}}', encoding="utf-8")
+    assert str(path) not in hi.remove_all()
+    assert path.exists()
+
+
+def test_install_all_writes_it_only_when_copilot_is_installed(home, monkeypatch):
+    monkeypatch.setattr(hi, "is_installed", lambda agent: agent == "copilot")
+    assert "copilot" in hi.install_all(log=lambda _m: None)
+    assert hi.copilot_hooks_file().exists()
+    assert hi.detected_agents() == ["copilot"]
+
+
+# ── the permission request ───────────────────────────────────────────────────
+
+
+def test_a_permission_request_becomes_the_card_the_phone_knows():
+    shell = on_pre_tool.normalize_payload("copilot", {
+        "hookName": "permissionRequest", "sessionId": "s", "cwd": "/home/me/project", "toolName": "bash",
+        "toolInput": {"command": "echo two > b.txt"}, "permissionSuggestions": []})
+    assert (shell["tool_name"], shell["tool_input"]) == ("Bash", {"command": "echo two > b.txt"})
+    assert on_pre_tool.build_question(shell["tool_name"], shell["tool_input"]) == "Run: echo two > b.txt"
+    edit = on_pre_tool.normalize_payload("copilot", {"toolName": "edit", "toolInput": {"file_path": "/home/me/project/b.txt",
+                                                                                      "diff": "+three"}})
+    assert on_pre_tool.build_question(edit["tool_name"], edit["tool_input"]) == "Edit: /home/me/project/b.txt"
+    fetch = on_pre_tool.normalize_payload("copilot", {"toolName": "web_fetch", "toolInput": {"url": "https://example.com/a"}})
+    assert on_pre_tool.build_question(fetch["tool_name"], fetch["tool_input"]) == "Fetch: https://example.com/a"
+    other = on_pre_tool.normalize_payload("copilot", {"toolName": "github-mcp-server-create_issue"})
+    assert on_pre_tool.build_question(other["tool_name"], other["tool_input"]) == "Allow github-mcp-server-create_issue?"
+
+
+def test_the_answers_are_in_copilots_words():
+    assert on_pre_tool.approve_output("copilot") == ('{"behavior": "allow"}', 0)
+    out, code = on_pre_tool.block_output("copilot")
+    assert (json.loads(out), code) == ({"behavior": "deny", "message": "Denied from mobile app."}, 0)
+
+
+# ── the session record ───────────────────────────────────────────────────────
+
+
+def record(tmp_path, events) -> str:
+    path = tmp_path / "session-state" / "abc" / "events.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps({"type": t, "data": d, "id": "x"}) + "\n" for t, d in events), encoding="utf-8")
+    return str(path)
+
+
+TURN = [
+    ("session.start", {"sessionId": "abc", "copilotVersion": "1.0.123"}),
+    ("session.model_change", {"newModel": "auto"}),
+    ("user.message", {"content": "first"}),
+    ("assistant.message", {"content": "the first answer", "model": "gpt-old", "toolRequests": []}),
+    ("user.message", {"content": "create a.txt, then say done"}),
+    ("assistant.message", {"content": "", "model": "mai-code-2-flash", "toolRequests": [{"name": "bash"}]}),
+    ("tool.execution_complete", {"success": True}),
+    ("assistant.message", {"content": "I will check it.", "model": "mai-code-2-flash", "toolRequests": [{"name": "view"}]}),
+    ("assistant.message", {"content": "done", "model": "mai-code-2-flash", "toolRequests": [], "phase": "final_answer"}),
+    ("assistant.turn_end", {"turnId": "3"}),
+    ("hook.start", {"hookType": "agentStop"}),
+]
+
+
+def test_the_answer_is_the_newest_turns_last_text(tmp_path):
+    path = record(tmp_path, TURN)
+    assert on_stop_copilot.run({"hook_event_name": "Stop", "transcript_path": path}) == ("done", "", False, "")
+
+
+def test_a_turn_that_said_nothing_does_not_repeat_the_one_before(tmp_path, monkeypatch):
+    monkeypatch.setattr(on_stop_copilot, "ANSWER_WAIT_S", 0)
+    path = record(tmp_path, TURN[:4] + [("user.message", {"content": "again"}),
+                                        ("assistant.message", {"content": "", "toolRequests": [{"name": "bash"}]})])
+    assert on_stop_copilot.response_from_transcript(path) == ""
+    assert on_stop_copilot.response_from_transcript(str(tmp_path / "none.jsonl")) == ""
+
+
+def test_a_line_still_being_written_is_skipped(tmp_path):
+    path = record(tmp_path, TURN)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write('{"type": "assistant.message", "data": {"content": "half')
+    assert on_stop_copilot.response_from_transcript(path) == "done"
+
+
+def test_session_end_is_final_and_carries_no_answer(tmp_path):
+    path = record(tmp_path, TURN)
+    assert on_stop_copilot.run({"hook_event_name": "SessionEnd", "reason": "complete", "transcript_path": path}) == \
+        ("", "", True, "")
+
+
+def test_the_model_is_the_one_that_wrote_the_newest_answer(tmp_path, monkeypatch):
+    path = record(tmp_path, TURN)
+    assert on_stop_claude.active_model({"transcript_path": path}, "copilot") == "mai-code-2-flash"
+    # The other hooks name only the session: the record is found under Copilot's folder.
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path))
+    assert on_stop_copilot.session_model({"session_id": "abc"}) == "mai-code-2-flash"
+    assert on_stop_copilot.session_model({"session_id": "../abc"}) == ""
+    assert on_stop_copilot.session_model({"session_id": "new-session"}) == ""
+    assert "copilot" in on_stop_claude.MODEL_AGENTS
+
+
+# ── its screens ──────────────────────────────────────────────────────────────
+
+
+def test_idle_and_working_are_told_apart_by_the_footer():
+    assert detect.detect_idle_prompt(IDLE, "copilot") is True
+    assert detect.detect_idle_prompt(WORKING, "copilot") is False
+    assert detect.detect_idle_prompt(PERMISSION, "copilot") is False
+    assert detect.detect_idle_prompt(TRUST, "copilot") is False
+
+
+def test_a_turn_is_stopped_with_ctrl_c_and_only_while_it_runs():
+    assert detect.interrupt_key(WORKING, "copilot") == "C-c"
+    assert detect.interrupt_key(IDLE, "copilot") is None
+    # An answer that quotes the legend is not a running turn.
+    quoted = IDLE.replace(" done.", " Press ctrl+c interrupt to stop.")
+    assert detect.interrupt_key(quoted, "copilot") is None
+
+
+def test_its_own_permission_dialog_becomes_a_card_with_the_command():
+    card = detect.detect_agent_menu(PERMISSION, "copilot")
+    assert card is not None
+    assert card["question"].split("\n") == ["Do you want to run this command?", "Sleep six seconds and write probe file",
+                                            "sleep 6 && echo done-probe > p.txt"]
+    assert card["options"] == ["Yes", "Yes, and don't ask again for `sleep` in this repo (/home/me/project)",
+                               "No, and tell Copilot what to do differently (Esc to stop)"]
+    assert (card["cursor"], card["arrows"], card["kind"]) == (0, True, "permission")
+    assert detect.detect_agent_menu(IDLE, "copilot") is None
+    assert detect.detect_agent_menu(WORKING, "copilot") is None
+
+
+def test_the_trust_dialog_has_its_own_reader():
+    trust = detect.detect_trust_dialog(TRUST, "copilot")
+    assert trust is not None
+    assert trust["options"] == ["Yes", "Yes, and remember this folder for future sessions", "No"]
+    assert trust["keys"]["Yes"] == ["Enter"]
+    assert trust["keys"]["No"] == ["Down", "Down", "Enter"]
+    moved = TRUST.replace("│ ❯ 1. Yes ", "│   1. Yes ").replace("│   3. No (Esc)", "│ ❯ 3. No (Esc)")
+    assert detect.detect_trust_dialog(moved, "copilot")["keys"]["Yes"] == ["Up", "Up", "Enter"]
+    # The numbered-question reader leaves it to this one.
+    assert detect.detect_agent_menu(TRUST, "copilot") is None
+    assert detect.detect_trust_dialog(PERMISSION, "copilot") is None
