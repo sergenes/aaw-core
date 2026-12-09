@@ -154,6 +154,21 @@ It forwards a guest only its session's frames and the computer document, and pus
 Sharing is free on every plan and a guest keeps full control of the session (prompts, answers, stop and restart through commands); the owner cannot approve a guest's prompts before they run, but since 0.1.16 every one of them is named in the feed and to the agent (section 3).
 A revoked guest keeps the key, so history it already fetched stays readable; key rotation is not part of this version.
 
+Since 0.1.35 every computer socket's hello carries `serves`: `true` from the supervisor, the one socket that answers phone requests, and `false` from the session daemons and hooks, which hold a computer socket too and answer nothing.
+The relay (0.1.35 or later) sends a phone's `request` to the newest live socket that said `serves: true`.
+With none live, it sends the request to every computer socket if one of them never said `serves` (an engine before 0.1.35), as before, and otherwise answers `offline` at once instead of letting the phone wait out its timeout.
+Only live sockets count, so an engine put back to an older version is served the old way from its next connect.
+A supervisor that is connected but does not answer (a computer out of memory) still costs the phone its own timeout; the apps ask for a folder listing twice.
+An older relay ignores `serves` and sends every request to every socket.
+Since 0.1.35 the relay also returns an owner's `response` to the phone that asked, not to every phone of the owner.
+
+Since 0.1.35 an owner's pairing code that no phone connected with stops working 30 minutes after `register_phone`; the relay answers its hello with an error that says it has expired.
+A code that paired a phone keeps working, and a guest's invitation does not lapse.
+Since 0.1.35 the relay refuses a `project_id` that starts with a dot or holds a slash, a backslash or a control character (`invalid project id`), caps one project or computer document at 512 KiB and a computer at 500 project documents, and counts project documents toward the storage quota.
+
+Since 0.1.35 a `subscribe` replays at most the newest 500 events after the phone's cursor; older ones are read through `history`.
+An `ack` never moves a cursor back, and acks have a frame budget of their own (12,000 a minute), past which they are dropped, not answered with `rate limited`.
+
 The phone's `request` frames the supervisor answers (`response {req, kind, payload}`):
 
 | kind | payload | response payload |
