@@ -329,6 +329,81 @@ def _copilot_model_menu(lines: list[str]) -> dict | None:
     return _menu_result("Choose the model", options, cursor, "copilot")
 
 
+_COPILOT_ANSWER_ROW = re.compile(r"^ (?P<mark>[❯✓ ]) (?P<text>\S.*?)\s*$")
+COPILOT_OWN_ANSWER = re.compile(r"^Other \(type your answer", re.IGNORECASE)
+
+
+def _copilot_question(lines: list[str]) -> dict | None:
+    """A question Copilot asks with its ``ask_user`` tool (seen with 1.0.124 on
+    2026-12-09). It replaces the input field, between two edges:
+
+         Copilot needs information.
+         Which color should the button be?
+         Button color:
+           Red
+         ❯ Blue
+           Green
+           Other (type your answer)
+         ↑/↓ select · enter accept · ctrl+d decline · esc cancel
+
+    The answers are the indented rows, "❯" on the cursor's and "✓" on the one already
+    chosen; what stands above them is the question. The last row is for an answer in the
+    user's own words, which a card cannot carry yet: it is left out, and the rows before
+    it keep their places, so the cursor still walks to the right one."""
+    lines = [ln.rstrip().rstrip("┃").rstrip() for ln in lines]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    footer = next((i for i in range(len(lines) - 1, max(-1, len(lines) - 5), -1)
+                   if "enter accept" in lines[i] and "decline" in lines[i]), None)
+    if footer is None:
+        return None
+    rows: list[tuple[str, str]] = []
+    first = footer
+    for i in range(footer - 1, max(-1, footer - 20), -1):
+        if not lines[i].strip() and not rows:
+            continue  # the blank line above the key hints
+        m = _COPILOT_ANSWER_ROW.match(lines[i])
+        if not m or (m.group("mark") == " " and not lines[i].startswith("   ")):
+            break
+        rows.insert(0, (m.group("mark"), m.group("text")))
+        first = i
+    # A line of the question starts in the second column, as the cursor does: the rows end
+    # where a line without the cursor follows one that is not indented.
+    while rows and rows[0][0] != "❯" and not lines[first].startswith("   "):
+        rows.pop(0)
+        first += 1
+    marked = [k for k, (mark, _) in enumerate(rows) if mark == "❯"]
+    if len(marked) != 1:
+        return None
+    above: list[str] = []
+    for ln in reversed(lines[max(0, first - 12):first]):
+        if _COPILOT_EDGE.match(ln) or _RULE.match(ln):
+            break
+        if ln.strip():
+            above.insert(0, ln.strip())
+    above = [ln for ln in above if ln != "Copilot needs information."]
+    options = [text for _, text in rows if not COPILOT_OWN_ANSWER.match(text)]
+    if not options:
+        return None
+    question = "\n".join(above) or "Copilot asks"
+    return {"question": question, "options": options,
+            "hash": _md5("copilot-question\n" + question + "\n" + "\n".join(options)),
+            "structure": f"copilot-question;opts={len(options)}", "cursor": min(marked[0], len(options) - 1),
+            "menu": True, "arrows": True, "screen": True, "kind": "choice"}
+
+
+COPILOT_NO_MODEL = "No model is selected for this session"
+
+
+def copilot_has_no_model(pane: str) -> bool:
+    """Copilot refused the prompt in its input: "✗ No model is selected for this session.
+    Choose a model with /model." is the newest thing it said (a new folder's first session
+    can start without a model; seen 2026-12-09). The prompt stays in the input field."""
+    lines = pane.split("\n")
+    said = next((i for i in range(len(lines) - 1, -1, -1) if COPILOT_NO_MODEL in lines[i]), None)
+    return said is not None and not any("Model changed to" in ln for ln in lines[said + 1:])
+
+
 def detect_agent_menu(content: str, agent: str) -> dict | None:
     """A selection menu Codex, Gemini CLI or Grok Build opened (/model and the like), in
     the shape detect_permission_prompt returns for Claude Code's, with "arrows": the
@@ -344,7 +419,7 @@ def detect_agent_menu(content: str, agent: str) -> dict | None:
     elif agent == "scoot":
         return _scoot_model_list(lines)
     elif agent == "copilot":
-        found = _copilot_model_menu(lines)
+        found = _copilot_model_menu(lines) or _copilot_question(lines)
     else:
         return None
     return found or detect_screen_question(content, agent)

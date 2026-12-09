@@ -377,6 +377,34 @@ def watch_for_compact(transport: RelayTransport, agent: str, pane: str, turn_wat
         log(f"could not post the compact result: {e}", err=True)
 
 
+COPILOT_NO_MODEL_NOTICE = ("Copilot has no model selected for this session, so it did not take your message. "
+                           "Pick a model, then send the message again.")
+
+
+def watch_for_copilot_without_model(transport: RelayTransport, session: str, agent: str, pane: str,
+                                    turn_watch: dict) -> None:
+    """Copilot answers a prompt with "No model is selected for this session" and leaves the
+    prompt in its input, where the next message would be typed behind it. Say what
+    happened, empty the input, and open the model picker, which arrives as a card."""
+    if agent != "copilot" or not turn_watch.get("text"):
+        return
+    if time.monotonic() - turn_watch.get("ts", 0) > REFUSAL_WINDOW_S:
+        turn_watch.clear()
+        return
+    if not detect.copilot_has_no_model(pane):
+        return
+    turn_watch.clear()
+    log("copilot has no model for this session: the prompt was not taken; opening /model")
+    try:
+        transport.write_event("message", {"role": "assistant", "content": COPILOT_NO_MODEL_NOTICE, "agent": agent})
+        transport.write_notification(COPILOT_NO_MODEL_NOTICE, level="error")
+    except Exception as e:  # noqa: BLE001
+        log(f"could not post the no-model notice: {e}", err=True)
+    tmux.send_keys(session, "C-u")
+    time.sleep(0.5)
+    tmux.send_text("/model", session, agent)
+
+
 def watch_for_refusal(transport: RelayTransport, settings: Settings, agent: str, pane: str,
                       turn_watch: dict) -> None:
     """Report a prompt the agent refused without starting a turn (out of usage credits,
@@ -922,6 +950,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                 # With room when a small terminal folds a dialog (tmux.dialog_pane).
                 pane = tmux.dialog_pane(session)
                 watch_for_refusal(transport, settings, agent, pane, turn_watch)
+                watch_for_copilot_without_model(transport, session, agent, pane, turn_watch)
                 watch_for_compact(transport, agent, pane, turn_watch)
                 if agent == "scoot":
                     scoot_model_seen = watch_scoot(transport, pane, turn_watch, scoot_model_seen)

@@ -358,3 +358,98 @@ def test_the_model_picker_on_a_light_terminal():
     assert detect.detect_idle_prompt(light, "copilot") is False
     # Text in the search field does not hide the list.
     assert detect.detect_agent_menu(light.replace("Search models…", "qwen"), "copilot")["cursor"] == 0
+
+
+# ── its own question (the ask_user tool), and a session without a model (1.0.124) ──
+
+QUESTION = f"""
+ ❯ Ask me which color the button should be.
+
+ ○ Asking user Which color should the button be?
+
+{RULE}
+ Copilot needs information.
+ Which color should the button be?
+
+ Button color:
+   Red
+ ❯ Blue
+   Green
+   Other (type your answer)
+
+ ↑/↓ select · enter accept · ctrl+d decline · esc cancel
+{RULE}
+"""
+
+
+def test_its_own_question_becomes_a_card_of_the_answers():
+    card = detect.detect_agent_menu(QUESTION, "copilot")
+    assert card is not None
+    assert card["question"] == "Which color should the button be?\nButton color:"
+    # The row for an answer in the user's own words is not one a card can carry.
+    assert card["options"] == ["Red", "Blue", "Green"]
+    assert (card["cursor"], card["arrows"], card["menu"], card["kind"]) == (1, True, True, "choice")
+    assert detect.detect_idle_prompt(QUESTION, "copilot") is False
+    # The cursor moved on the computer, and the row it left keeps its mark: the same card.
+    moved = QUESTION.replace(" ❯ Blue", " ✓ Blue").replace("   Green", " ❯ Green")
+    again = detect.detect_agent_menu(moved, "copilot")
+    assert (again["cursor"], again["hash"], again["options"]) == (2, card["hash"], card["options"])
+    # Other agents do not draw it, and the model picker's reader still goes first.
+    assert detect.detect_agent_menu(QUESTION, "codex") is None
+    assert detect.detect_agent_menu(MODEL_PICKER, "copilot")["question"] == "Choose the model"
+
+
+NO_MODEL = f"""
+ ● MCP Servers reloaded: 1 server connected
+
+ ✗ No model is selected for this session. Choose a model with /model.
+
+ /home/me/project                                                  Run on: This computer
+{RULE}
+❯ Add a test for the parser
+{RULE}
+ Interactive · Manual Approval · @ files/sessions · # issues
+"""
+
+
+class _Feed:
+    def __init__(self):
+        self.notifications, self.events = [], []
+
+    def write_notification(self, message, level):
+        self.notifications.append((level, message))
+
+    def write_event(self, kind, payload, via=None):
+        self.events.append((kind, payload))
+
+
+def test_a_prompt_refused_for_want_of_a_model_is_said_and_the_picker_opens(monkeypatch):
+    import time
+
+    from aaw_core import daemon
+
+    assert detect.copilot_has_no_model(NO_MODEL)
+    assert not detect.copilot_has_no_model(IDLE)
+    # Once a model was picked the old line is history.
+    assert not detect.copilot_has_no_model(NO_MODEL.replace(" /home/me/project", " ● Model changed to: GitHub Copilot • Copilot Fusion\n /home/me/project"))
+
+    keys, typed = [], []
+    monkeypatch.setattr(tmux, "send_keys", lambda session, *k: keys.append((session, k)) or True)
+    monkeypatch.setattr(tmux, "send_text", lambda text, session, agent="claude": typed.append((text, session, agent)) or True)
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    feed = _Feed()
+    watch = {"text": "Add a test for the parser", "ts": time.monotonic()}
+    daemon.watch_for_copilot_without_model(feed, "project-copilot", "copilot", NO_MODEL, watch)
+    assert watch == {}
+    assert feed.notifications == [("error", daemon.COPILOT_NO_MODEL_NOTICE)]
+    assert feed.events[0][1]["content"] == daemon.COPILOT_NO_MODEL_NOTICE
+    # The prompt left in the input is removed before the picker is asked for.
+    assert keys == [("project-copilot", ("C-u",))] and typed == [("/model", "project-copilot", "copilot")]
+    daemon.watch_for_copilot_without_model(feed, "project-copilot", "copilot", NO_MODEL, watch)  # said once
+    assert len(feed.notifications) == 1
+
+    # Not Copilot, no prompt of ours, or too long ago: nothing.
+    for agent, watch in (("codex", {"text": "x", "ts": time.monotonic()}), ("copilot", {}),
+                         ("copilot", {"text": "x", "ts": time.monotonic() - 999})):
+        daemon.watch_for_copilot_without_model(feed, "s", agent, NO_MODEL, watch)
+    assert len(feed.notifications) == 1 and len(typed) == 1
