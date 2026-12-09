@@ -284,6 +284,11 @@ def _scoot_model_list(lines: list[str]) -> dict | None:
 
 
 _COPILOT_PICKER_ROW = re.compile(r"^ (?P<cursor>❯| ) (?P<text>\S.*?)\s*$")
+# The edge of Copilot's input field and of a picker's search field: a rule on a dark
+# terminal, a shaded band ("╻▄▄▄", "╹▀▀▀") on a light one. Copilot asks the terminal for
+# its background when it starts and draws for it (seen 2026-12-09: a session started from
+# a light Terminal window had bands, one started detached had rules).
+_COPILOT_EDGE = re.compile(r"^[\s╻╹]*[─▄▀]{10,}\s*$")
 
 
 def _copilot_model_menu(lines: list[str]) -> dict | None:
@@ -295,16 +300,17 @@ def _copilot_model_menu(lines: list[str]) -> dict | None:
     lines = [ln.rstrip().rstrip("┃").rstrip() for ln in lines]
     while lines and not lines[-1].strip():
         lines.pop()
-    footer = "\n".join(lines[-3:])
-    if "routing profile" not in footer or "enter to select" not in footer:
+    footer = next((i for i in range(len(lines) - 1, max(-1, len(lines) - 5), -1) if "to navigate" in lines[i]), None)
+    legend = "\n".join(lines[footer:]) if footer is not None else ""
+    if "routing profile" not in legend or "enter to select" not in legend:
         return None
-    search = next((i for i in range(len(lines) - 1, max(-1, len(lines) - 8), -1)
-                   if lines[i].lstrip().startswith("❯") and i > 0 and _RULE.match(lines[i - 1])), None)
-    if search is None:
+    # Above the legend: the search field between its two edges, whatever is typed in it.
+    field = [i for i in range(footer - 1, max(-1, footer - 6), -1) if lines[i].strip()][:3]
+    if len(field) < 3 or not _COPILOT_EDGE.match(lines[field[0]]) or not _COPILOT_EDGE.match(lines[field[2]]):
         return None
     options: list[str] = []
     cursor = None
-    for ln in lines[max(0, search - 40):search - 1]:
+    for ln in lines[max(0, field[2] - 40):field[2]]:
         if _RULE.match(ln):
             options, cursor = [], None  # what is above a rule is the picker's explanation
             continue
@@ -854,11 +860,11 @@ def _other_agent_idle(pane: str, agent: str) -> bool:
         return (any("[unified]" in ln for ln in tail) and "Ctrl+c:cancel" not in pane
                 and any(re.match(r"^│\s*❯", ln) for ln in tail))
     if agent == "copilot":
-        # The input row sits between two rules above the footer, also while a turn runs;
-        # the footer then reads "Working ... ctrl+c interrupt". A dialog replaces the row.
-        # A picker's search field looks like the input row; its footer ends "esc to cancel".
-        return (bool(tail) and "ctrl+c interrupt" not in tail[-1] and "esc to cancel" not in tail[-1]
-                and any(ln.startswith("❯") for ln in tail[-3:-1]))
+        # The input field sits between its two edges above the footer, also while a turn
+        # runs; the footer then reads "Working ... ctrl+c interrupt". A dialog replaces the
+        # field. A picker's search field looks like it; its footer ends "esc to cancel".
+        return (len(tail) >= 4 and "ctrl+c interrupt" not in tail[-1] and "esc to cancel" not in tail[-1]
+                and bool(_COPILOT_EDGE.match(tail[-2])) and any(_COPILOT_EDGE.match(ln) for ln in tail[-8:-2]))
     return False
 
 

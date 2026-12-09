@@ -323,3 +323,38 @@ def test_the_model_picker_becomes_a_card_of_the_models_that_can_be_chosen():
 def test_a_plan_with_one_model_still_gets_its_card():
     only = "\n".join(ln for ln in MODEL_PICKER.split("\n") if "Discovered" not in ln and "self-hosted" not in ln)
     assert detect.detect_agent_menu(only, "copilot")["options"] == ["Copilot Fusion ✓ · Standard"]
+
+
+# On a light terminal Copilot shades its input field: a band above and below, no "❯".
+BAND_TOP = "╻" + "▄" * 100
+BAND_BOTTOM = "╹" + "▀" * 100
+LIGHT_IDLE = f"""
+ ● Model changed to: GitHub Copilot • Copilot Fusion for this session
+
+ ~/site [⎇ main]
+{BAND_TOP}
+┃
+{BAND_BOTTOM}
+ ← open sidebar · Interactive · Manual Approval · / commands · ? help · tab next tab
+"""
+
+
+def test_a_light_terminal_draws_the_input_field_as_a_band():
+    assert detect.detect_idle_prompt(LIGHT_IDLE, "copilot") is True
+    typed = LIGHT_IDLE.replace("\n┃\n", "\n┃ hello there\n")
+    assert detect.detect_idle_prompt(typed, "copilot") is True
+    working = LIGHT_IDLE.replace(" ← open sidebar · Interactive", " ◉ Working ctrl+c interrupt · Interactive")
+    assert detect.detect_idle_prompt(working, "copilot") is False
+    assert detect.interrupt_key(working, "copilot") == "C-c"
+
+
+def test_the_model_picker_on_a_light_terminal():
+    rule = " " + "─" * 118
+    light = (MODEL_PICKER.replace(rule + "\n ❯  Search models…\n" + rule,
+                                  " " + "▄" * 118 + "\n  ❯  Search models…\n " + "▀" * 118))
+    assert light != MODEL_PICKER
+    card = detect.detect_agent_menu(light, "copilot")
+    assert card["options"] == detect.detect_agent_menu(MODEL_PICKER, "copilot")["options"]
+    assert detect.detect_idle_prompt(light, "copilot") is False
+    # Text in the search field does not hide the list.
+    assert detect.detect_agent_menu(light.replace("Search models…", "qwen"), "copilot")["cursor"] == 0
