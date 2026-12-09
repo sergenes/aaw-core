@@ -56,7 +56,7 @@ def test_gemini_counts_the_users_messages_in_its_compact_json(home):
 def test_scoot_reports_its_own_sessions_and_tokens(home):
     state = home / ".local" / "state" / "scoot" / "sessions"
     state.mkdir(parents=True)
-    session = {"version": 1, "id": "a", "root": "/w/proj", "created": time.time(), "updated": time.time(),
+    session = {"version": 1, "id": "a", "root": str(Path("/w/proj")), "created": time.time(), "updated": time.time(),
                "model": "ollama/qwen2.5:latest", "usage_by_model": {"ollama/qwen2.5:latest":
                                                                     {"prompt": 2369, "completion": 3, "calls": 1}},
                "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]}

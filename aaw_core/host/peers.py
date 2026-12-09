@@ -134,7 +134,7 @@ def _own_dir(path: Path) -> bool:
     except OSError:
         return False
     import stat
-    return stat.S_ISDIR(st.st_mode) and compat.owned_by_me(st) and not st.st_mode & 0o022
+    return stat.S_ISDIR(st.st_mode) and compat.owned_by_me(st) and not compat.others_can_write(st)
 
 
 def _stale_before() -> float:

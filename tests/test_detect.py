@@ -6,6 +6,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from aaw_core.host import detect
 
 PERM_PANE = """\
@@ -401,10 +403,19 @@ def test_dialog_is_open():
     assert not detect.dialog_is_open("output\n────\n❯ \n", "claude")
 
 
+def _claude_folder(project) -> str:
+    """The name Claude Code gives a folder's history: the separators, "_", "." and, on
+    Windows, the drive's ":" each become "-"."""
+    name = str(project)
+    for ch in "/\\:_.$":
+        name = name.replace(ch, "-")
+    return name
+
+
 def test_has_claude_history_encodes_the_path_like_claude(tmp_path, monkeypatch):
     monkeypatch.setattr("aaw_core.host.detect.Path.home", lambda: tmp_path)
     project = tmp_path / "ai_projects" / "x.y"
-    hist = tmp_path / ".claude" / "projects" / f"-{str(project)[1:].replace('/', '-').replace('_', '-').replace('.', '-')}"
+    hist = tmp_path / ".claude" / "projects" / _claude_folder(project)
     assert not detect.has_claude_history(project)
     hist.mkdir(parents=True)
     assert not detect.has_claude_history(project)  # a folder with no transcript does not count
@@ -451,7 +462,7 @@ def test_resumes_conversation_matches_agent_command(tmp_path, monkeypatch):
     project.mkdir()
     assert not tmux.resumes_conversation("claude", project)
     assert tmux.agent_command("claude", project) == "claude"
-    hist = tmp_path / ".claude" / "projects" / f"-{str(project)[1:].replace('/', '-').replace('_', '-').replace('.', '-')}"
+    hist = tmp_path / ".claude" / "projects" / _claude_folder(project)
     hist.mkdir(parents=True)
     (hist / "s.jsonl").write_text("{}", encoding="utf-8")
     assert tmux.resumes_conversation("claude", project)
@@ -461,6 +472,7 @@ def test_resumes_conversation_matches_agent_command(tmp_path, monkeypatch):
     assert not tmux.resumes_conversation("claude", None)
 
 
+@pytest.mark.unix_only
 def test_create_session_pause_holds_in_zsh_not_just_bash(tmp_path, monkeypatch):
     """A crashing agent must leave its error on screen. `read -p` is a bash-ism that in zsh
     returns at once, so the pane would exit and the crash vanish (seen live: a broken codex

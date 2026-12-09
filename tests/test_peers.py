@@ -3,6 +3,7 @@ with its one approval card, and the answer on its way back (host/peers.py, 0.1.2
 from __future__ import annotations
 
 import json
+import os
 import time
 
 import pytest
@@ -482,6 +483,8 @@ def test_the_outbox_takes_nothing_it_should_not(settings, box, tmp_path):
     (out / "d.json").write_text(json.dumps(["tell"]), encoding="utf-8")
     (out / "e.json").symlink_to(tmp_path / "config.json")
     assert peers.collect_outbox(settings, "bridge") == 0 and box == []
+    if os.name == "nt":
+        return  # no permission bits there: the temp folder is the user's own
     out.chmod(0o777)  # a folder others can write is not read at all
     (out / "f.json").write_text(json.dumps(TELL), encoding="utf-8")
     assert peers.collect_outbox(settings, "bridge") == 0 and box == []

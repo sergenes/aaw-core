@@ -31,6 +31,8 @@ dependencies = [
   # Windows has no tmux: aaw-term (aaw_core/host/winterm) renders each agent's ConPTY.
   "pyte>=0.8.2; sys_platform == 'win32'",
   "pywinpty>=2.0.14; sys_platform == 'win32'",
+  "psutil>=6; sys_platform == 'win32'",  # the process list: Windows has no ps
+  "tzdata; sys_platform == 'win32'",  # Windows ships no time zone database
 ]
 
 [project.optional-dependencies]

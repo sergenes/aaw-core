@@ -56,7 +56,7 @@ def test_render_feed_wraps_and_labels(monkeypatch):
     assert "\033[36m" in colored
 
 
-def test_qr_payload_creates_identity_and_key(tmp_path):
+def test_qr_payload_creates_identity_and_key(tmp_path, assert_mode):
     settings = Settings(state_dir=tmp_path, relay_url="wss://relay.example/v1/ws", computer_name="box",
                         keep_awake=False)
     payload = json.loads(cli.qr_payload(settings, "phone-token"))
@@ -64,7 +64,7 @@ def test_qr_payload_creates_identity_and_key(tmp_path):
     assert payload == {"v": 1, "computer_id": ident.computer_id, "name": "box",
                        "relay_url": "wss://relay.example/v1/ws", "key": settings.session_key_file.read_text(encoding="utf-8").strip(),
                        "token": "phone-token"}
-    assert oct(settings.session_key_file.stat().st_mode & 0o777) == "0o600"
+    assert_mode(settings.session_key_file, 0o600)
 
 
 def test_deep_link_round_trips_the_qr_payload(tmp_path):
@@ -198,6 +198,7 @@ def test_link_json_prints_only_the_payload(tmp_path, monkeypatch, capsys):
     assert len(out) == 1 and json.loads(out[0])["token"] == "tok"
 
 
+@pytest.mark.unix_only
 def test_root_is_refused_with_what_to_do(monkeypatch, capsys):
     monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
     ran = []
@@ -218,6 +219,7 @@ def test_root_is_refused_with_what_to_do(monkeypatch, capsys):
     assert not cli._refused_as_root(["start", "proj"])
 
 
+@pytest.mark.unix_only
 def test_without_tmux_the_cli_says_so_instead_of_a_traceback(tmp_path, monkeypatch, capsys):
     """Seen 2026-11-14 in a pip-only install in a clean container: `aaw status` ended in
     FileNotFoundError: 'tmux'. The installer checks for tmux; the CLI did not."""
@@ -239,6 +241,7 @@ def test_a_missing_file_that_is_not_tmux_is_not_swallowed(tmp_path, monkeypatch)
         cli.main(["status"])
 
 
+@pytest.mark.unix_only
 @pytest.mark.parametrize("shell", ["bash", "zsh"])
 def test_a_wrapper_without_its_helper_reaches_the_real_binary(shell, tmp_path):
     """Claude Code's Bash tool copies the shell's functions into its own shell and leaves
@@ -263,6 +266,7 @@ def test_a_wrapper_without_its_helper_reaches_the_real_binary(shell, tmp_path):
     assert "_aaw_run" not in r.stderr
 
 
+@pytest.mark.unix_only
 @pytest.mark.parametrize("shell", ["bash", "zsh"])
 def test_agent_is_bridged_as_the_program_it_really_is(shell, tmp_path):
     """2026-12-06: a session started as `agent` was not bridged. Grok Build owns `agent`
@@ -416,6 +420,7 @@ def test_auto_approve_reads_and_sets_the_session_field(tmp_path, monkeypatch, ca
     assert capsys.readouterr().out.strip().endswith("off")
 
 
+@pytest.mark.unix_only
 @pytest.mark.parametrize("shell", ["bash", "zsh"])
 def test_a_call_with_arguments_reaches_the_agent_with_them(shell, tmp_path):
     """Review, 2026-12-06: `claude --model opus` was bridged, and `aaw start` dropped the

@@ -26,6 +26,7 @@ def settings(tmp_path):
 
 def _home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # the home folder on Windows
     for name in ("GROK_SESSION_ID", "GROK_WORKSPACE_ROOT", "GROK_HOOK_EVENT"):
         monkeypatch.delenv(name, raising=False)
     return tmp_path

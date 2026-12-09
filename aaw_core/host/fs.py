@@ -363,9 +363,10 @@ def save_attachment_part(upload_id: str, part: int, total: int, chunk_b64: str, 
         os.makedirs(staging, mode=0o700, exist_ok=True)
         if os.path.exists(meta_path):
             with open(meta_path, encoding="utf-8") as f:
-                if f.read().strip() != meta:
-                    shutil.rmtree(staging, ignore_errors=True)
-                    return _part_err(ERR_DENIED)
+                was = f.read().strip()
+            if was != meta:  # outside the with: Windows does not delete a file that is open
+                shutil.rmtree(staging, ignore_errors=True)
+                return _part_err(ERR_DENIED)
         else:
             with open(meta_path, "w", encoding="utf-8") as f:
                 f.write(meta)
