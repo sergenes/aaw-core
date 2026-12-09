@@ -127,6 +127,19 @@ def test_an_app_session_is_a_live_session_without_tmux(settings, monkeypatch):
     assert not sessions.session_alive("site")
 
 
+def test_the_record_of_another_agent_does_not_make_an_app_session(settings, tmp_path, monkeypatch):
+    """A folder that ran Claude Code with no terminal, then another agent with no kind named."""
+    appsessions.write(settings, "lab", agent="claude", path=str(tmp_path), stopped=True)
+    assert sessions.was_app_session(settings, "lab", "claude")
+    assert not sessions.was_app_session(settings, "lab", "codex")
+    assert not sessions.was_app_session(settings, "other", "claude")
+    # It goes on as a terminal session (which fails here on the host being off, not on the kind).
+    monkeypatch.setattr(sessions.shutil, "which", lambda name: "/usr/bin/" + name)
+    with pytest.raises(sessions.SessionError, match="the host is off"):
+        sessions.start_session(settings, tmp_path, "lab", "codex")
+    assert appsessions.read(settings, "lab") is None  # a terminal session from here on
+
+
 def test_only_claude_runs_as_an_app_session(settings, tmp_path):
     settings.enabled_flag.write_text("1", encoding="utf-8")
     with pytest.raises(sessions.SessionError, match="app session runs claude"):

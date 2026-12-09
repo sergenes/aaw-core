@@ -389,6 +389,15 @@ def start_app_session(settings: Settings, project_dir: Path, project: str, agent
     return out
 
 
+def was_app_session(settings: Settings, project: str, agent: str) -> bool:
+    """True when this id last ran as an app session of this agent: it then starts as one
+    again. The record of another agent says nothing about this one (seen 2026-12-09: a
+    folder that had run Claude Code with no terminal refused Copilot and every other agent
+    with "an app session runs claude for now", though nobody had asked for an app session)."""
+    record = appsessions.read(settings, project)
+    return record is not None and (record.get("agent") or agent) == agent
+
+
 def start_session(settings: Settings, project_dir: Path, project: str, agent: str, *,
                   model: str | None = None, app: bool | None = None) -> list[str]:
     """Bring up one session: keep-awake, the tmux session (left alone if it already
@@ -402,7 +411,7 @@ def start_session(settings: Settings, project_dir: Path, project: str, agent: st
                            "  The folder was moved or deleted, or is not mounted.")
     if agent not in AGENTS:
         raise SessionError(f"agent must be one of {', '.join(AGENTS)}")
-    if app or (app is None and appsessions.read(settings, project) is not None):
+    if app or (app is None and was_app_session(settings, project, agent)):
         # A session that ran as an app session starts as one again, in its conversation.
         return start_app_session(settings, project_dir, project, agent)
     if appsessions.exists(settings, project):
