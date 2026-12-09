@@ -67,7 +67,7 @@ def _transport(settings: Settings, project: str, *, wait: float = 10.0) -> Relay
         die(NO_KEY_MESSAGE.format(path=settings.session_key_file))
     t = RelayTransport(relay_url=settings.relay_url, token=ident.token, computer_id=ident.computer_id,
                        project_id=project, sessions_dir=settings.sessions_dir,
-                       computer_name=ident.computer_name, enc_key=read_key(settings)).start()
+                       computer_name=ident.computer_name, enc_key=read_key(settings), level=settings.protocol).start()
     if not t.wait_connected(wait):
         t.stop(flush_timeout=0)
         die(f"could not reach the relay at {settings.relay_url}")
@@ -106,9 +106,11 @@ def _known(settings: Settings):
 def qr_payload(settings: Settings, phone_token: str) -> str:
     ident = load_or_create_identity(settings)
     key = load_or_create_key(settings.session_key_file)
-    return json.dumps({"v": QR_VERSION, "computer_id": ident.computer_id, "name": ident.computer_name,
-                       "relay_url": settings.relay_url, "key": key, "token": phone_token},
-                      sort_keys=True, separators=(",", ":"))
+    payload = {"v": QR_VERSION, "computer_id": ident.computer_id, "name": ident.computer_name,
+               "relay_url": settings.relay_url, "key": key, "token": phone_token}
+    if settings.protocol == 2:
+        payload["sec"] = 2  # a phone that pairs here never speaks protocol 1 to this computer
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
 def deep_link(payload: str) -> str:
@@ -355,12 +357,23 @@ def status_snapshot(settings: Settings) -> dict:
     }
 
 
+def _sealed_since(settings: Settings) -> int | None:
+    try:
+        return int(settings.sealed_since_file.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
 def cmd_status(a, settings: Settings) -> None:
     if a.json:
         snap = status_snapshot(settings)
         # A newer aaw-core on PyPI (0.1.27): {installed, latest, command}, else null. Never
         # set for the engine inside the Mac app, which the app updates.
         snap["update"] = sessions.engine_update(settings)
+        # 2: sealed documents (docs/protocol.2.md); `protocol_since` is when this computer
+        # first ran so (epoch s), for an app that says it once. Null before.
+        snap["protocol"] = settings.protocol
+        snap["protocol_since"] = _sealed_since(settings)
         if a.agents:
             snap["detected_agents"] = hooks_installer.detected_agents()
             scoot = sessions.scoot_status()
@@ -388,6 +401,8 @@ def cmd_status(a, settings: Settings) -> None:
           + (FOCUS_HINT if settings.local_notifications and sys.platform == "darwin" else ""))
     print(f"Linked: {'yes, computer ' + ident.computer_id[:8] + '...' if ident else 'no (aaw link)'}; "
           f"session key: {'yes' if settings.session_key_file.exists() else 'no'}")
+    print("Security: protocol 2, everything sealed end to end (phones need app 2.20 or later)" if settings.protocol == 2
+          else "Security: protocol 1 (\"protocol\": 1 in config.json); remove that line to seal everything")
     engine = sessions.engine_update(settings)
     if engine:
         print(f"Update: aaw-core {engine['latest']} is available (installed: {engine['installed']}). "

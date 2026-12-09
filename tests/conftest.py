@@ -43,3 +43,12 @@ def _one_person_computer(monkeypatch):
     the computer's name gets the account after it only on a shared computer."""
     from aaw_core import config
     monkeypatch.setattr(config, "people_accounts", lambda: ["someone"])
+
+
+@pytest.fixture(autouse=True)
+def _protocol_1_unless_asked(monkeypatch):
+    """The tests that read the settings from the environment speak protocol 1 with their
+    test phone, the protocol of every released phone before 2.20, which must keep working
+    for a computer that sets `"protocol": 1`. The protocol 2 tests (test_level2.py,
+    test_sealed.py) build their settings and transports at level 2 themselves."""
+    monkeypatch.setenv("AAW_PROTOCOL", "1")

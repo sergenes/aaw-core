@@ -297,8 +297,9 @@ def run_app_session(settings: Settings, project_dir: Path, agent: str, project_i
             except Exception as e:  # noqa: BLE001
                 log(f"heartbeat failed: {e}", err=True)
 
-        if transport.delete_requested.is_set():
-            # The phone removed this session and the relay wiped its rows: end the agent and
+        if transport.delete_requested.is_set() or settings.delete_marker(project_id).exists():
+            # The phone removed this session (level 1: the relay's frame; level 2: the
+            # supervisor's marker, after the owner's sealed request): end the agent and
             # leave quietly. Writing a status now would recreate what the user deleted.
             log("session deleted from the phone; ending the agent and exiting")
             session.agent_proc.end()

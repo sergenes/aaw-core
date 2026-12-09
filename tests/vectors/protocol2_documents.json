@@ -1,0 +1,63 @@
+{
+ "note": "Protocol 2 documents as the engine seals them (aaw_core/transport/level2.py), for the phones' tests.",
+ "root_key_b64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+ "computer_id": "0123456789abcdef0123456789abcdef",
+ "project_id": "my-app",
+ "event": {
+  "id": "e1",
+  "type": "question",
+  "ts": 1765200000123,
+  "payload": {
+   "sealed": "s2.nzjG95T4lhpSv5TDqxJsjWYQLZX8wJrWBVfjz_YX6_W-2G1IAIx_C_cZSoQn5Z4ok7uRg1zY5-KWqWo_bvkjQupNn9ty0Z4424kboZXC7eInM2tZ3AT1ks-Dfqlfyvi02Gp6cOQHXc87cnXNu03IGyexkyOMEvVt_cbJqoL_4sWX5kfoatJxWuDoRu7kgaxp2JykhW_1EfMMaQtIUFyJ8jfO-JF0ArOdthWczJRMe9CPjER8hPd1RvRODlk7EDSAS4IMaPRPKR3-W0piy2RWDkNJsr9fzZQ",
+   "kind": "permission",
+   "agent": "claude",
+   "push_s": "s2.1WfkFHQ-jl0SUqJs809MydJ-H4F-u5Qc6f7i9_cnAY7-4WPnXJiTxQsZAajKAl0soTe3sv6LM1T1l2zr"
+  }
+ },
+ "event_payload": {
+  "question": "Allow: npm run build?",
+  "context": "in /Users/me/code",
+  "options": [
+   "Yes",
+   "No"
+  ],
+  "kind": "permission",
+  "agent": "claude",
+  "timeout_at": 1765200600
+ },
+ "project_fields": {
+  "status": "waiting",
+  "agent": "claude",
+  "project_path_s": "s2.t8ShjhZXfosTdwCEK3fwEQx39diQbRbrz74hbDmJqG0JyW3z7e-jN5DRbfnqt6MxeqoPUEfRR-ob9eK6LLR6JQU5dqGDDGIKaVwOig",
+  "last_event_summary_s": "s2.hnverWmU1k_uH1kFIKruVMTtRcVaAwPdM4Ry2HgUvn8boXJr9e0r912656lkI8rENVpgHa3FG2DBtcmmNeA7wZ9ippL8n2ptVYWP_A",
+  "auto_approve_s": "s2.p89BH08nvSc2R361g2168CPrl2FXaXf5CT5fDTyZVThcLWdp02LmmTlxtHnXZo6unBpqevPuPXq7",
+  "auto_approve": true,
+  "sec_s": "s2.K-Eo6DB3D-caIEutJVN5m3uVPPZUJSJ57ptB5F1teTg57pvfkbMKR5ckm5mdxUz02cy_3Sap"
+ },
+ "computer_fields": {
+  "computer_id": "0123456789abcdef0123456789abcdef",
+  "status": "online",
+  "name_s": "s2.0efZ7v1F2chX1qTzBpqaltPTaVnx1JMaeWhBWX9wDt2vXWwaXoD17Oq_YgSossm7FeWiZjogAPh13ZuDMZs_kWk",
+  "scoot_errors_s": "s2.sWq_wkO7OsIyCyzd8PVpuNnswqQCgWdK7CXh3I00FVgjCZ5MmtxHQYAt4vcYm9wGsfkez5UTrmeq1IdVNCI1ZWmCPPnLFgC80c5jTM6DsIomr5Y",
+  "sec_s": "s2.seSiQ2HXiGtDOxB8jUOnLwPr81MOilAv6X9amoPUQRo2zPgK8SugjQRqAPX7DCCLG8gK2X1v"
+ },
+ "own_command": {
+  "id": "c7",
+  "type": "command",
+  "ts": 1765200000500,
+  "consumed": false,
+  "deliver_at": 1765203600000,
+  "status": "scheduled",
+  "payload": {
+   "sealed": "s2.G5s_y-hRElLinf8Iq6qrUZmLJRAs8jm-QvydrybAxiOoy9paEGCS_KcSz5yU8S90txWgC8mwan1iAWuqpVrenq-kakKEroPsEqtGrLbMayxja5YUK4hTi7JG-NRi85PAIrpeVLQPhvDhYzmq-YS2aMyOc_7gaOZ8bF5GvRhqUXkn"
+  }
+ },
+ "response": {
+  "sealed": "s2.yNfudsBzBPj2wpbutDROrklonlO4nvmggOMYdnSzCHXDNwECDDePzEwZ6zkL5YdNLXxcG3pUkMQAtn__uZ3ozLOmQ4OKSikLTokpT17KFvpEnkeNX45GHp7MwQKKv_YcdZwE7SFztmO4yG-d8LwBHvcfAcnwDe5uX_YoBj0XGEp3oHrodBfh-V_-URA1egUskglNxumV"
+ },
+ "response_rid": "r1",
+ "guest_response": {
+  "sealed": "s2.jo74cxoOMPchCt3fsGavRnQRyBeW2z9gQxAQhOXK4xeZCpMnFum3y68WxM4J2CMQklpSJOB1TXQ30LMLpJiY-g0Njyu1K5nTs_j7Rdh3mH4wW9CTt2RE-XHHM4JBW6PbV0bMg2_wqxMn1Zs2"
+ },
+ "guest_response_rid": "r2"
+}

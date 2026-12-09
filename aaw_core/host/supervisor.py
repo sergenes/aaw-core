@@ -43,7 +43,12 @@ STUCK_COMMAND_AGE = 90
 SLOW_DUTY_S = 2.0  # a watchdog duty slower than this is logged, so a slow relay or tmux shows up
 # Requests that start or stop a daemon share the session lock with the watchdog's duties;
 # the file requests do not touch sessions and are answered at once, whatever the duties do.
-SESSION_REQUESTS = frozenset({"start_session", "stop_session", "new_session"})
+SEALED_NOTICE = ("This computer now seals everything it exchanges with your phones (protocol 2): the relay "
+                 "can carry it and cannot read it, change it or act on it. Your phones stay linked. They need "
+                 "Agents At Work 2.20 or later; an older app shows nothing new until it is updated. Messages "
+                 "from before this update stay on this computer (`aaw feed`) and are not shown on the phones.")
+SESSION_REQUESTS = frozenset({"start_session", "stop_session", "new_session", "share_add", "share_remove",
+                              "delete_session"})
 # A guest of a shared session asks under these kinds (the relay renames its request and
 # adds `scope`, the session): the files are fenced to that session's folder.
 GUEST_PREFIX = "guest_"
@@ -113,6 +118,7 @@ class Supervisor:
                     relay_url=self.settings.relay_url, token=ident.token, computer_id=ident.computer_id,
                     project_id=SUPERVISOR_PROJECT, sessions_dir=self.settings.sessions_dir,
                     computer_name=ident.computer_name, enc_key=self.enc_key, serves_requests=True,
+                    level=self.settings.protocol,
                 ).start()
                 return True
             if time.time() - warned > 60:
@@ -124,6 +130,8 @@ class Supervisor:
     def decrypt(self, value) -> str:
         """Plaintext, or "" when the value is encrypted and cannot be read here (no key, or a
         re-paired key). Ciphertext is never returned as if it were a path."""
+        if self.settings.protocol == 2:
+            return value if isinstance(value, str) else ""  # the request was opened whole
         if isinstance(value, str) and encryption.is_encrypted(value):
             if not self.enc_key:
                 return ""
@@ -134,11 +142,32 @@ class Supervisor:
         return value or ""
 
     def encrypt(self, value: str | None) -> str | None:
-        if not value:
-            return value
+        if not value or self.settings.protocol == 2:
+            return value  # at level 2 the response is sealed whole
         return encryption.encrypt(value, self.enc_key) if self.enc_key else value
 
     # ── duties ────────────────────────────────────────────────────────────────
+
+    def enter_protocol_2(self) -> None:
+        """At level 2: seal the documents an earlier engine wrote, and the first time, say
+        what changed. Phones stay linked (the key is the same); only the app must be 2.20."""
+        if self.settings.protocol != 2:
+            return
+        try:
+            moved = self.transport.reseal_projects()
+            if moved:
+                self.log(f"protocol 2: sealed the documents of {moved} sessions")
+        except Exception as e:  # noqa: BLE001 - the next start tries again
+            self.log(f"protocol 2: could not seal the older documents yet: {e}")
+        try:  # a document the relay lost, or one made anew, has no slips for its guests
+            for pid in self.transport.sessions_with_guests():
+                self.transport.publish_guest_keys(pid)
+        except Exception as e:  # noqa: BLE001
+            self.log(f"protocol 2: could not write the guests' keys: {e}")
+        marker = self.settings.sealed_since_file
+        if not marker.exists():
+            marker.write_text(str(int(time.time())))
+            self.log(SEALED_NOTICE)
 
     def heartbeat(self) -> None:
         try:
@@ -350,6 +379,9 @@ class Supervisor:
             "start_session": self.req_start_session, "stop_session": self.req_stop_session,
             "new_session": self.req_new_session, "fs_browse": self.req_fs_browse, "fs_fetch": self.req_fs_fetch,
             "fs_attach": self.req_fs_attach, "start_ollama": self.req_start_ollama,
+            "set_auto_approve": self.req_set_auto_approve,
+            "share_add": self.req_share_add, "share_remove": self.req_share_remove,
+            "delete_session": self.req_delete_session,
         }.get(kind)
         if handler is None:
             return {"error": "unknown_request"}
@@ -374,6 +406,8 @@ class Supervisor:
         session's folder and nothing above or beside it (a link that leaves it is outside
         too, the fence compares real paths). An attachment is written where every phone's
         goes; the guest already holds the session it is for."""
+        if kind == "set_auto_approve":  # a guest's switch is its own session's, whatever it names
+            return self.handle_request(kind, {**(payload or {}), "project_id": scope})
         if kind not in GUEST_FILE_REQUESTS:
             return {"error": "unknown_request"}
         if kind == "fs_attach":
@@ -418,6 +452,81 @@ class Supervisor:
         self.transport.set_project_fields(pid, {"status": "stopped", "last_event_ts": int(time.time()),
                                                 "pending_question_id": ""})
         return {"result": "stopped", "session_id": pid}
+
+    def req_set_auto_approve(self, payload: dict) -> dict:
+        """The phone's auto-approve switch at level 2 (at level 1 it writes the field of
+        the document itself). The computer keeps the value and says so on the document."""
+        pid, value = payload.get("project_id"), payload.get("value")
+        if self.settings.protocol != 2:
+            return {"error": "unknown_request"}
+        if not safe_id(pid) or not isinstance(value, bool):
+            return {"result": "error"}
+        if pid not in self.cache:
+            self.refresh_cache()
+        if pid not in self.cache:
+            return {"result": "not_found"}
+        self.transport.set_project_fields(pid, {"auto_approve": value})
+        return {"result": "ok", "auto_approve": value}
+
+    def req_delete_session(self, payload: dict) -> dict:
+        """The phone's "delete session" at level 2, where the relay's `project_delete` frame
+        is nobody's order: end the session if it runs, forget it here, and have the relay
+        drop its rows. An owner's request only (it is sealed with the computer's key)."""
+        pid = payload.get("project_id")
+        if self.settings.protocol != 2 or self.transport is None:
+            return {"error": "unknown_request"}
+        if not safe_id(pid):
+            return {"result": "error"}
+        if pid not in self.cache:
+            self.refresh_cache()
+        if pid not in self.cache and not sessions.session_alive(pid):
+            return {"result": "not_found"}
+        # The session's daemon ends it the way it always has for a deletion: without writing
+        # a last status, which would put the document back. It learns from this marker.
+        marker = self.settings.delete_marker(pid)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+        try:
+            for line in sessions.stop_daemon(self.settings, pid):
+                self.log(line)
+            if sessions.session_alive(pid):  # no daemon was there to end it
+                for line in sessions.stop_session(self.settings, pid):
+                    self.log(line)
+            self.transport.forget_project(pid)
+        finally:
+            marker.unlink(missing_ok=True)
+        self.cache.pop(pid, None)
+        self.log(f"session {pid} deleted on the owner's request")
+        return {"result": "deleted", "session_id": pid}
+
+    def req_share_add(self, payload: dict) -> dict:
+        """The owner's phone invited a guest to a session (level 2): the guest's slip, with
+        the session's keys, is written from now on. Never a guest's to ask: it is sealed
+        with the computer's key, which a guest does not hold, and has no guest form."""
+        label = payload.get("label") if isinstance(payload.get("label"), str) else ""
+        add = (lambda pid, gid: self.transport.guest_add(pid, gid, label)) if self.transport else None
+        return self._guest_change(payload, add)
+
+    def req_share_remove(self, payload: dict) -> dict:
+        """The owner's phone removed a guest: the session moves to a key that guest never
+        gets (`RelayTransport.guest_remove`)."""
+        return self._guest_change(payload, self.transport.guest_remove if self.transport else None)
+
+    def _guest_change(self, payload: dict, change) -> dict:
+        pid, guest_id = payload.get("project_id"), payload.get("guest_id")
+        if self.settings.protocol != 2 or change is None:
+            return {"error": "unknown_request"}
+        if not safe_id(pid) or not isinstance(guest_id, str):
+            return {"result": "error"}
+        if pid not in self.cache:
+            self.refresh_cache()
+        if pid not in self.cache:
+            return {"result": "not_found"}
+        epoch = change(pid, guest_id)
+        if epoch is None:
+            return {"result": "error"}
+        self.log(f"session {pid}: guests changed, its key is of epoch {epoch}")
+        return {"result": "ok", "epoch": epoch}
 
     def req_start_ollama(self, payload: dict) -> dict:
         """The phone's "Start Ollama" next to a scoot whose Ollama models are missing
@@ -623,6 +732,7 @@ class Supervisor:
             self.log("relay not reachable yet; continuing, the transport reconnects on its own")
         self.log(f"computer {self.computer_name} ({self.transport.computer_id[:8]}...)")
         self.heartbeat()
+        self.enter_protocol_2()
         self.refresh_cache()
         self.restart_all_daemons()
 

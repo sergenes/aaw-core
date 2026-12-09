@@ -109,7 +109,7 @@ def build_transport(settings: Settings, project_id: str) -> RelayTransport | Non
     # only last_seen and status.
     return RelayTransport(relay_url=settings.relay_url, token=ident.token, computer_id=ident.computer_id,
                           project_id=project_id, sessions_dir=settings.sessions_dir,
-                          computer_name=ident.computer_name, enc_key=read_key(settings),
+                          computer_name=ident.computer_name, enc_key=read_key(settings), level=settings.protocol,
                           announces_name=False).start()
 
 
@@ -849,10 +849,11 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
             except Exception as e:  # noqa: BLE001
                 log(f"subagent reconcile failed: {e}", err=True)
 
-        if transport.delete_requested.is_set():
-            # The phone removed this session and the relay wiped its rows. Stop the real
-            # session and leave quietly: writing any status now would recreate the
-            # document the user just deleted.
+        if transport.delete_requested.is_set() or settings.delete_marker(project_id).exists():
+            # The phone removed this session: at level 1 the relay wiped its rows and said
+            # so, at level 2 the supervisor took the owner's sealed request and left a
+            # marker. Stop the real session and leave quietly: writing any status now would
+            # recreate the document the user just deleted.
             log("session deleted from the phone; killing tmux and exiting")
             tmux.tmux_run(["kill-session", "-t", session], capture_output=True)
             update_subagents(settings, project_id, clear=True)

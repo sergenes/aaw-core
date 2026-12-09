@@ -47,6 +47,14 @@ from aaw_core.transport.base import (
     select_deliverable,
     sender_of,
 )
+from aaw_core.transport.level2 import (
+    OWNER,
+    PLAIN_PROJECT_FIELDS,
+    TRUSTED_PROJECT_FIELDS,
+    Guests,
+    Level2,
+    Trust,
+)
 
 _REQUEST_TIMEOUT = 15.0
 # Questions whose text is kept so the answer's echo can quote it, and how much of it.
@@ -80,7 +88,7 @@ def new_token() -> str:
 class RelayTransport:
     def __init__(self, *, relay_url: str, token: str, computer_id: str, project_id: str,
                  sessions_dir: Path, computer_name: str = "", enc_key: str | None = None,
-                 announces_name: bool = True, serves_requests: bool = False):
+                 announces_name: bool = True, serves_requests: bool = False, level: int = 1):
         self.relay_url = relay_url
         self.token = token
         self.computer_id = computer_id
@@ -96,6 +104,11 @@ class RelayTransport:
         self.serves_requests = serves_requests
         self.project_id = project_id
         self._enc_key = enc_key
+        # Protocol 2 (docs/protocol.2.md): every document is sealed at this edge, and what
+        # the relay hands over is accepted only when it opens. None at level 1.
+        self._l2 = Level2(enc_key, computer_id, sessions_dir) if level == 2 and enc_key else None
+        self._sessions_dir = sessions_dir
+        self._trust = Trust(sessions_dir, project_id) if self._l2 else None
         self._log = LocalLog(sessions_dir, project_id)
         self._mirror_dir = state.mirror_dir(sessions_dir.parent)  # <state dir>/projects, for a local GUI
         self._question_id: str | None = None
@@ -109,6 +122,7 @@ class RelayTransport:
         self._pending: dict[str, Future] = {}  # request id -> reply future
         self.requests: queue.Queue[dict] = queue.Queue()  # phone requests for the supervisor to answer
         # Set when a phone deleted this session (a forwarded project_delete frame).
+        self.last_answer_by = ""  # level 2: who the last answer's proof named ("owner", a guest id, "")
         self.delete_requested = threading.Event()
         self._buffer: list[dict] = []  # outbound frames queued before/without a loop
         self._queue: asyncio.Queue | None = None
@@ -290,8 +304,8 @@ class RelayTransport:
     def _on_frame(self, frame: dict) -> None:
         kind = frame.get("type")
         if kind == "command" and frame.get("project_id") == self.project_id:
-            doc = frame.get("command") or {}
-            if doc.get("id"):
+            doc = self._accept(frame.get("command") or {})
+            if doc is not None and doc.get("id"):
                 with self._lock:
                     if doc.get("consumed"):
                         self._inbox.pop(doc["id"], None)
@@ -301,7 +315,7 @@ class RelayTransport:
             with self._lock:
                 doc = self._inbox.get(frame.get("command_id", ""))
                 if doc is not None:
-                    doc.update(frame.get("fields") or {})
+                    doc.update(self._accept_update(doc, frame.get("fields") or {}))
                     if doc.get("consumed"):
                         self._inbox.pop(doc["id"], None)
         elif kind == "command_delete" and frame.get("project_id") == self.project_id:
@@ -315,9 +329,20 @@ class RelayTransport:
         elif kind == "project_delete" and frame.get("project_id") == self.project_id:
             # The phone removed this session: the relay already wiped its rows and is
             # forwarding the frame. The daemon polls this and stops the session for real.
-            self.delete_requested.set()
+            # At level 2 the frame is nobody's order: anybody at the relay could send it. A
+            # phone asks the computer with a sealed `delete_session`, and the supervisor ends
+            # the session itself.
+            if self._l2 is None:
+                self.delete_requested.set()
         elif kind == "request" and frame.get("req"):
             if self.serves_requests:  # an older relay still sends every request to every socket
+                if self._l2 is not None:
+                    opened = self._l2.open_request(frame)
+                    if opened is None:  # in the clear, replayed, or not of now: answered, not served
+                        self._send({"type": "response", "req": frame.get("req"), "kind": frame.get("kind"),
+                                    "payload": {"error": "sealed_required"}})
+                        return
+                    frame = opened
                 self.requests.put(frame)
         elif kind == "error":
             print(f"[relay] error: {frame.get('message')}", file=sys.stderr, flush=True)
@@ -333,14 +358,68 @@ class RelayTransport:
     # ── field encryption + local log (same names as before) ───────────────────
 
     def encrypt_field(self, value: str) -> str:
+        if self._l2 is not None:
+            return value  # sealed where it leaves: a document field, a response, an event
         return encrypt_field(value, self._enc_key)
+
+    def _accept(self, doc: dict) -> dict | None:
+        """A command as the relay handed it over: itself at level 1; at level 2 the plain
+        document inside its seal, or None when it does not open or was acted on before."""
+        if self._l2 is None:
+            return doc
+        opened = self._l2.open_command(self.project_id, doc)
+        if opened is None:
+            if doc.get("id") and not doc.get("consumed"):
+                print(f"[relay] a command that is not sealed for this session was dropped ({doc.get('id')})",
+                      file=sys.stderr, flush=True)
+            return None
+        if self._trust.was_done(opened["id"]):
+            return None  # the relay sent again what this computer already ran
+        return opened
+
+    def _accept_update(self, doc: dict, fields: dict) -> dict:
+        """The fields of a command_update to merge. At level 2 a new text or time counts
+        only sealed under the same id and not older than what is held."""
+        if self._l2 is None:
+            return fields
+        out = {k: v for k, v in fields.items() if k in ("consumed", "status")}
+        if "payload" in fields:
+            opened = self._l2.open_command(self.project_id, {**doc, "payload": fields["payload"]})
+            if opened is None or opened["ts"] < doc.get("ts", 0):
+                return {}
+            out.update(ts=opened["ts"], payload=opened["payload"], deliver_at=opened.get("deliver_at"),
+                       _by=opened["_by"], _proof=opened["_proof"])
+        return out
 
     def decrypt_field(self, value: str) -> str:
         return decrypt_field(value, self._enc_key)
 
     def sender_of(self, doc: dict, prefix: str = "from") -> dict:
-        """The feed fields for the guest who sent a command (``sender_of`` in base)."""
-        return sender_of(doc or {}, self._enc_key, prefix)
+        """The feed fields for the guest who sent a command (``sender_of`` in base). At
+        level 2 a command says itself who wrote it (`_by`, from its proof), and a guest's
+        name is the one the owner's phone told this computer; the relay's stamp counts only
+        for a command without a proof, which a phone before 2.21 writes."""
+        doc = doc or {}
+        by = doc.get("_by") if self._l2 is not None and prefix == "from" else None
+        if by == OWNER:
+            return {}
+        if by:
+            out = {"from": by}
+            label = Guests(self._sessions_dir, self.project_id).label(by)
+            if label:
+                out["from_label"] = label
+            if isinstance(doc.get("from_platform"), str) and doc["from_platform"]:
+                out["from_platform"] = doc["from_platform"]
+            return out
+        return sender_of(doc, self._enc_key, prefix)
+
+    def answer_was_owners(self) -> bool | None:
+        """Whether the answer last taken was the owner's: at level 1 the relay's word, at
+        level 2 only a proof made with the owner's key. None at level 2 for an answer with
+        no proof at all, which is what a phone before 2.21 sends."""
+        if self._l2 is None:
+            return not self.last_answer_from
+        return True if self.last_answer_by == OWNER else (None if self.last_answer_by == "" else False)
 
     def expect_typed(self, typed: str, payload: dict | None) -> None:
         self._log.expect_typed(typed, payload)
@@ -358,6 +437,16 @@ class RelayTransport:
     def delete_local_log(self) -> None:
         self._log.delete()
 
+    def forget_project(self, project_id: str) -> None:
+        """A session was deleted on the owner's sealed request: its copies here go, and the
+        relay is told to drop its own (its document, feed, prompts and cursors)."""
+        LocalLog(self._sessions_dir, project_id).delete()
+        state.remove_project(self._mirror_dir, project_id)
+        # Its key's epoch, its guests and the ids it has acted on stay: a session started
+        # again in the same folder has the same id, and must not go back to a key a removed
+        # guest holds, nor run a prompt of the old one again.
+        self._send({"type": "project_delete", "project_id": project_id})
+
     def delete_local_mirror(self) -> None:
         """Forget this session's mirror document (shown by the desktop GUI)."""
         state.remove_project(self._mirror_dir, self.project_id)
@@ -371,6 +460,8 @@ class RelayTransport:
         if status:
             fields["status"] = status
         fields.update(extra)
+        if self._l2 is not None:
+            fields = self._l2.seal_computer_fields({**fields, **self._l2.level_field()})
         self._send({"type": "computer", "fields": fields})
 
     def set_project_status(self, status: str, last_event_summary: str = "", pending_question_id=None) -> None:
@@ -388,18 +479,29 @@ class RelayTransport:
         self.update_project(**fields)
 
     def update_project(self, **fields) -> None:
-        self._send({"type": "state", "project_id": self.project_id, "fields": fields})
-        state.merge_project(self._mirror_dir, self.project_id, fields, self.decrypt_field)
+        self.set_project_fields(self.project_id, fields)
 
     def set_project_fields(self, project_id: str, fields: dict) -> None:
         """Merge fields into any project's document (the supervisor's reconcile writes)."""
-        self._send({"type": "state", "project_id": project_id, "fields": fields})
+        wire = fields
+        if self._l2 is not None:
+            trust = self._trust if project_id == self.project_id else Trust(self._sessions_dir, project_id)
+            trust.remember(fields)
+            if "status" in fields or "project_path" in fields:
+                wire = {**fields, **self._l2.level_field()}
+            wire = self._l2.seal_project_fields(project_id, wire)
+        self._send({"type": "state", "project_id": project_id, "fields": wire})
         state.merge_project(self._mirror_dir, project_id, fields, self.decrypt_field)
 
     def get_project(self) -> dict:
-        """The project document as the relay holds it (status, auto_approve, pending_question_id, ...)."""
+        """The project document as the relay holds it (status, auto_approve, pending_question_id, ...).
+        At level 2 the fields this computer acts on come from its own record, not the relay."""
         reply = self._request({"type": "project", "project_id": self.project_id})
         fields = reply.get("fields") or {}
+        if self._l2 is not None:
+            fields = self._l2.open_project(self.project_id, fields)
+            fields = {k: v for k, v in fields.items() if k not in TRUSTED_PROJECT_FIELDS}
+            fields.update(self._trust.fields())
         if fields:
             state.merge_project(self._mirror_dir, self.project_id, fields, self.decrypt_field)
         return fields
@@ -409,6 +511,94 @@ class RelayTransport:
         state.replace_projects(self._mirror_dir, {p: d for p, d in docs.items() if not p.startswith("_")},
                                self.decrypt_field)
 
+    def reseal_projects(self) -> int:
+        """After the move to level 2: the sessions' documents still hold their path and
+        summary as protocol 1 envelopes, which a phone at level 2 does not read. Write
+        them again, sealed, and take over auto-approve as it stood. A document that is
+        sealed already is left alone, so this may run at every start."""
+        if self._l2 is None:
+            return 0
+        docs = (self._request({"type": "projects"}).get("projects") or {})
+        done = 0
+        for pid, doc in docs.items():
+            if pid.startswith("_") or not state.safe_id(pid) or not isinstance(doc, dict) or "sec_s" in doc:
+                continue
+            # An envelope of protocol 1 is not bound to its session, so the relay could have
+            # put another session's path here: this computer's own copy counts where it has one.
+            own = state.read_project(self._mirror_dir, pid)
+            fields: dict = {}
+            for name in state.ENCRYPTED_FIELDS:
+                value = doc.get(name)
+                if isinstance(own.get(name), str) and own[name] and not is_encrypted(own[name]):
+                    fields[name] = own[name]
+                elif isinstance(value, str) and value and f"{name}_s" not in doc:
+                    plain = decrypt_field(value, self._enc_key)
+                    if not is_encrypted(plain):
+                        fields[name] = plain
+            # Auto-approve was a field anybody at the relay could set. It starts off here,
+            # and is switched on again by a sealed request.
+            fields["auto_approve"] = False
+            self.set_project_fields(pid, {**fields, "status": doc.get("status") or "stopped"})
+            done += 1
+        return done
+
+    # ── guests and the session key's epoch (docs/protocol.2.md, section 8) ─────
+
+    def sessions_with_guests(self) -> list[str]:
+        try:
+            names = [p.name.removesuffix(".guests.json") for p in self._sessions_dir.glob("*.guests.json")]
+        except OSError:
+            return []
+        return [pid for pid in names if state.safe_id(pid) and Guests(self._sessions_dir, pid).guests()]
+
+    def publish_guest_keys(self, project_id: str) -> None:
+        """Write `guest_keys` of a session's document: every guest's slip, for the epoch of now."""
+        if self._l2 is None:
+            return
+        slips = self._l2.guest_slips(project_id, Guests(self._sessions_dir, project_id).guests())
+        self._send({"type": "state", "project_id": project_id, "fields": {"guest_keys": slips}})
+
+    def guest_add(self, project_id: str, guest_id: str, label: str = "") -> int | None:
+        """The owner invited a guest: from now it gets a slip. The epoch, or None when the
+        id cannot be a guest (it was removed before, or is not an id)."""
+        guests = Guests(self._sessions_dir, project_id)
+        if self._l2 is None or not guests.add(guest_id, label):
+            return None
+        self.publish_guest_keys(project_id)
+        return guests.epoch()
+
+    def guest_remove(self, project_id: str, guest_id: str) -> int | None:
+        """The owner removed a guest: the session moves to its next key, which that guest
+        never gets. What is still to be read or done is sealed again with it: the
+        document's fields and the prompts that wait, except the removed guest's own,
+        which are withdrawn. The epoch after, or None when the id is not one."""
+        if self._l2 is None:
+            return None
+        guests = Guests(self._sessions_dir, project_id)
+        if guest_id in guests.revoked():
+            return guests.epoch()
+        waiting = [(raw, self._l2.open_command(project_id, raw))
+                   for raw in self._request({"type": "commands", "project_id": project_id}).get("commands") or []]
+        doc = self._l2.open_project(
+            project_id, self._request({"type": "project", "project_id": project_id}).get("fields") or {})
+        epoch = guests.remove(guest_id)
+        if epoch is None:
+            return None
+        for raw, opened in waiting:
+            if raw.get("consumed") or not raw.get("id"):
+                continue
+            if opened is None or guest_id in (opened.get("_by"), raw.get("from")):
+                self._send({"type": "command_delete", "project_id": project_id, "command_id": raw["id"]})
+            else:
+                self._send({"type": "command_update", "project_id": project_id, "command_id": raw["id"],
+                            "fields": {"payload": self._l2.seal_command(project_id, opened)["payload"]}})
+        kept = {k: v for k, v in doc.items() if k not in PLAIN_PROJECT_FIELDS}
+        kept.update({k: v for k, v in Trust(self._sessions_dir, project_id).fields().items()
+                     if k not in PLAIN_PROJECT_FIELDS})
+        self.set_project_fields(project_id, {**kept, **self._l2.level_field()})
+        self.publish_guest_keys(project_id)
+        return epoch
+
     def clear_events(self) -> None:
         """Wipe this project's retained feed on the relay (the user ran /clear in the agent)."""
         self._send({"type": "clear_events", "project_id": self.project_id})
@@ -416,17 +606,25 @@ class RelayTransport:
     def list_projects(self) -> dict[str, dict]:
         """Every project document of this computer, by project id (live and stopped sessions)."""
         reply = self._request({"type": "projects"})
-        return reply.get("projects") or {}
+        docs = reply.get("projects") or {}
+        if self._l2 is not None:
+            docs = {pid: self._l2.open_project(pid, doc) for pid, doc in docs.items() if isinstance(doc, dict)}
+        return docs
 
     def list_commands(self, project_id: str) -> list:
         """The unconsumed command documents of any project on this computer (raw, undecrypted)."""
         reply = self._request({"type": "commands", "project_id": project_id})
-        return reply.get("commands") or []
+        docs = reply.get("commands") or []
+        if self._l2 is not None:
+            docs = [d for d in (self._l2.open_command(project_id, raw) for raw in docs) if d is not None]
+        return docs
 
     # ── phone requests (answered by the supervisor) ───────────────────────────
 
     def respond(self, request: dict, payload: dict) -> None:
         """Answer one frame taken from ``requests``."""
+        if self._l2 is not None and request.get("_seal"):
+            payload = self._l2.seal_response(request, payload)
         self._send({"type": "response", "req": request.get("req"), "kind": request.get("kind"), "payload": payload})
 
     # ── events ────────────────────────────────────────────────────────────────
@@ -449,7 +647,9 @@ class RelayTransport:
             noted = self._log.expected(payload.get("content", ""), via)
             if noted:
                 typed, payload = payload.get("content", ""), noted
-        stored, entry = make_event(event_type, payload, self._enc_key)
+        stored, entry = make_event(event_type, payload, None if self._l2 is not None else self._enc_key)
+        if self._l2 is not None:
+            stored["payload"] = self._l2.seal_event(self.project_id, stored["id"], event_type, stored["ts"], payload)
         if event_type == "question":
             self._remember_question(stored["id"], payload.get("question", ""))
         if echo:
@@ -479,6 +679,11 @@ class RelayTransport:
         reply = self._request({"type": "history", "project_id": self.project_id, "limit": limit or 0})
         out = []
         for doc in reply.get("events", []):
+            if self._l2 is not None:
+                opened = self._l2.open_event(self.project_id, doc)
+                if opened is not None:
+                    out.append(opened)
+                continue
             entry = {"id": doc.get("id"), "type": doc.get("type"), "ts": doc.get("ts", 0)}
             entry.update(doc.get("payload") or {})
             out.append(decrypt_event_entry(entry, self._enc_key))
@@ -528,11 +733,14 @@ class RelayTransport:
                     break
             else:
                 return None
+        if self._trust is not None and not self._trust.claim(doc["id"]):
+            return None  # another process of this session took it
         self._send({"type": "command_update", "project_id": self.project_id, "command_id": doc["id"],
                     "fields": {"consumed": True}})
         self.set_project_status("running", pending_question_id="")
         # Who answered: {} for the owner, the guest's feed fields in a shared session.
         self.last_answer_from = self.sender_of(doc)
+        self.last_answer_by = doc.get("_by", "")
         answer = self.decrypt_field(p["answer_enc"]) if p.get("answer_enc") else p.get("answer", "")
         # The answer's trace in the feed, once the question card is gone. The phone cannot
         # write events on the relay, so the computer does it. It carries its question (0.1.17):
@@ -557,7 +765,9 @@ class RelayTransport:
         process asked it, else as the answering phone quoted it (`question_enc`)."""
         with self._lock:
             question = self._questions.get(question_id, "")
-        if not question and answer_payload.get("question_enc"):
+        if not question and self._l2 is not None:
+            question = answer_payload.get("question") if isinstance(answer_payload.get("question"), str) else ""
+        elif not question and answer_payload.get("question_enc"):
             question = self.decrypt_field(answer_payload["question_enc"]) or ""
             if is_encrypted(question):
                 question = ""  # a quote this key cannot read
@@ -583,6 +793,8 @@ class RelayTransport:
         with self._lock:
             snapshot = [dict(d) for d in self._inbox.values()]
         deliverable, canceled, scheduled, next_at = select_deliverable(snapshot, self._enc_key)
+        if self._trust is not None:
+            deliverable = [d for d in deliverable if not self._trust.was_done(d["id"])]
         for doc in canceled:
             self.mark_command_done(doc["id"], ok=True)
         sched = (scheduled, next_at)
@@ -602,6 +814,8 @@ class RelayTransport:
             return
         with self._lock:
             self._inbox.pop(command_id, None)
+        if self._trust is not None:
+            self._trust.claim(command_id)
         self._send({"type": "command_update", "project_id": self.project_id, "command_id": command_id,
                     "fields": {"consumed": True, "status": "done" if ok else "failed"}})
 
@@ -609,10 +823,11 @@ class RelayTransport:
 
     def write_command(self, args: str, *, deliver_at: int | None = None,
                       status: str | None = None, source: str = "cli") -> str:
-        doc = make_command(args, self._enc_key, deliver_at=deliver_at, status=status, source=source)
+        doc = make_command(args, None if self._l2 is not None else self._enc_key,
+                           deliver_at=deliver_at, status=status, source=source)
         with self._lock:
             self._inbox[doc["id"]] = doc
-        self._send({"type": "command", "project_id": self.project_id, "command": doc})
+        self._send({"type": "command", "project_id": self.project_id, "command": self._wire_command(doc)})
         return doc["id"]
 
     def write_answer(self, question_id: str, answer: str) -> str:
@@ -625,8 +840,12 @@ class RelayTransport:
         else:
             payload["answer"] = answer
         doc = {"id": uuid.uuid4().hex, "type": "answer", "ts": now_ms(), "consumed": False, "payload": payload}
-        self._send({"type": "command", "project_id": self.project_id, "command": doc})
+        self._send({"type": "command", "project_id": self.project_id, "command": self._wire_command(doc)})
         return doc["id"]
+
+    def _wire_command(self, doc: dict) -> dict:
+        """A command of this computer's own tools as it goes to the relay."""
+        return self._l2.seal_command(self.project_id, doc) if self._l2 is not None else doc
 
     def list_scheduled(self) -> list:
         at = now_ms()
@@ -646,11 +865,13 @@ class RelayTransport:
         self._send({"type": "command_delete", "project_id": self.project_id, "command_id": command_id})
 
     def update_command(self, command_id: str, args: str, deliver_at: int) -> None:
-        fresh = make_command(args, self._enc_key, deliver_at=deliver_at)
+        fresh = make_command(args, None if self._l2 is not None else self._enc_key, deliver_at=deliver_at)
         fields = {"deliver_at": int(deliver_at), "ts": fresh["ts"], "payload": fresh["payload"]}
         with self._lock:
             doc = self._inbox.get(command_id)
             if doc is not None:
                 doc.update(fields)
+        if self._l2 is not None:
+            fields = {**fields, "payload": self._wire_command({**fresh, "id": command_id})["payload"]}
         self._send({"type": "command_update", "project_id": self.project_id, "command_id": command_id,
                     "fields": fields})
