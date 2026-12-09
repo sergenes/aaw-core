@@ -6,7 +6,7 @@ Everything runs on your computer except the relay, which sees only ciphertext an
 flowchart LR
   subgraph computer["your computer (aaw-core)"]
     direction TB
-    agent["agent in tmux<br/>(claude, codex, gemini, grok, cursor, scoot)"]
+    agent["agent in tmux<br/>(claude, codex, gemini, grok, cursor, scoot, copilot)"]
     hooks["hooks<br/>(Stop, PreToolUse, Notification, ...)"]
     daemon["daemon, one per session<br/>pane detection, commands, questions"]
     supervisor["supervisor<br/>watchdogs, heartbeat, phone requests"]
@@ -79,7 +79,9 @@ The session's daemon (`aaw_core/appdaemon.py`) starts the agent as a child proce
 - The session exists as a small record, `run/app.<id>.json`, where a terminal session exists as a tmux session. It holds the agent's conversation id, so a start after a stop, and a daemon restarted by the supervisor, continue the same conversation.
 - `/interrupt` ends the turn in progress through the agent's own interrupt request; the session stays usable.
 - A file the phone attaches is saved by the supervisor and named in the prompt by its path, as in a terminal session.
-- An engine restart ends the agent with its daemon. A turn in flight at that moment is lost; the conversation is not.
+- The agent ends with its daemon; the conversation does not, and the next daemon continues it.
+  So an engine update does not replace a daemon whose agent is working: the supervisor leaves a wish in the session's record, and the daemon goes when the turn is over and starts its successor itself.
+  A daemon that has to end in the middle of a turn all the same (a wedged one, `aaw start`), or one that died there, costs that turn; the feed then says that the turn was cut off.
 
 The phone needs nothing new: the feed, the cards and the commands are the same for both kinds of session.
 

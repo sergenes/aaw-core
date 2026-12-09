@@ -1,6 +1,6 @@
 # Agents At Work Core shell integration. Loaded by:  eval "$(aaw shell-init)"
 #
-# Typing claude, codex, gemini, grok, cursor-agent, agent or scoot in a folder starts
+# Typing claude, codex, gemini, grok, cursor-agent, agent, scoot or copilot in a folder starts
 # a bridged session (tmux + daemon) and attaches to it, so the phone follows along.
 # Runs under bash and zsh alike.
 
@@ -60,6 +60,9 @@ gemini() {
 }
 grok() {
     if command -v _aaw_run >/dev/null 2>&1; then _aaw_run grok grok "$@"; else command grok "$@"; fi
+}
+copilot() {
+    if command -v _aaw_run >/dev/null 2>&1; then _aaw_run copilot copilot "$@"; else command copilot "$@"; fi
 }
 # Cursor's CLI is cursor-agent.
 cursor-agent() {

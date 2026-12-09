@@ -192,7 +192,9 @@ class Supervisor:
             return
         self.log(f"start: restarting {len(live)} daemon(s) for live session(s)")
         for s in live:
-            sessions.start_daemon(self.settings, Path(s.path), s.project, self.agent_for(s.project))
+            for line in sessions.refresh_daemon(self.settings, Path(s.path), s.project, self.agent_for(s.project)):
+                if "is working" in line:
+                    self.log(f"start: {line}")
 
     def restart_orphans(self) -> None:
         for s in sessions.list_sessions():
