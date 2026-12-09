@@ -33,7 +33,13 @@ def locked(f: IO) -> Iterator[None]:
         try:
             yield
         finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
+            # What was written under the lock is on disk before the next writer gets it:
+            # without this the buffer was written when the file closed, after the unlock,
+            # and two writers' lines could land in the other order.
+            try:
+                f.flush()
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
         return
     # Windows locks byte ranges, from the current position, and a locked range cannot be
     # read through another handle. So lock one byte far past any real content (a range
