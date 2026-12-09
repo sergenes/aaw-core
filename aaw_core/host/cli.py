@@ -889,8 +889,8 @@ def cmd_shell_integration(a, settings: Settings) -> None:
     rc = hooks_installer.shell_rc()
     if a.state == "on":
         added = hooks_installer.add_shell_integration()
-        print(f"{'added to' if added else 'already in'} {rc}: typing claude, codex, gemini, grok, cursor-agent "
-              "or scoot in a folder starts a bridged session.")
+        print(f"{'added to' if added else 'already in'} {rc}: typing claude, codex, gemini, grok, cursor-agent, "
+              "scoot or copilot in a folder starts a bridged session.")
         if added:
             print(f"Takes effect in new terminals, or now with: source {rc}")
     elif a.state == "off":

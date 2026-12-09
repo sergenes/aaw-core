@@ -6,9 +6,11 @@
   scoot        ~/.config/scoot/hooks.json       merge (flat or nested "hooks")
   Grok CLI     ~/.grok/hooks/aaw-core.json      a file we own
   Cursor CLI   ~/.cursor/hooks.json             merge into "hooks" (flat entries per event)
+  Copilot CLI  ~/.copilot/hooks/aaw-core.json   a file we own
 
 Every hook command is ``"<this python>" -m aaw_core.hooks.<name>``, so the entries
-are recognizable (``-m aaw_core.hooks.``) whatever the install location. Merging
+are recognizable (``-m aaw_core.hooks.``) whatever the install location (Copilot's
+file names the program and its arguments apart, see there). Merging
 replaces an existing entry for the same hook and appends otherwise, so a user's own
 hooks are never touched. Uninstall strips only our entries.
 """
@@ -127,7 +129,7 @@ def is_installed(agent: str) -> bool:
 
 def detected_agents() -> list[str]:
     """What the heartbeat reports; Claude is listed even when absent (the default agent)."""
-    found = [a for a in ("claude", "codex", "gemini", "grok", "cursor", "scoot") if is_installed(a)]
+    found = [a for a in ("claude", "codex", "gemini", "grok", "cursor", "scoot", "copilot") if is_installed(a)]
     return found or ["claude"]
 
 
@@ -263,6 +265,44 @@ def update_grok_hooks() -> Path:
     return path
 
 
+def copilot_hooks_file() -> Path:
+    """Copilot reads every *.json in its hooks folder, which moves with COPILOT_HOME."""
+    root = os.environ.get("COPILOT_HOME")
+    return (Path(root) if root else home() / ".copilot") / "hooks" / "aaw-core.json"
+
+
+COPILOT_MARKER = "aaw_core.hooks."  # the module, an argument of its own in Copilot's file
+
+
+def update_copilot_hooks() -> Path:
+    """GitHub Copilot CLI (checked with 1.0.123, 2026-12-09). The event names are written
+    Claude's way on purpose: Copilot then sends Claude-shaped input (``tool_name``,
+    ``transcript_path``, ``hook_event_name``), which the hooks already read. ``exec`` with
+    ``args`` starts Python with no shell in between, so one entry serves bash and
+    PowerShell alike.
+
+    The card for a tool comes from PermissionRequest, not PreToolUse: it fires only when
+    Copilot itself would ask, so what the user already allowed in Copilot is not asked
+    again on the phone. A hook that runs out of time leaves the question to Copilot's
+    own dialog; Copilot's default limit is 30 s, hence the explicit one."""
+    path = copilot_hooks_file()
+
+    def entry(name: str, timeout: int) -> dict:
+        return {"type": "command", "exec": sys.executable, "args": ["-m", f"aaw_core.hooks.{name}"],
+                "timeoutSec": timeout}
+
+    _write_json(path, {"version": 1, "hooks": {
+        "PermissionRequest": [entry("on_pre_tool", PRE_TOOL_TIMEOUT)],
+        "PostToolUse": [entry("on_post_tool", 10)],
+        "Stop": [entry("on_stop", 30)],
+        "SessionEnd": [entry("on_stop", 30)],
+        "UserPromptSubmit": [entry("on_user_prompt", 10)],
+        "SessionStart": [entry("on_session_start", 10)],
+        "Notification": [entry("on_notification", 10)],
+    }})
+    return path
+
+
 def update_cursor_hooks() -> Path:
     """Cursor's file is flat: one hook object per event entry (no groups). Another tool
     (the commercial host, for one) may own entries in it, so ours are merged: replaced
@@ -293,7 +333,8 @@ def install_all(log=print) -> list[str]:
     log(f"hooks: {update_claude_hooks()} (Claude Code)")
     done.append("claude")
     for agent, fn in (("scoot", update_scoot_hooks), ("codex", update_codex_hooks),
-                      ("gemini", update_gemini_hooks), ("grok", update_grok_hooks), ("cursor", update_cursor_hooks)):
+                      ("gemini", update_gemini_hooks), ("grok", update_grok_hooks), ("cursor", update_cursor_hooks),
+                      ("copilot", update_copilot_hooks)):
         if is_installed(agent):
             log(f"hooks: {fn()} ({agent})")
             done.append(agent)
@@ -362,14 +403,14 @@ def remove_all() -> list[str]:
                  h / ".cursor" / "hooks.json"):
         if _strip_merged_hooks(path):
             touched.append(str(path))
-    grok = h / ".grok" / "hooks" / "aaw-core.json"
-    try:
-        ours = grok.exists() and MARKER in grok.read_text(encoding="utf-8")
-    except OSError:
-        ours = False
-    if ours:
-        grok.unlink(missing_ok=True)
-        touched.append(str(grok))
+    for owned, marker in ((h / ".grok" / "hooks" / "aaw-core.json", MARKER), (copilot_hooks_file(), COPILOT_MARKER)):
+        try:
+            ours = owned.exists() and marker in owned.read_text(encoding="utf-8")
+        except OSError:
+            ours = False
+        if ours:
+            owned.unlink(missing_ok=True)
+            touched.append(str(owned))
     codex_cfg = h / ".codex" / "config.toml"
     try:
         text = codex_cfg.read_text(encoding="utf-8") if codex_cfg.exists() else ""
@@ -469,12 +510,13 @@ def write_peer_instructions(on: bool, log=print) -> list[str]:
 
 # ── shell integration ─────────────────────────────────────────────────────────
 # One line in the login shell's rc makes a plain `claude` (codex, gemini, grok,
-# cursor-agent, scoot) in a folder start a bridged session. The functions come from
+# cursor-agent, scoot, copilot) in a folder start a bridged session. The functions come from
 # `aaw shell-init` at shell start, so an upgrade or a moved install never leaves a
 # stale path behind in the rc file.
 
 SHELL_MARKER = "aaw shell-init"
 SHELL_COMMENT = "# Agents At Work Core: a plain claude/codex/gemini/grok/cursor-agent/scoot starts a bridged session"
+# (and copilot since 0.1.36; the comment line stays as written so an older one is still found and removed)
 SHELL_LINE = 'command -v aaw >/dev/null 2>&1 && eval "$(aaw shell-init)"'
 
 

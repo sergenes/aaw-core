@@ -49,8 +49,10 @@ def scoot_model() -> str:
 # Agents whose session-start hook may print plain text that becomes context. Codex has no
 # session-start hook of ours (a new entry would need the user's trust in /hooks) and scoot
 # adds context at a prompt, so those two are told by the prompt hook, once per session
-# (`told_block`). Gemini, Grok and Cursor have no hook of ours that can add context.
+# (`told_block`). Copilot takes it as JSON from its session-start hook. Gemini, Grok and
+# Cursor have no hook of ours that can add context.
 CONTEXT_AGENTS = ("claude",)
+JSON_CONTEXT_AGENTS = ("copilot",)  # the same words, as the hook's JSON answer
 PROMPT_CONTEXT_AGENTS = ("codex", "scoot")
 RETELL_AFTER_S = 6 * 3600  # a long session may have compacted the block away
 
@@ -102,13 +104,16 @@ def main() -> int:
     payload = read_payload()
     if settings.peers and agent in CONTEXT_AGENTS and payload.get("source") != "clear":
         print(peers_block(settings, project))
+    elif settings.peers and agent in JSON_CONTEXT_AGENTS:
+        print(json.dumps({"additionalContext": peers_block(settings, project)}))
     clear = payload.get("source") == "clear"
     model = scoot_model() if agent == "scoot" else ""
     # The hook input names the model (Codex always, Claude on SessionStart); else the
     # transcript does for a resumed session. A fresh one with neither gets "" (unknown),
     # and the first prompt or Stop hook fills it in.
-    # Grok calls a fresh session "new"; its summary names the model of a resumed one.
-    restamp = agent in ("claude", "codex", "grok") and payload.get("source") in ("startup", "resume", "fork", "new")
+    # Grok and Copilot call a fresh session "new"; their own record names the model of a
+    # resumed one.
+    restamp = agent in ("claude", "codex", "grok", "copilot") and payload.get("source") in ("startup", "resume", "fork", "new")
     if restamp:
         model = active_model(payload, agent)
     if not clear and not restamp and not (model and model != "auto"):
