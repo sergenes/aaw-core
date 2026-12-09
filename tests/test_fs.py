@@ -11,7 +11,7 @@ from aaw_core.host import fs
 def _tree(tmp_path):
     root = tmp_path / "home"
     (root / "proj" / ".git").mkdir(parents=True)
-    (root / "proj" / "notes.md").write_text("# notes\n")
+    (root / "proj" / "notes.md").write_text("# notes\n", encoding="utf-8")
     (root / "proj" / "data.bin").write_bytes(b"\x00\x01")
     (root / ".hidden").mkdir()
     (root / "zeta").mkdir()
@@ -56,7 +56,7 @@ def test_fetch_file_allowlist_cap_and_chunks(tmp_path, monkeypatch):
     assert fs.fetch_file(str(root / "proj" / "data.bin"), [str(root)])["error"] == fs.ERR_UNSUPPORTED
     assert fs.fetch_file(str(root / "proj"), [str(root)])["error"] == fs.ERR_NOT_A_FILE
     assert fs.fetch_file(str(tmp_path / "outside" / "x.md"), [str(root)])["error"] == fs.ERR_OUTSIDE_ROOTS
-    (root / "empty.txt").write_text("")
+    (root / "empty.txt").write_text("", encoding="utf-8")
     assert fs.fetch_file(str(root / "empty.txt"), [str(root)])["chunks"] == [""]
     monkeypatch.setattr(fs, "MAX_FETCH_BYTES", 4)
     assert fs.fetch_file(str(root / "proj" / "notes.md"), [str(root)])["error"] == fs.ERR_TOO_LARGE

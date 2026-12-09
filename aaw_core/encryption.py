@@ -51,7 +51,7 @@ def load_or_create_key(path: Path) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     for _ in range(3):
         try:
-            key_b64 = path.read_text().strip()
+            key_b64 = path.read_text(encoding="utf-8").strip()
         except FileNotFoundError:
             key_b64 = None
         if key_b64 is not None:
@@ -63,7 +63,7 @@ def load_or_create_key(path: Path) -> str:
         key_b64 = generate_key_b64()
         tmp = path.with_name(f".{path.name}.{os.getpid()}.{os.urandom(4).hex()}")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(key_b64)
             f.flush()
             os.fsync(f.fileno())

@@ -86,7 +86,7 @@ class Supervisor:
         print(line, flush=True)
         try:
             self.settings.logs_dir.mkdir(parents=True, exist_ok=True)
-            with self.settings.supervisor_log_file.open("a") as f:
+            with self.settings.supervisor_log_file.open("a", encoding="utf-8") as f:
                 f.write(line + "\n")
         except OSError:
             pass
@@ -608,7 +608,7 @@ class Supervisor:
 
         make_private(self.settings.state_dir)
         hooks_installer.extend_path()  # a service's PATH lacks ~/.local/bin and friends
-        self.settings.enabled_flag.write_text(str(int(time.time())))
+        self.settings.enabled_flag.write_text(str(int(time.time())), encoding="utf-8")
         self.log(f"supervisor starting (state dir {self.settings.state_dir})")
         try:
             hooks_installer.install_all(self.log)
@@ -632,7 +632,7 @@ class Supervisor:
             time.sleep(1)
             now = time.time()
             if now - last_hb >= HEARTBEAT_EVERY:
-                self.settings.enabled_flag.write_text(str(int(now)))
+                self.settings.enabled_flag.write_text(str(int(now)), encoding="utf-8")
                 self.heartbeat()
                 last_hb = now
             if now - last_wd >= WATCHDOG_EVERY:

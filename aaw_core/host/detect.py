@@ -1024,7 +1024,7 @@ def has_scoot_history(project_dir: Path) -> bool:
     state = Path(os.environ.get("SCOOT_STATE_DIR") or Path.home() / ".local/state/scoot")
     for f in (state / "sessions").glob("*.json"):
         try:
-            if json.loads(f.read_text()).get("root") == str(project_dir):
+            if json.loads(f.read_text(encoding="utf-8")).get("root") == str(project_dir):
                 return True
         except (OSError, ValueError):
             continue
@@ -1038,7 +1038,7 @@ def scoot_saved_model(project_dir: Path) -> str:
     best, model = -1.0, ""
     for f in (state / "sessions").glob("*.json"):
         try:
-            data = json.loads(f.read_text())
+            data = json.loads(f.read_text(encoding="utf-8"))
             if data.get("root") == str(project_dir) and f.stat().st_mtime > best:
                 best, model = f.stat().st_mtime, str(data.get("active_model") or data.get("model") or "")
         except (OSError, ValueError, AttributeError):

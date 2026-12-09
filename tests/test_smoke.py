@@ -24,7 +24,7 @@ def test_settings_have_no_hosted_defaults(monkeypatch, tmp_path):
 
 
 def test_env_overrides_config_file(monkeypatch, tmp_path):
-    (tmp_path / "config.json").write_text('{"relay_url": "wss://from-file.example"}')
+    (tmp_path / "config.json").write_text('{"relay_url": "wss://from-file.example"}', encoding="utf-8")
     monkeypatch.setenv("AAW_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("AAW_RELAY_URL", "wss://from-env.example")
     assert load_settings().relay_url == "wss://from-env.example"

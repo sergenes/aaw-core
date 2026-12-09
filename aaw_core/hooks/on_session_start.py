@@ -35,7 +35,7 @@ def scoot_model() -> str:
     best_mtime = -1.0
     for path in glob.glob(os.path.join(state, "sessions", "*.json")):
         try:
-            with open(path) as f:
+            with open(path, encoding="utf-8") as f:
                 d = json.load(f)
         except (OSError, ValueError):
             continue
@@ -65,14 +65,14 @@ def told_block(settings, project: str, agent: str, session_key: str, now: float 
     now = time.time() if now is None else now
     marker = settings.state_dir / "peer" / "told" / f"{project}.json"
     try:
-        seen = json.loads(marker.read_text())
+        seen = json.loads(marker.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         seen = {}
     if seen.get("key") == session_key and now - float(seen.get("ts") or 0) < RETELL_AFTER_S:
         return ""
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(json.dumps({"key": session_key, "ts": now}))
+        marker.write_text(json.dumps({"key": session_key, "ts": now}), encoding="utf-8")
     except OSError:
         return ""  # cannot remember: better silent than repeated at every prompt
     return peers_block(settings, project)

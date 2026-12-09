@@ -56,7 +56,7 @@ def test_start_hint_names_the_service_to_install_or_start(monkeypatch, tmp_path)
     unit = tmp_path / "aaw-supervisor.service"
     monkeypatch.setattr(service, "unit_path", lambda: unit)
     assert "aaw service install" in service.start_hint()
-    unit.write_text("[Unit]")
+    unit.write_text("[Unit]", encoding="utf-8")
     assert "aaw service start" in service.start_hint()
 
 

@@ -377,7 +377,7 @@ def test_last_logged_assistant_message(tmp_path):
         json.dumps({"type": "message", "role": "assistant", "content": "first"}),
         "broken",
         json.dumps({"type": "message", "role": "assistant", "content": "last"}),
-    ]))
+    ]), encoding="utf-8")
     assert detect.last_logged_assistant_message(log) == "last"
 
 
@@ -408,7 +408,7 @@ def test_has_claude_history_encodes_the_path_like_claude(tmp_path, monkeypatch):
     assert not detect.has_claude_history(project)
     hist.mkdir(parents=True)
     assert not detect.has_claude_history(project)  # a folder with no transcript does not count
-    (hist / "s.jsonl").write_text("{}")
+    (hist / "s.jsonl").write_text("{}", encoding="utf-8")
     assert detect.has_claude_history(project)
 
 
@@ -453,7 +453,7 @@ def test_resumes_conversation_matches_agent_command(tmp_path, monkeypatch):
     assert tmux.agent_command("claude", project) == "claude"
     hist = tmp_path / ".claude" / "projects" / f"-{str(project)[1:].replace('/', '-').replace('_', '-').replace('.', '-')}"
     hist.mkdir(parents=True)
-    (hist / "s.jsonl").write_text("{}")
+    (hist / "s.jsonl").write_text("{}", encoding="utf-8")
     assert tmux.resumes_conversation("claude", project)
     assert tmux.agent_command("claude", project) == "claude --continue"
     for agent in ("codex", "gemini", "grok", "cursor"):
@@ -601,9 +601,9 @@ def _cursor_transcript(home, folder: str, workspace: str | None, name: str = "t1
     base = home / ".cursor" / "projects" / folder
     path = base / "agent-transcripts" / name / f"{name}.jsonl"
     path.parent.mkdir(parents=True)
-    path.write_text("{}\n")
+    path.write_text("{}\n", encoding="utf-8")
     if workspace is not None:
-        (base / ".workspace-trusted").write_text(json.dumps({"workspacePath": workspace}))
+        (base / ".workspace-trusted").write_text(json.dumps({"workspacePath": workspace}), encoding="utf-8")
     return str(path)
 
 
@@ -667,7 +667,7 @@ def test_views_that_swallow_typed_text_are_closed_first():
 
 
 def _menu_screen(name: str) -> str:
-    return (Path(__file__).parent / "fixtures" / "menus" / f"{name}.txt").read_text()
+    return (Path(__file__).parent / "fixtures" / "menus" / f"{name}.txt").read_text(encoding="utf-8")
 
 
 def test_codex_menus_become_cards():
@@ -758,7 +758,7 @@ def test_a_quoted_cancel_legend_is_not_a_running_grok_turn():
     """Review, 2026-12-06: "Ctrl+c:cancel" anywhere in the pane sent Ctrl+C, and Ctrl+C at
     an empty prompt quits Grok Build."""
     from pathlib import Path
-    rest = (Path(__file__).parent / "fixtures" / "menus" / "grok-closed.txt").read_text()
+    rest = (Path(__file__).parent / "fixtures" / "menus" / "grok-closed.txt").read_text(encoding="utf-8")
     quoted = "   The footer shows Ctrl+c:cancel while a turn runs.\n" + rest
     assert detect.interrupt_key(quoted, "grok") is None
     working = rest.rsplit("\n", 2)[0] + "\n  Ctrl+c:cancel  │  Shift+Tab:mode\n"
@@ -867,7 +867,7 @@ def test_a_trust_answer_moves_from_where_the_cursor_is_now():
 
 def _fixture(name: str) -> str:
     from pathlib import Path
-    return (Path(__file__).parent / "fixtures" / "menus" / f"{name}.txt").read_text()
+    return (Path(__file__).parent / "fixtures" / "menus" / f"{name}.txt").read_text(encoding="utf-8")
 
 
 def test_a_question_codex_asks_on_its_own_screen_is_found():

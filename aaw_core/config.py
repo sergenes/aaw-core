@@ -17,6 +17,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from aaw_core import compat
+
 # A distinct state directory so aaw-core can coexist on one machine with the
 # commercial Agents At Work host, which uses ~/.agent-bridge.
 DEFAULT_STATE_DIR = Path.home() / ".aaw"
@@ -89,13 +91,13 @@ def people_accounts() -> list[str]:
 
 def hostname_fallback() -> str:
     """The network hostname without a trailing ".local": the name of last resort."""
-    return os.uname().nodename.removesuffix(".local")
+    return compat.nodename().removesuffix(".local")
 
 
 def _config_file(state_dir: Path) -> dict:
     path = state_dir / "config.json"
     try:
-        return json.loads(path.read_text()) if path.exists() else {}
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     except (OSError, ValueError):
         return {}
 
@@ -172,7 +174,7 @@ def make_private(state_dir: Path) -> None:
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         st = os.lstat(state_dir)
-        if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and st.st_mode & 0o077:
+        if stat.S_ISDIR(st.st_mode) and compat.owned_by_me(st) and st.st_mode & 0o077:
             os.chmod(state_dir, 0o700)
     except OSError:
         pass
@@ -184,7 +186,7 @@ def save_config(state_dir: Path, **fields) -> Path:
     current = _config_file(state_dir)
     current.update(fields)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(current, indent=2) + "\n")
+    path.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
     return path
 
 

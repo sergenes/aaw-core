@@ -41,9 +41,9 @@ def test_alive_and_terminate():
 def test_daemon_pid_from_pid_file_and_from_the_process_table(settings, tmp_path):
     assert sessions.daemon_pid(settings, "proj") is None
     settings.run_dir.mkdir()
-    settings.daemon_pid_file("proj").write_text("999999")  # stale
+    settings.daemon_pid_file("proj").write_text("999999", encoding="utf-8")  # stale
     assert sessions.daemon_pid(settings, "proj") is None
-    settings.daemon_pid_file("proj").write_text("nonsense")
+    settings.daemon_pid_file("proj").write_text("nonsense", encoding="utf-8")
     assert sessions.daemon_pid(settings, "proj") is None
     # a live process whose command line carries the module and the exact id is found without a pid file
     fake = subprocess.Popen([sys.executable, "-c",
@@ -133,7 +133,7 @@ class _PyPI:
 def _scoot_on_path(monkeypatch, tmp_path, version="0.15.0", body="#!/usr/bin/env python3\n"):
     exe = tmp_path / "bin" / "scoot"
     exe.parent.mkdir(parents=True, exist_ok=True)
-    exe.write_text(body)
+    exe.write_text(body, encoding="utf-8")
     monkeypatch.setattr(sessions.shutil, "which", lambda name: str(exe) if name == "scoot" else None)
     monkeypatch.setattr(sessions.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
         a, 0, f"scoot {version}\n", ""))
@@ -217,14 +217,14 @@ def test_scoot_update_command_follows_how_scoot_was_installed(tmp_path, monkeypa
     import zipfile
     exe = _scoot_on_path(monkeypatch, tmp_path, body="#!/opt/miniconda3/bin/python\nimport scootcli\n")
     assert sessions.scoot_update_command() == "/opt/miniconda3/bin/python -m pip install --upgrade scootcli"
-    exe.write_text("#!/bin/sh\nexec something\n")
+    exe.write_text("#!/bin/sh\nexec something\n", encoding="utf-8")
     assert sessions.scoot_update_command() == "pip install --upgrade scootcli"
     with zipfile.ZipFile(exe, "w") as z:  # the one-line installer puts a zipapp on PATH
         z.writestr("__main__.py", "")
     assert sessions.scoot_update_command() == sessions.SCOOT_INSTALLER
     venv = tmp_path / "pipx" / "venvs" / "scootcli" / "bin"
     venv.mkdir(parents=True)
-    (venv / "scoot").write_text("#!/x/python\n")
+    (venv / "scoot").write_text("#!/x/python\n", encoding="utf-8")
     exe.unlink()
     exe.symlink_to(venv / "scoot")
     assert sessions.scoot_update_command() == "pipx upgrade scootcli"
@@ -307,9 +307,9 @@ def test_scoot_saved_model_is_the_newest_session_of_the_folder(monkeypatch, tmp_
     d.mkdir()
     for i, (root, model) in enumerate([(proj, "ollama/old"), (proj, "ollama/new"), (tmp_path / "other", "openai/x")]):
         f = d / f"{i}.json"
-        f.write_text(json.dumps({"root": str(root), "active_model": model}))
+        f.write_text(json.dumps({"root": str(root), "active_model": model}), encoding="utf-8")
         os.utime(f, (1000 + i, 1000 + i))
-    (d / "bad.json").write_text("{")
+    (d / "bad.json").write_text("{", encoding="utf-8")
     assert scoot_saved_model(proj) == "ollama/new"
 
 

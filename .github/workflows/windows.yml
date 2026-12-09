@@ -1,0 +1,36 @@
+# Windows support is in progress: this job shows what still fails there and never
+# blocks a merge. The Mac and Linux jobs in ci.yml are the gate.
+name: windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip
+      - run: pip install -e ".[dev,relay]"
+      - run: aaw --version
+      - name: pytest (reported, not gating)
+        run: |
+          pytest -q -rfE --tb=line -p no:cacheprovider > pytest.txt 2>&1 || true
+          { echo '```'; grep -aE "^(FAILED|ERROR) |passed|failed" pytest.txt | tail -60; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          tail -1 pytest.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pytest-windows
+          path: pytest.txt

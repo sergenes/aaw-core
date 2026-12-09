@@ -41,7 +41,7 @@ def _codex_turn(model: str, filler_items: int) -> list[str]:
 
 
 def _write(path, lines, tail: str = "") -> str:
-    path.write_text("\n".join(lines) + "\n" + tail)
+    path.write_text("\n".join(lines) + "\n" + tail, encoding="utf-8")
     return str(path)
 
 
@@ -186,7 +186,7 @@ def _grok_session(home, monkeypatch, summary: dict | None) -> dict:
     folder = home / ".grok" / "sessions" / "%2Fw%2Fmy%20proj" / "sid"
     folder.mkdir(parents=True, exist_ok=True)
     if summary is not None:
-        (folder / "summary.json").write_text(json.dumps(summary))
+        (folder / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
     return {"sessionId": "sid", "workspaceRoot": "/w/my proj/", "cwd": "/w/my proj"}
 
 
@@ -205,7 +205,7 @@ def test_a_grok_summary_without_a_model_is_unknown(tmp_path, monkeypatch):
     payload = _grok_session(tmp_path, monkeypatch, None)
     assert on_stop_grok.session_model(payload) == ""  # a session that has not answered yet
     for summary in ('{"current_model_id": null}', '{"current_model_id": 7}', "[]", "{not json"):
-        (tmp_path / ".grok" / "sessions" / "%2Fw%2Fmy%20proj" / "sid" / "summary.json").write_text(summary)
+        (tmp_path / ".grok" / "sessions" / "%2Fw%2Fmy%20proj" / "sid" / "summary.json").write_text(summary, encoding="utf-8")
         assert on_stop_grok.session_model(payload) == "", summary
 
 
@@ -258,7 +258,7 @@ def test_a_cursor_store_that_is_not_a_database_is_unknown(tmp_path, monkeypatch)
     monkeypatch.setattr(on_stop_cursor.Path, "home", lambda: tmp_path)
     folder = tmp_path / ".cursor" / "chats" / "h" / "sid-2"
     folder.mkdir(parents=True)
-    (folder / "store.db").write_text("not sqlite")
+    (folder / "store.db").write_text("not sqlite", encoding="utf-8")
     assert on_stop_cursor.session_model("sid-2") == ""
 
 
@@ -280,8 +280,8 @@ def test_codex_hook_entries_keep_their_trust(home):
     skipped, with a startup warning, until the user reviews it in /hooks. Reinstalling must
     leave every entry exactly as it was, and add no SessionStart."""
     hi.update_codex_hooks()
-    first = (home / ".codex" / "hooks.json").read_text()
+    first = (home / ".codex" / "hooks.json").read_text(encoding="utf-8")
     hi.update_codex_hooks()
-    data = json.loads((home / ".codex" / "hooks.json").read_text())
-    assert (home / ".codex" / "hooks.json").read_text() == first
+    data = json.loads((home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+    assert (home / ".codex" / "hooks.json").read_text(encoding="utf-8") == first
     assert sorted(data["hooks"]) == ["PostToolUse", "PreToolUse", "Stop", "UserPromptSubmit"]

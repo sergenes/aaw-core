@@ -59,7 +59,7 @@ def test_preamble_exits_unless_enabled_and_bridged(monkeypatch, settings):
         common.preamble()  # not enabled
     assert e.value.code == 0
     settings.enabled_flag.parent.mkdir(parents=True, exist_ok=True)
-    settings.enabled_flag.write_text("")
+    settings.enabled_flag.write_text("", encoding="utf-8")
     monkeypatch.delenv("AAW_PROJECT")
     monkeypatch.delenv("AGENT_BRIDGE_PROJECT", raising=False)
     with pytest.raises(SystemExit):
@@ -86,16 +86,16 @@ def test_mobile_mode_helpers(settings):
     assert not common.is_mobile_mode(settings)
     common.refresh_mobile_mode(settings)
     assert common.is_mobile_mode(settings)  # a timestamp
-    settings.mobile_mode_file.write_text("manual")
+    settings.mobile_mode_file.write_text("manual", encoding="utf-8")
     common.refresh_mobile_mode(settings)
-    assert settings.mobile_mode_file.read_text() == "manual"  # manual is never overwritten
-    settings.mobile_mode_file.write_text("0")
+    assert settings.mobile_mode_file.read_text(encoding="utf-8") == "manual"  # manual is never overwritten
+    settings.mobile_mode_file.write_text("0", encoding="utf-8")
     assert not common.is_mobile_mode(settings)
 
 
 def test_hook_log_and_tmux_session(settings):
     common.hook_log(settings, "x", "hello")
-    assert "hello" in (settings.logs_dir / "x.log").read_text()
+    assert "hello" in (settings.logs_dir / "x.log").read_text(encoding="utf-8")
     assert common.tmux_session("my-app") == "aaw-my-app"
     assert common.tmux_session("") == "claude"
 
@@ -373,7 +373,7 @@ def test_reading_the_clipboard_asks_for_utf8(tmp_path, monkeypatch):
     encoding and every accent arrives as "?". The read sets LC_CTYPE itself."""
     name = "pbpaste" if sys.platform == "darwin" else "wl-paste"
     fake = tmp_path / name
-    fake.write_text('#!/bin/sh\nprintf \'%s|café\' "$LC_CTYPE"\n')
+    fake.write_text('#!/bin/sh\nprintf \'%s|café\' "$LC_CTYPE"\n', encoding="utf-8")
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}/usr/bin:/bin")
     monkeypatch.delenv("LANG", raising=False)
@@ -440,7 +440,7 @@ def test_cursor_transcript(tmp_path):
                                                                  {"type": "text", "text": "first"}]}}),
         "garbage",
         json.dumps({"role": "assistant", "message": {"content": [{"type": "text", "text": "final"}]}}),
-    ]))
+    ]), encoding="utf-8")
     assert on_stop_cursor.response_from_transcript(str(t)) == "final"
     assert on_stop_cursor.run({"hook_event_name": "stop", "transcript_path": str(t)}) == ("final", "", False, "")
     assert on_stop_cursor.run({"hook_event_name": "sessionEnd"}) == ("", "", True, "")
@@ -454,16 +454,16 @@ def test_claude_transcript_latest_entry_only(tmp_path):
         json.dumps({"message": {"role": "assistant", "content": [{"type": "text", "text": "mid-turn sentence"}]}}),
         json.dumps({"message": {"role": "user", "content": [{"type": "tool_result", "content": "..."}]}}),
     ]
-    t.write_text("\n".join(lines))
+    t.write_text("\n".join(lines), encoding="utf-8")
     assert on_stop_claude.response_from_transcript(str(t)) == ""  # tool result just landed: turn not finished
     lines.append(json.dumps({"message": {"role": "assistant", "content": [{"type": "tool_use"},
                                                                           {"type": "text", "text": "the answer"}]}}))
-    t.write_text("\n".join(lines))
+    t.write_text("\n".join(lines), encoding="utf-8")
     assert on_stop_claude.response_from_transcript(str(t)) == "the answer"
     assert on_stop_claude.api_error_kind_from_transcript(str(t)) == ("", "")
     lines.append(json.dumps({"isApiErrorMessage": True,
                              "message": {"role": "assistant", "content": "API Error: Login expired · run /login"}}))
-    t.write_text("\n".join(lines))
+    t.write_text("\n".join(lines), encoding="utf-8")
     kind, text = on_stop_claude.api_error_kind_from_transcript(str(t))
     assert kind == "auth" and "Login expired" in text
     assert "sign back in" in on_stop_claude.friendly_api_error_message(kind, text)
@@ -483,7 +483,7 @@ def test_model_from_transcript_per_agent(tmp_path):
         json.dumps({"type": "assistant", "message": {"role": "assistant", "model": "<synthetic>", "content": []}}),
         json.dumps({"type": "user", "message": {"role": "user", "content": "hi"}}),
         "not json",
-    ]))
+    ]), encoding="utf-8")
     assert on_stop_claude.model_from_transcript(str(t)) == "claude-fable-5-1"
     c = tmp_path / "rollout.jsonl"
     c.write_text("\n".join([
@@ -491,7 +491,7 @@ def test_model_from_transcript_per_agent(tmp_path):
                                                      "thread_settings": {"model": "gpt-5.1"}}}),
         json.dumps({"type": "turn_context", "payload": {"model": "gpt-6-sol", "cwd": "/x"}}),
         json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant"}}),
-    ]))
+    ]), encoding="utf-8")
     assert on_stop_claude.model_from_transcript(str(c), "codex") == "gpt-6-sol"
     assert on_stop_claude.model_from_transcript(str(tmp_path / "missing")) == ""
     assert on_stop_claude.model_from_transcript("") == ""
@@ -575,7 +575,7 @@ def test_session_start_restamps_or_clears_the_model_for_claude_and_codex(setting
     replaced it showed "gpt-6-astra" for days. A resumed session names its model in the
     transcript; a fresh one has none and the first turn's Stop hook fills it in."""
     t = tmp_path / "resumed.jsonl"
-    t.write_text(json.dumps({"type": "assistant", "message": {"role": "assistant", "model": "claude-opus-5-5"}}))
+    t.write_text(json.dumps({"type": "assistant", "message": {"role": "assistant", "model": "claude-opus-5-5"}}), encoding="utf-8")
     calls = []
 
     def run(agent, payload):
@@ -604,9 +604,9 @@ def test_scoot_model_prefers_env_then_newest_session_file(monkeypatch, tmp_path)
     (state / "sessions").mkdir(parents=True)
     monkeypatch.setenv("SCOOT_STATE_DIR", str(state))
     monkeypatch.chdir(tmp_path)
-    (state / "sessions" / "a.json").write_text(json.dumps({"root": str(tmp_path), "active_model": "openai/gpt"}))
+    (state / "sessions" / "a.json").write_text(json.dumps({"root": str(tmp_path), "active_model": "openai/gpt"}), encoding="utf-8")
     assert on_session_start.scoot_model() == "openai/gpt"
-    (state / "sessions" / "b.json").write_text(json.dumps({"root": "/elsewhere", "model": "other"}))
+    (state / "sessions" / "b.json").write_text(json.dumps({"root": "/elsewhere", "model": "other"}), encoding="utf-8")
     assert on_session_start.scoot_model() == "openai/gpt"  # another folder's session is ignored
 
 
@@ -660,7 +660,7 @@ def test_nested_agent_hooks_are_ignored(settings):
         return owner.nested_agent(settings, "kids", agent, {"session_id": session}, table=table, pid=pid)
 
     assert nested(500, "own-1") == ""  # the first agent to speak owns the session
-    assert json.loads(owner.owner_file(settings, "kids").read_text()) == {
+    assert json.loads(owner.owner_file(settings, "kids").read_text(encoding="utf-8")) == {
         "pid": 11183, "start": START, "sessions": ["own-1"]}
     assert "pid 700 (claude)" in nested(800, "child-1")  # the script's claude -p
     assert nested(500, "own-2") == ""  # the owner after /clear: a new conversation id
@@ -686,16 +686,16 @@ def test_nested_agent_owner_changes(settings):
     table = _table(*NESTED)
     assert nested(table, 800, "child-1") == ""
     assert nested(table, 500, "own-1") == ""
-    assert json.loads(owner.owner_file(settings, "kids").read_text())["pid"] == 11183
+    assert json.loads(owner.owner_file(settings, "kids").read_text(encoding="utf-8"))["pid"] == 11183
     assert nested(table, 800, "child-1") != ""
     # The session restarted: the remembered owner is gone, or its pid belongs to a process
     # with another start time. The new agent owns the session.
     restarted = _table((1, 0, "/sbin/launchd"), (21181, 1, "zsh"), (21183, 21181, "claude"), (900, 21183, "python3"))
     assert nested(restarted, 900, "new-1") == ""
-    assert json.loads(owner.owner_file(settings, "kids").read_text())["pid"] == 21183
+    assert json.loads(owner.owner_file(settings, "kids").read_text(encoding="utf-8"))["pid"] == 21183
     reused = {**restarted, 21183: (21181, "Sun Nov 15 09:00:00 2026", "claude")}
     assert nested(reused, 900, "new-2") == ""
-    assert json.loads(owner.owner_file(settings, "kids").read_text())["sessions"] == ["new-2"]
+    assert json.loads(owner.owner_file(settings, "kids").read_text(encoding="utf-8"))["sessions"] == ["new-2"]
     # ps unreadable: nothing is dropped.
     assert nested({}, 900, "whatever") == ""
 
@@ -715,13 +715,13 @@ def test_preamble_drops_a_nested_agents_hook(monkeypatch, settings):
     monkeypatch.setenv("AAW_PROJECT", "kids")
     monkeypatch.setenv("AAW_AGENT", "claude")
     settings.enabled_flag.parent.mkdir(parents=True, exist_ok=True)
-    settings.enabled_flag.write_text("")
+    settings.enabled_flag.write_text("", encoding="utf-8")
     monkeypatch.setattr("sys.stdin", io.StringIO('{"session_id": "child-1"}'))
     monkeypatch.setattr(owner, "nested_agent", lambda *a, **k: "pid 700 (claude)")
     with pytest.raises(SystemExit) as e:
         common.preamble()
     assert e.value.code == 0
-    assert "ignored" in (settings.logs_dir / "nested.log").read_text()
+    assert "ignored" in (settings.logs_dir / "nested.log").read_text(encoding="utf-8")
     common.read_payload()  # leave no cached payload behind for the next test
 
 
@@ -730,14 +730,14 @@ def test_preamble_drops_a_nested_agents_hook(monkeypatch, settings):
 
 def _codex_rollout(tmp_path, name, originator="codex-tui", source="cli"):
     path = tmp_path / f"rollout-2026-11-26T23-28-10-{name}.jsonl"
-    path.write_text(json.dumps({"type": "session_meta", "payload": {"originator": originator, "source": source}}) + "\n")
+    path.write_text(json.dumps({"type": "session_meta", "payload": {"originator": originator, "source": source}}) + "\n", encoding="utf-8")
     return str(path)
 
 
 def _mirror(settings, project, **doc):
     d = settings.state_dir / "projects"
     d.mkdir(parents=True, exist_ok=True)
-    (d / f"{project}.json").write_text(json.dumps(doc))
+    (d / f"{project}.json").write_text(json.dumps(doc), encoding="utf-8")
 
 
 def test_a_codex_hook_finds_its_session_by_folder_not_by_environment(settings, tmp_path):
@@ -800,7 +800,7 @@ def test_codex_exec_inside_a_codex_session_is_not_the_session(settings, tmp_path
     assert owner.codex_session(settings, tui, "proj") == ("proj", "")
     # A record that cannot be read counts as the session's own agent.
     broken = tmp_path / "rollout-broken.jsonl"
-    broken.write_text("not json\n")
+    broken.write_text("not json\n", encoding="utf-8")
     assert owner.codex_session(settings, {**exec_payload, "transcript_path": str(broken)}, "proj") == ("proj", "")
 
 
@@ -817,7 +817,7 @@ def test_another_agent_under_a_codex_environment_is_ignored():
 def test_preamble_routes_a_codex_hook_to_the_session_of_its_folder(monkeypatch, settings, tmp_path):
     monkeypatch.setenv("AAW_STATE_DIR", str(settings.state_dir))
     settings.enabled_flag.parent.mkdir(parents=True, exist_ok=True)
-    settings.enabled_flag.write_text("")
+    settings.enabled_flag.write_text("", encoding="utf-8")
     _mirror(settings, "nested-repro", agent="codex", status="running", project_path=str(tmp_path))
     monkeypatch.setenv("AAW_PROJECT", "x-codex")
     monkeypatch.setenv("AAW_AGENT", "codex")
@@ -831,7 +831,7 @@ def test_preamble_routes_a_codex_hook_to_the_session_of_its_folder(monkeypatch, 
     with pytest.raises(SystemExit) as e:
         common.preamble()
     assert e.value.code == 0
-    assert "codex exec conversation" in (settings.logs_dir / "nested.log").read_text()
+    assert "codex exec conversation" in (settings.logs_dir / "nested.log").read_text(encoding="utf-8")
     # A Codex hook with no environment at all still finds its session.
     monkeypatch.delenv("AAW_PROJECT")
     monkeypatch.delenv("AAW_AGENT")
@@ -856,7 +856,7 @@ def test_gemini_run_by_a_gemini_session_is_ignored(settings):
         return owner.nested_agent(settings, "nested-gem", "gemini", {"session_id": session}, table=table, pid=pid)
 
     assert nested(19910, "own") == ""
-    assert json.loads(owner.owner_file(settings, "nested-gem").read_text())["pid"] == 19072
+    assert json.loads(owner.owner_file(settings, "nested-gem").read_text(encoding="utf-8"))["pid"] == 19072
     assert "pid 20964 (node), session child" in nested(21471, "child")
     assert nested(19910, "own") == ""
 
@@ -872,7 +872,7 @@ def test_a_hook_orphaned_to_init_never_becomes_the_owner(settings):
     assert owner.nested_agent(settings, "g", "gemini", {"session_id": "s0"}, table=table, pid=300) == ""
     assert not owner.owner_file(settings, "g").exists()
     assert owner.nested_agent(settings, "g", "gemini", {"session_id": "s1"}, table=table, pid=19910) == ""
-    assert json.loads(owner.owner_file(settings, "g").read_text())["pid"] == 19072
+    assert json.loads(owner.owner_file(settings, "g").read_text(encoding="utf-8"))["pid"] == 19072
 
 
 def test_geminis_prompt_from_its_stop_hook_is_matched_with_the_daemons_echo(settings, monkeypatch):
@@ -935,6 +935,6 @@ def test_a_linked_computer_without_a_valid_key_sends_nothing(settings, monkeypat
         if content is None:
             settings.session_key_file.unlink(missing_ok=True)
         else:
-            settings.session_key_file.write_text(content)
+            settings.session_key_file.write_text(content, encoding="utf-8")
         assert common.read_key(settings) is None, content
         assert common.open_transport(settings, "p") is None, content

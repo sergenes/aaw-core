@@ -137,7 +137,7 @@ def test_deleting_the_feed_deletes_the_notes(tmp_path):
     t = transport(tmp_path)
     t.expect_typed(TYPED, GUEST_ECHO)
     assert t._log.typed_path.exists() and not t._log.typed_path.name.endswith(".jsonl")
-    assert json.loads(t._log.typed_path.read_text().splitlines()[0])["typed"] == TYPED
+    assert json.loads(t._log.typed_path.read_text(encoding="utf-8").splitlines()[0])["typed"] == TYPED
     t.delete_local_log()
     assert not t._log.typed_path.exists()
 

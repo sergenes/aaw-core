@@ -337,12 +337,12 @@ def run(payload: dict, settings: Settings, project: str) -> tuple[str, str, bool
     is_dup = False
     try:
         if dedup_file.exists():
-            parts = dedup_file.read_text().split("|")
+            parts = dedup_file.read_text(encoding="utf-8").split("|")
             if len(parts) == 2 and parts[0] == digest and time.time() - float(parts[1]) < 60:
                 is_dup = True
         if not is_dup:
             dedup_file.parent.mkdir(parents=True, exist_ok=True)
-            dedup_file.write_text(f"{digest}|{time.time()}")
+            dedup_file.write_text(f"{digest}|{time.time()}", encoding="utf-8")
     except (OSError, ValueError):
         pass
     hook_log(settings, "on_stop", f"grok response source={source} hash={digest} is_dup={is_dup} len={len(raw)}")

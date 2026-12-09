@@ -26,6 +26,7 @@ import time
 import uuid
 from pathlib import Path
 
+from aaw_core import compat
 from aaw_core.config import Settings, load_settings
 from aaw_core.host import knowledge, sessions, state
 
@@ -109,12 +110,20 @@ def _dir(settings: Settings, kind: str) -> Path:
     return settings.state_dir / "peer" / kind
 
 
+def _outbox_parent() -> Path:
+    """/tmp on macOS and Linux (a sandboxed Codex may write there); Windows has no /tmp."""
+    if compat.WINDOWS:
+        import tempfile
+        return Path(tempfile.gettempdir())
+    return Path("/tmp")
+
+
 def outbox(settings: Settings) -> Path:
     """Where a command that cannot write the state dir leaves its request: a sandboxed
     agent (Codex) may write under /tmp and nowhere in the home folder. The session's
     daemon, outside the sandbox, picks the request up. One folder per user and state dir."""
     tag = hashlib.sha256(str(settings.state_dir).encode()).hexdigest()[:8]
-    return Path(os.environ.get("AAW_OUTBOX_DIR") or f"/tmp/aaw-outbox-{os.getuid()}-{tag}")
+    return Path(os.environ.get("AAW_OUTBOX_DIR") or str(_outbox_parent() / f"aaw-outbox-{compat.uid() or 0}-{tag}"))
 
 
 def _own_dir(path: Path) -> bool:
@@ -125,7 +134,7 @@ def _own_dir(path: Path) -> bool:
     except OSError:
         return False
     import stat
-    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o022
+    return stat.S_ISDIR(st.st_mode) and compat.owned_by_me(st) and not st.st_mode & 0o022
 
 
 def _stale_before() -> float:
@@ -143,7 +152,7 @@ def _waiting(settings: Settings, project: str, folders: list[Path]) -> list[tupl
             if f.stat().st_mtime < limit:
                 f.unlink(missing_ok=True)
                 continue
-            request = json.loads(f.read_text())
+            request = json.loads(f.read_text(encoding="utf-8"))
             if request.get("from") == project:
                 found.append((float(request.get("ts") or 0), f.name, f))
         except (OSError, ValueError, TypeError):
@@ -174,8 +183,14 @@ def _lock_path(settings: Settings, project: str) -> Path:
 
 def _lock_holder_alive(lock: Path) -> bool:
     try:
-        os.kill(int(lock.read_text().strip()), 0)
+        pid = int(lock.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
+        return False
+    if compat.WINDOWS:  # kill -0 is Ctrl+C there; see compat.pid_alive
+        return compat.pid_alive(pid)
+    try:
+        os.kill(pid, 0)
+    except OSError:
         return False
     return True
 
@@ -193,7 +208,7 @@ def my_turn(settings: Settings, path: Path, project: str) -> bool:
         fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
         return False
-    with os.fdopen(fd, "w") as f:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
     return True
 
@@ -223,14 +238,14 @@ def submit(settings: Settings, request: dict) -> Path:
         folder = _dir(settings, "requests")
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / name
-        path.write_text(body)
+        path.write_text(body, encoding="utf-8")
     except OSError:
         box = outbox(settings)
         box.mkdir(mode=0o700, exist_ok=True)
         if not _own_dir(box):
             raise
         path = box / name
-        path.write_text(body)
+        path.write_text(body, encoding="utf-8")
         return path
     start_worker(settings, path)
     return path
@@ -252,7 +267,7 @@ def collect_outbox(settings: Settings, project: str) -> int:
             if f.is_symlink() or f.stat().st_size > 64 * 1024:
                 f.unlink(missing_ok=True)
                 continue
-            request = json.loads(f.read_text())
+            request = json.loads(f.read_text(encoding="utf-8"))
             if not isinstance(request, dict) or request.get("from") != project:
                 continue
             f.unlink(missing_ok=True)
@@ -261,7 +276,7 @@ def collect_outbox(settings: Settings, project: str) -> int:
             folder = _dir(settings, "requests")
             folder.mkdir(parents=True, exist_ok=True)
             path = folder / f.name
-            path.write_text(json.dumps(request))
+            path.write_text(json.dumps(request), encoding="utf-8")
             start_worker(settings, path)
             taken += 1
         except (OSError, ValueError):
@@ -275,8 +290,8 @@ def start_worker(settings: Settings, path: Path) -> None:
     log = settings.logs_dir / "peers.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "ab") as out:
-        subprocess.Popen([sys.executable, "-m", "aaw_core.host.peers", str(path)],
-                         stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+        compat.popen_detached([sys.executable, "-m", "aaw_core.host.peers", str(path)],
+                              stdin=subprocess.DEVNULL, stdout=out, stderr=out)
 
 
 def _log(settings: Settings, msg: str) -> None:
@@ -411,7 +426,7 @@ def deliver(settings: Settings, request: dict, open_transport) -> str:
         owed.mkdir(parents=True, exist_ok=True)
         (owed / f"{target}.json").write_text(json.dumps({
             "to": request["from"], "to_agent": request.get("agent") or "", "mark": mark,
-            "ts_ms": int(time.time() * 1000)}))
+            "ts_ms": int(time.time() * 1000)}), encoding="utf-8")
         receiver.write_command(f"{mark} {request['text']}")
         receiver.flush()
     finally:
@@ -429,7 +444,7 @@ def owed_answer(settings: Settings, project: str, log_entries: list[dict], now: 
     owes nothing yet. None when nothing is owed now."""
     path = _dir(settings, "awaiting") / f"{project}.json"
     try:
-        owed = json.loads(path.read_text())
+        owed = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     now = time.time() if now is None else now
@@ -491,7 +506,7 @@ def main(argv: list[str] | None = None) -> int:
     path = Path(argv[0])
     settings = load_settings()
     try:
-        request = json.loads(path.read_text())
+        request = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         _log(settings, f"unreadable request {path.name}: {e}")
         return 1

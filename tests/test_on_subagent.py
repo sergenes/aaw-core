@@ -20,7 +20,7 @@ def test_update_subagents_add_discard_clear(tmp_path):
     assert on_subagent.update_subagents(s, "p", discard="a1") == ["a2"]
     assert on_subagent.update_subagents(s, "p", discard="never-seen") == ["a2"]
     assert on_subagent.update_subagents(s, "p", clear=True) == []
-    on_subagent.subagents_file(s, "p").write_text("not json")
+    on_subagent.subagents_file(s, "p").write_text("not json", encoding="utf-8")
     assert on_subagent.update_subagents(s, "p", add="a3") == ["a3"]  # a corrupt file heals
 
 
@@ -75,7 +75,7 @@ def test_an_internal_helpers_stop_is_silent(monkeypatch, tmp_path):
     assert _run(monkeypatch, tmp_path, {"hook_event_name": "SubagentStop", "agent_id": "helper"}, t) == 0
     assert t.projects == []
     s = _settings(tmp_path)
-    assert json.loads(on_subagent.subagents_file(s, "p").read_text() or "[]") == []
+    assert json.loads(on_subagent.subagents_file(s, "p").read_text(encoding="utf-8") or "[]") == []
 
 
 def test_session_confirmed_gone_needs_positive_confirmation(monkeypatch):
@@ -111,7 +111,7 @@ def _record(tmp_path, session: str, agent_id: str, finished) -> str:
     transcript.touch()
     if finished is not None:
         (d / f"agent-{agent_id}.meta.json").write_text(json.dumps({"agentType": "general-purpose",
-                                                                   "finished": finished}))
+                                                                   "finished": finished}), encoding="utf-8")
     return str(transcript)
 
 
@@ -136,7 +136,7 @@ def test_reconcile_uses_the_remembered_transcript(tmp_path):
     assert on_subagent.reconcile_subagents(s, "p") is None          # no sidecar yet
     t = _record(tmp_path, "sess", "dead", True)
     on_subagent.remember_transcript(s, "p", t)
-    assert on_subagent.transcript_file(s, "p").read_text() == t
+    assert on_subagent.transcript_file(s, "p").read_text(encoding="utf-8") == t
     assert on_subagent.reconcile_subagents(s, "p") == []
 
 
@@ -154,7 +154,7 @@ def test_a_resumed_agent_is_one_entry_and_a_dead_one_clears_on_the_next_event(mo
     assert _run(monkeypatch, tmp_path, {"hook_event_name": "SubagentStart", "agent_id": "a2",
                                         "transcript_path": t}, tr) == 0
     assert tr.projects[-1] == {"background_agents": ["a2"]}
-    assert on_subagent.transcript_file(s, "p").read_text() == t
+    assert on_subagent.transcript_file(s, "p").read_text(encoding="utf-8") == t
 
 
 def test_malformed_records_are_ignored(tmp_path):
@@ -162,8 +162,8 @@ def test_malformed_records_are_ignored(tmp_path):
     t = _record(tmp_path, "sess", "a1", None)
     d = on_subagent.agents_dir(t)
     assert d is not None
-    (d / "agent-a1.meta.json").write_text("{not json")
-    (d / "agent-a2.meta.json").write_text(json.dumps({"finished": "yes"}))  # not the boolean
+    (d / "agent-a1.meta.json").write_text("{not json", encoding="utf-8")
+    (d / "agent-a2.meta.json").write_text(json.dumps({"finished": "yes"}), encoding="utf-8")  # not the boolean
     on_subagent.update_subagents(s, "p", add="a1")
     on_subagent.update_subagents(s, "p", add="a2")
     assert on_subagent.finished_ids(["a1", "a2"], t) == []
