@@ -69,6 +69,29 @@ def owned_by_me(st: os.stat_result) -> bool:
     return True if me is None else st.st_uid == me
 
 
+def others_can_write(st: os.stat_result) -> bool:
+    """Whether the group or anyone else may write what ``st`` describes. Windows keeps no
+    such bits (every mode reads as writable by all), and a user's own folders there are
+    private to them, so it is False."""
+    return False if WINDOWS else bool(st.st_mode & 0o022)
+
+
+def win_processes() -> list[tuple[int, int, float, str, str]]:  # pragma: no cover - Windows only
+    """Windows has no ps: (pid, parent pid, start time, program name, command line) of
+    every process, read with psutil, which is installed on Windows alone. [] when it
+    cannot be read. A process of another user has a name and no command line."""
+    try:
+        import psutil
+    except ImportError:
+        return []
+    out = []
+    for p in psutil.process_iter(["pid", "ppid", "create_time", "name", "cmdline"]):
+        i = p.info
+        out.append((i["pid"], i["ppid"] or 0, i["create_time"] or 0.0, i["name"] or "",
+                    subprocess.list2cmdline(i["cmdline"] or [])))
+    return out
+
+
 def nodename() -> str:
     """The network hostname, as os.uname() gives it."""
     uname = getattr(os, "uname", None)

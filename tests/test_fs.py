@@ -11,7 +11,7 @@ from aaw_core.host import fs
 def _tree(tmp_path):
     root = tmp_path / "home"
     (root / "proj" / ".git").mkdir(parents=True)
-    (root / "proj" / "notes.md").write_text("# notes\n", encoding="utf-8")
+    (root / "proj" / "notes.md").write_bytes(b"# notes\n")  # bytes: write_text makes it "\r\n" on Windows
     (root / "proj" / "data.bin").write_bytes(b"\x00\x01")
     (root / ".hidden").mkdir()
     (root / "zeta").mkdir()
@@ -129,7 +129,7 @@ def test_fetch_file_sends_a_rendition_of_a_large_image_when_asked(tmp_path, monk
         assert base64.b64decode(res["chunks"][0])[:2] == b"\xff\xd8"
 
 
-def test_save_attachment_writes_the_image_and_returns_a_path(tmp_path):
+def test_save_attachment_writes_the_image_and_returns_a_path(tmp_path, assert_mode):
     dest = str(tmp_path / "attach")
     img = b"\xff\xd8\xff" + b"jpeg-bytes" * 100  # stand-in bytes; the daemon never inspects them
     chunks = [base64.b64encode(img[i:i + 8]).decode() for i in range(0, len(img), 8)]
@@ -138,7 +138,7 @@ def test_save_attachment_writes_the_image_and_returns_a_path(tmp_path):
     assert res["path"].startswith(dest) and res["path"].endswith(".jpg")
     with open(res["path"], "rb") as f:
         assert f.read() == img
-    assert oct(os.stat(res["path"]).st_mode & 0o777) == "0o600"
+    assert_mode(res["path"], 0o600)
 
 
 def test_save_attachment_rejects_bad_type_and_oversize(tmp_path, monkeypatch):

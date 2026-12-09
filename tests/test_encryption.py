@@ -80,12 +80,12 @@ def test_decrypt_if_encrypted_is_fail_soft():
     assert decrypt_if_encrypted(ct, generate_key_b64()) == ct  # wrong key: leave it alone
 
 
-def test_load_or_create_key(tmp_path):
+def test_load_or_create_key(tmp_path, assert_mode):
     path = tmp_path / "state" / "session.key"
     key = load_or_create_key(path)
     assert len(base64.b64decode(key)) == KEY_BYTES
     assert path.read_text(encoding="utf-8") == key
-    assert oct(path.stat().st_mode & 0o777) == oct(0o600)
+    assert_mode(path, 0o600)
     assert load_or_create_key(path) == key  # stable on reload
     path.write_text(base64.b64encode(b"short").decode(), encoding="utf-8")
     fresh = load_or_create_key(path)  # a damaged key is set aside, so `aaw link` can go on
@@ -93,6 +93,7 @@ def test_load_or_create_key(tmp_path):
     assert (path.parent / "session.key.damaged").read_text(encoding="utf-8") == base64.b64encode(b"short").decode()
 
 
+@pytest.mark.unix_only
 def test_a_key_others_can_read_is_made_private(tmp_path):
     path = tmp_path / "session.key"
     key = load_or_create_key(path)
@@ -119,6 +120,7 @@ def test_key_generation_is_random():
     assert os.urandom  # the source of randomness we rely on
 
 
+@pytest.mark.unix_only
 def test_the_state_dir_is_made_private(tmp_path):
     """Review, 2026-12-06: ~/.aaw was 0755, so on a Linux box with an open home folder other
     accounts could read the plaintext feeds. A symlinked state dir is left alone."""

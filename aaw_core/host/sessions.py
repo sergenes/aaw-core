@@ -55,6 +55,8 @@ class Session:
 
 def _processes() -> list[tuple[int, str]]:
     """(pid, command line) of every process visible to this user."""
+    if compat.WINDOWS:
+        return [(pid, args) for pid, _, _, _, args in compat.win_processes() if args]
     try:
         # -ww: procps truncates args to 80 columns when stdout is not a tty (a service, CI)
         r = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,args="], capture_output=True, text=True,
@@ -188,6 +190,12 @@ def attach_command(project: str) -> str:
 def _daemon_processes(project: str) -> list[int]:
     """Pids of every daemon carrying exactly this session id."""
     needle = f"--project-id {project} --agent"
+    if compat.WINDOWS:
+        # A venv's python.exe is a launcher: it starts the real interpreter with the same
+        # command line and ends with it. The daemon is the one no other match started.
+        found = {pid: parent for pid, parent, _, _, args in compat.win_processes()
+                 if DAEMON_MODULE in args and needle in args}
+        return [pid for pid, parent in found.items() if parent not in found]
     return [pid for pid, args in _processes() if DAEMON_MODULE in args and needle in args]
 
 

@@ -7,13 +7,13 @@ from aaw_core.transport.base import decrypt_field
 KEY = generate_key_b64()
 
 
-def test_merge_decrypts_known_fields_and_is_0600(tmp_path):
+def test_merge_decrypts_known_fields_and_is_0600(tmp_path, assert_mode):
     d = tmp_path / "projects"
     doc = state.merge_project(d, "proj", {"status": "running", "project_path": encrypt("/home/me/proj", KEY)},
                               lambda v: decrypt_field(v, KEY))
     assert doc == {"project_id": "proj", "status": "running", "project_path": "/home/me/proj"}
     path = d / "proj.json"
-    assert oct(path.stat().st_mode & 0o777) == "0o600"
+    assert_mode(path, 0o600)
     state.merge_project(d, "proj", {"pending_question_id": "q1"})
     assert json.loads(path.read_text(encoding="utf-8"))["pending_question_id"] == "q1"
     assert json.loads(path.read_text(encoding="utf-8"))["status"] == "running"  # merged, not replaced

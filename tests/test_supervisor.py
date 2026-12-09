@@ -346,7 +346,7 @@ def test_restart_stuck_stands_down_under_memory_pressure(sup, monkeypatch):
 def test_heartbeat_reports_platform_and_agents(sup):
     sup.heartbeat()
     hb = sup.transport.computer_updates[-1]
-    assert hb["status"] == "online" and hb["platform"] in ("macos", "linux")
+    assert hb["status"] == "online" and hb["platform"] in ("macos", "linux", "windows")
     assert hb["detected_agents"] == ["claude", "codex"]
 
 

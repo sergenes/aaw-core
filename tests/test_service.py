@@ -7,6 +7,8 @@ import plistlib
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from aaw_core.host import service
 
 
@@ -28,6 +30,7 @@ def test_launchd_plist_is_valid_and_keeps_alive(tmp_path):
     assert plist["StandardOutPath"] == str(tmp_path / "supervisor.launchd.log")
 
 
+@pytest.mark.unix_only
 def test_unit_path_is_per_platform(monkeypatch):
     monkeypatch.setattr(service, "is_macos", lambda: True)
     assert service.unit_path() == Path.home() / "Library/LaunchAgents" / f"{service.LAUNCHD_LABEL}.plist"
@@ -44,6 +47,7 @@ def test_only_aaw_variables_are_captured(monkeypatch):
     assert service._aaw_env() == {"AAW_RELAY_URL": "wss://r"}
 
 
+@pytest.mark.unix_only
 def test_status_and_uninstall_without_a_unit(monkeypatch, tmp_path):
     monkeypatch.setattr(service, "unit_path", lambda: tmp_path / "missing.service")
     monkeypatch.setattr(service, "is_macos", lambda: False)
@@ -60,6 +64,7 @@ def test_start_hint_names_the_service_to_install_or_start(monkeypatch, tmp_path)
     assert "aaw service start" in service.start_hint()
 
 
+@pytest.mark.unix_only
 def test_linger_off_reads_loginctl(monkeypatch):
     import subprocess
     monkeypatch.setattr(service, "is_macos", lambda: False)
@@ -69,6 +74,7 @@ def test_linger_off_reads_loginctl(monkeypatch):
         assert service.linger_off() is off
 
 
+@pytest.mark.unix_only
 def test_linux_install_restarts_a_running_supervisor(monkeypatch, tmp_path):
     """Review R10 (2026-10-23): `enable --now` leaves an already running unit alone, so an
     upgrade reinstalled the unit while the old supervisor kept running the previous code.

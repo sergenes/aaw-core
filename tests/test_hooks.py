@@ -368,6 +368,7 @@ def test_the_clipboard_is_read_only_after_the_agents_own_copy():
     assert "over the" in logged[0]
 
 
+@pytest.mark.unix_only
 def test_reading_the_clipboard_asks_for_utf8(tmp_path, monkeypatch):
     """An agent started from a desktop app has no LANG; pbpaste then answers in an old
     encoding and every accent arrives as "?". The read sets LC_CTYPE itself."""
@@ -705,7 +706,8 @@ def test_process_table_reads_this_process():
 
     table = owner.process_table()
     parent, start, command = table[os.getpid()]
-    assert parent == os.getppid() and len(start.split()) == 5 and command
+    assert parent == os.getppid() and command
+    assert start if os.name == "nt" else len(start.split()) == 5  # ps prints a date; Windows gives seconds
 
 
 def test_preamble_drops_a_nested_agents_hook(monkeypatch, settings):

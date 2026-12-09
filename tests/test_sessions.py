@@ -178,6 +178,7 @@ def test_the_engine_offers_its_own_update_with_the_command_for_its_install(tmp_p
     assert pypi.calls == 1
 
 
+@pytest.mark.unix_only
 def test_the_engine_update_command_follows_how_it_was_installed(tmp_path, monkeypatch, settings):
     import urllib.request
     monkeypatch.setattr(sessions.Path, "home", lambda: tmp_path)
@@ -213,6 +214,7 @@ def test_scoot_update_stays_quiet_offline_and_when_switched_off(tmp_path, monkey
     assert sessions.version_tuple("0.9.0") < sessions.version_tuple("scoot 0.15.0")
 
 
+@pytest.mark.unix_only
 def test_scoot_update_command_follows_how_scoot_was_installed(tmp_path, monkeypatch):
     import zipfile
     exe = _scoot_on_path(monkeypatch, tmp_path, body="#!/opt/miniconda3/bin/python\nimport scootcli\n")
@@ -326,6 +328,7 @@ def test_start_ollama_on_request(monkeypatch, tmp_path):
 
 
 
+@pytest.mark.unix_only
 def test_the_attach_command_survives_zsh(tmp_path):
     """2026-12-06: "tmux attach -t =aaw-t-scoot2" typed into zsh said "zsh: aaw-t-scoot2
     not found": zsh reads a word that starts with "=" as a command's path. Quoted, the
@@ -339,6 +342,7 @@ def test_the_attach_command_survives_zsh(tmp_path):
         assert r.stdout.strip() == "tmux attach -t =aaw-t-scoot2" and r.returncode == 0
 
 
+@pytest.mark.unix_only
 def test_an_odd_session_name_stays_one_word():
     """Review, 2026-12-06: a session name with a quote in it must not end the quoting."""
     import subprocess

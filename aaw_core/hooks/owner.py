@@ -29,6 +29,7 @@ import json
 import os
 import subprocess
 
+from aaw_core import compat
 from aaw_core.config import Settings
 
 # Agents whose process layout was checked end to end; the others keep the old behavior.
@@ -39,6 +40,7 @@ from aaw_core.config import Settings
 # handled by codex_session() below.
 FILTERED_AGENTS = ("claude", "gemini")
 SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
+WINDOWS_SHELLS = frozenset({"cmd", "powershell", "pwsh"})
 _MAX_SESSIONS = 20  # /clear and /resume each add one; old ones stop mattering
 
 Table = dict[int, tuple[int, str, str]]  # pid -> (parent pid, start time, command name)
@@ -46,6 +48,8 @@ Table = dict[int, tuple[int, str, str]]  # pid -> (parent pid, start time, comma
 
 def process_table() -> Table:
     """Every process: its parent, start time and command name. {} when ps cannot be read."""
+    if compat.WINDOWS:
+        return {pid: (parent, f"{started:.3f}", name) for pid, parent, started, name, _ in compat.win_processes()}
     try:
         out = subprocess.run(["ps", "-axo", "pid=,ppid=,lstart=,comm="], capture_output=True, text=True, check=False,
                              timeout=5, env={**os.environ, "LC_ALL": "C"}).stdout
@@ -64,6 +68,9 @@ def process_table() -> Table:
 
 
 def _is_shell(command: str) -> bool:
+    if compat.WINDOWS:
+        name = os.path.basename(command).lower().removesuffix(".exe")
+        return name in SHELLS or name in WINDOWS_SHELLS
     return os.path.basename(command).lstrip("-") in SHELLS
 
 

@@ -40,7 +40,7 @@ def _send_all(dest, data: bytes, suffix: str, order=None, upload_id: str = UPLOA
 # ── fs: staging, assembly, and the rules ───────────────────────────────────────
 
 
-def test_a_file_in_parts_is_joined_in_order(tmp_path):
+def test_a_file_in_parts_is_joined_in_order(tmp_path, assert_mode):
     dest = str(tmp_path / "attach")
     data = os.urandom(fs.RAW_CHUNK * 3 + 1234)  # four parts, the last one short
     replies = _send_all(dest, data, "pdf", order=[2, 0, 3, 1])  # arrival order does not matter
@@ -51,7 +51,7 @@ def test_a_file_in_parts_is_joined_in_order(tmp_path):
     assert path.endswith(".pdf") and replies[-1]["size"] == len(data)
     with open(path, "rb") as f:
         assert f.read() == data
-    assert oct(os.stat(path).st_mode & 0o777) == "0o600"
+    assert_mode(path, 0o600)
     assert not os.listdir(os.path.join(dest, fs.ATTACH_PARTS_DIR))  # staging cleaned up
 
 

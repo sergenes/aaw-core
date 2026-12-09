@@ -170,6 +170,9 @@ def host(tmp_path, monkeypatch, live_relay):  # noqa: F811 - the imported fixtur
     fake = bin_dir / "claude"
     fake.write_text(FAKE_CLAUDE.format(python=sys.executable), encoding="utf-8")
     fake.chmod(0o755)
+    if os.name == "nt":  # no "#!" there: a .cmd next to it runs the script
+        (bin_dir / "claude.cmd").write_text(f'@"{sys.executable}" "%~dp0claude" %*\r\n', encoding="utf-8")
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
     agent_log = tmp_path / "claude.log"
     monkeypatch.setenv("FAKE_CLAUDE_LOG", str(agent_log))
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
