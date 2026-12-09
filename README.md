@@ -4,13 +4,13 @@
 [![tests](https://github.com/sergenes/aaw-core/actions/workflows/ci.yml/badge.svg)](https://github.com/sergenes/aaw-core/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey.svg)](https://github.com/sergenes/aaw-core#install)
-[![Agents](https://img.shields.io/badge/agents-Claude%20Code%20%7C%20Codex%20%7C%20Gemini%20%7C%20Grok%20%7C%20Cursor%20%7C%20scoot-orange.svg)](https://github.com/sergenes/aaw-core#supported-agents)
+[![Agents](https://img.shields.io/badge/agents-Claude%20Code%20%7C%20Codex%20%7C%20Gemini%20%7C%20Grok%20%7C%20Cursor%20%7C%20scoot%20%7C%20Copilot-orange.svg)](https://github.com/sergenes/aaw-core#supported-agents)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/sergenes/aaw-core/blob/main/LICENSE)
 
 What changed in each version: [GitHub Releases](https://github.com/sergenes/aaw-core/releases).
 
 **The open-source engine behind [Agents At Work](https://agentsatwork.app).**
-Run Claude Code, Codex, Gemini CLI, Grok, Cursor, and scoot on your own Mac or Linux box, and follow them from your phone: approve tool calls, answer questions, and send and schedule prompts, end-to-end encrypted.
+Run Claude Code, Codex, Gemini CLI, Grok, Cursor, scoot, and GitHub Copilot CLI on your own Mac or Linux box, and follow them from your phone: approve tool calls, answer questions, and send and schedule prompts, end-to-end encrypted.
 
 > **Status: beta.**
 > This is the engine behind the shipping Agents At Work apps: the Mac app bundles it, and the hosted relay runs it.
@@ -78,7 +78,7 @@ The one-line installer handles this for you.
 
 ```bash
 aaw status                          # the computer, the relay, and every session
-aaw start ~/my-project              # start a session (--agent codex, gemini, grok, cursor, scoot)
+aaw start ~/my-project              # start a session (--agent codex, gemini, grok, cursor, scoot, copilot)
 aaw stop my-project                 # stop one session
 aaw feed my-project                 # the conversation, paged; -f follows it live
 aaw send my-project "run the tests" # send a prompt
@@ -104,7 +104,7 @@ It is off until you turn it on with `aaw peers on`.
 - `aaw send --desktop <session> <text>` sends a prompt typed at the computer: unlike a plain `aaw send`, it does not turn mobile mode on.
 - In an app session (Claude Code with no terminal), `/model` asks which model on a card, and `/model <name>` changes to it.
 
-Every agent learns the commands by itself. Claude Code, Codex and scoot are told by a hook when a session starts.
+Every agent learns the commands by itself. Claude Code, Codex, scoot and Copilot are told by a hook when a session starts.
 Gemini, Grok and Cursor have no hook that can, so `aaw peers on` writes the same words where each reads its global instructions, and `aaw peers off` removes them: a file of its own in `~/.grok/rules` and `~/.cursor/rules`, and a marked block in `~/.gemini/GEMINI.md` (the rest of that file is yours and is not touched).
 The card is not a security wall: an agent with a shell could type into another session's terminal. It is the agreed road for agents that follow instructions, and your view of what crosses between sessions.
 
@@ -153,7 +153,7 @@ The phone is the primary channel, and the computer itself also gets a banner whe
 
 ## Supported agents
 
-Claude Code, Codex CLI, Gemini CLI, Grok CLI, Cursor, and [Scoot](https://github.com/sergenes/scootcli) (local models with Ollama, plus cloud models). Not affiliated with Anthropic, OpenAI, Google, xAI, Anysphere, or Ollama.
+Claude Code, Codex CLI, Gemini CLI, Grok CLI, Cursor, [Scoot](https://github.com/sergenes/scootcli) (local models with Ollama, plus cloud models), and GitHub Copilot CLI. Not affiliated with Anthropic, OpenAI, Google, xAI, Anysphere, or Ollama.
 
 `aaw status` says when PyPI has a newer aaw-core, and a newer scoot (scoot ships often), and prints the command that updates each the way it was installed.
 It asks PyPI at most once a day and sends nothing but the package name; set `AAW_NO_UPDATE_CHECK=1` to switch the check off.

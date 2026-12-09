@@ -391,7 +391,7 @@ def resumes_conversation(agent: str, project_dir) -> bool:
         return False
     if agent == "scoot":
         return has_scoot_history(Path(project_dir))
-    if agent in ("gemini", "grok", "cursor", "codex"):
+    if agent in ("gemini", "grok", "cursor", "codex", "copilot"):
         return False
     return has_claude_history(project_dir)
 
@@ -406,6 +406,8 @@ def agent_command(agent: str, project_dir) -> str:
         return "cursor-agent --trust"  # never bare "agent": Grok installs a binary by that name
     if agent == "codex":
         return "codex"
+    if agent == "copilot":
+        return "copilot"
     resume = " --continue" if resumes_conversation(agent, project_dir) else ""
     if agent == "scoot":
         return f"scoot --approval auto-read --scope anywhere{resume}"

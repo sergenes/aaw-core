@@ -193,7 +193,7 @@ def forward_text(transport: RelayTransport, session: str, agent: str, text: str,
 
 
 AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini CLI", "grok": "Grok",
-                "cursor": "Cursor", "scoot": "scoot"}
+                "cursor": "Cursor", "scoot": "scoot", "copilot": "GitHub Copilot"}
 
 
 def agent_label(agent: str) -> str:
@@ -249,9 +249,9 @@ REFUSAL_WINDOW_S = 25.0
 # its SessionStart hook; these agents run no such hook of ours (a new Codex hook loses
 # Codex's trust), so the daemon resets the feed when it delivers one. Commands typed in
 # the terminal itself are not seen. Captured 2026-12-06: Codex 0.162.1, Grok Build 2.0.13
-# (also `cursor-agent`), Gemini CLI 0.72.0.
+# (also `cursor-agent`), Gemini CLI 0.72.0; Copilot CLI 1.0.123 on 2026-12-09.
 RESET_COMMANDS = {"codex": ("/new", "/clear"), "grok": ("/new", "/clear"), "cursor": ("/new", "/clear"),
-                  "gemini": ("/clear",)}
+                  "gemini": ("/clear",), "copilot": ("/new", "/clear")}
 # What each agent prints when its context was compacted; no hook reports it, so the
 # daemon watches the screen after it delivers the command and posts the line.
 COMPACT_RESULTS = {
@@ -375,6 +375,34 @@ def watch_for_compact(transport: RelayTransport, agent: str, pane: str, turn_wat
         log(f"compact result posted: {line!r}")
     except Exception as e:  # noqa: BLE001
         log(f"could not post the compact result: {e}", err=True)
+
+
+COPILOT_NO_MODEL_NOTICE = ("Copilot has no model selected for this session, so it did not take your message. "
+                           "Pick a model, then send the message again.")
+
+
+def watch_for_copilot_without_model(transport: RelayTransport, session: str, agent: str, pane: str,
+                                    turn_watch: dict) -> None:
+    """Copilot answers a prompt with "No model is selected for this session" and leaves the
+    prompt in its input, where the next message would be typed behind it. Say what
+    happened, empty the input, and open the model picker, which arrives as a card."""
+    if agent != "copilot" or not turn_watch.get("text"):
+        return
+    if time.monotonic() - turn_watch.get("ts", 0) > REFUSAL_WINDOW_S:
+        turn_watch.clear()
+        return
+    if not detect.copilot_has_no_model(pane):
+        return
+    turn_watch.clear()
+    log("copilot has no model for this session: the prompt was not taken; opening /model")
+    try:
+        transport.write_event("message", {"role": "assistant", "content": COPILOT_NO_MODEL_NOTICE, "agent": agent})
+        transport.write_notification(COPILOT_NO_MODEL_NOTICE, level="error")
+    except Exception as e:  # noqa: BLE001
+        log(f"could not post the no-model notice: {e}", err=True)
+    tmux.send_keys(session, "C-u")
+    time.sleep(0.5)
+    tmux.send_text("/model", session, agent)
 
 
 def watch_for_refusal(transport: RelayTransport, settings: Settings, agent: str, pane: str,
@@ -922,6 +950,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                 # With room when a small terminal folds a dialog (tmux.dialog_pane).
                 pane = tmux.dialog_pane(session)
                 watch_for_refusal(transport, settings, agent, pane, turn_watch)
+                watch_for_copilot_without_model(transport, session, agent, pane, turn_watch)
                 watch_for_compact(transport, agent, pane, turn_watch)
                 if agent == "scoot":
                     scoot_model_seen = watch_scoot(transport, pane, turn_watch, scoot_model_seen)
@@ -1379,7 +1408,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--project-dir", metavar="PATH", required=True, help="the project folder the agent runs in")
     p.add_argument("--project-id", metavar="ID", default=None,
                    help="session identity (feed id, tmux name minus 'aaw-'); defaults to the folder basename")
-    p.add_argument("--agent", metavar="NAME", default="claude", help="claude, codex, gemini, grok, cursor, or scoot")
+    p.add_argument("--agent", metavar="NAME", default="claude", help="claude, codex, gemini, grok, cursor, scoot, or copilot")
     p.add_argument("--app", action="store_true",
                    help="an app session: run the agent as a child process, with no terminal (appdaemon.py)")
     p.add_argument("--new-agent", action="store_true",
