@@ -244,6 +244,31 @@ def start_daemon(settings: Settings, project_dir: Path, project: str, agent: str
     for pid in _daemon_processes(project):
         _terminate(pid, 2.0)
         out.append(f"  stopped an orphaned daemon (pid {pid})")
+    proc_pid, log_file = spawn_daemon(settings, project_dir, project, agent, new_agent)
+    out.append(f"  daemon started (pid {proc_pid}); log: {log_file}")
+    return out
+
+
+def refresh_daemon(settings: Settings, project_dir: Path, project: str, agent: str) -> list[str]:
+    """A fresh daemon for a live session, for the engine's own sake (the supervisor's start,
+    which follows an update): nobody asked for this one, so it must not cost the user work.
+
+    A terminal session's agent lives in tmux and does not notice. An app session's agent
+    is its daemon's child and ends with it, so while that agent works the daemon is left
+    alone and told to go when the turn is over (it starts its successor itself)."""
+    record = appsessions.read(settings, project) if appsessions.exists(settings, project) else None
+    if record and record.get("working") and daemon_pid(settings, project):
+        appsessions.write(settings, project, restart=True)
+        return [f"{project}: its agent is working; the daemon is replaced when the turn ends"]
+    return start_daemon(settings, project_dir, project, agent)
+
+
+def spawn_daemon(settings: Settings, project_dir: Path, project: str, agent: str,
+                 new_agent: bool = False) -> tuple[int, Path]:
+    """Start a daemon for this id and record its pid. Stops nothing: start_daemon does, and
+    a daemon that hands over to its successor is on its way out. Returns (pid, log file)."""
+    settings.run_dir.mkdir(parents=True, exist_ok=True)
+    settings.logs_dir.mkdir(parents=True, exist_ok=True)
     log_file = settings.daemon_log_file(project)
     _rotate_log(log_file)
     cmd = [sys.executable, "-m", DAEMON_MODULE, "--project-dir", str(project_dir),
@@ -255,9 +280,8 @@ def start_daemon(settings: Settings, project_dir: Path, project: str, agent: str
     with log_file.open("ab") as log:
         proc = compat.popen_detached(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                      close_fds=True)
-    pid_file.write_text(str(proc.pid), encoding="utf-8")
-    out.append(f"  daemon started (pid {proc.pid}); log: {log_file}")
-    return out
+    settings.daemon_pid_file(project).write_text(str(proc.pid), encoding="utf-8")
+    return proc.pid, log_file
 
 
 def stop_daemon(settings: Settings, project: str, grace: float = STOP_GRACE_S) -> list[str]:
