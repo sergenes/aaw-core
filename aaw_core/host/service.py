@@ -1,4 +1,5 @@
-"""The supervisor as a user service: a systemd user unit on Linux, a launchd agent on macOS.
+"""The supervisor as a user service: a systemd user unit on Linux, a launchd agent on macOS,
+a Task Scheduler task on Windows (``winservice``).
 
 Both run ``aaw supervisor`` at login and keep it alive. The unit is generated with the
 absolute path of this very ``aaw`` executable and the AAW_* variables present at
@@ -18,6 +19,7 @@ from pathlib import Path
 
 from aaw_core import compat
 from aaw_core.config import Settings
+from aaw_core.host import winservice
 
 SYSTEMD_UNIT = "aaw-supervisor"
 LAUNCHD_LABEL = "app.agentsatwork.core.supervisor"
@@ -40,6 +42,8 @@ def _aaw_env() -> dict[str, str]:
 
 
 def unit_path() -> Path:
+    if compat.WINDOWS:
+        return winservice.definition_path()
     if is_macos():
         return Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
     return Path.home() / ".config" / "systemd" / "user" / f"{SYSTEMD_UNIT}.service"
@@ -92,6 +96,9 @@ def _launchd_target() -> str:
 
 def install(settings: Settings) -> list[str]:
     """Write the unit and start it now. Returns the log lines."""
+    if compat.WINDOWS:
+        settings.logs_dir.mkdir(parents=True, exist_ok=True)
+        return winservice.install(_aaw_env())
     exe, env = aaw_executable(), _aaw_env()
     path = unit_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -149,7 +156,7 @@ def install(settings: Settings) -> list[str]:
 
 def linger_off() -> bool:
     """True when systemd stops this user's services at logout (Linux, lingering off)."""
-    if is_macos() or not shutil.which("loginctl"):
+    if compat.WINDOWS or is_macos() or not shutil.which("loginctl"):
         return False
     r = _run(["loginctl", "show-user", os.environ.get("USER") or str(compat.uid()), "-p", "Linger"])
     return r.returncode == 0 and r.stdout.strip() == "Linger=no"
@@ -168,6 +175,8 @@ def start_hint() -> str:
 
 
 def stop() -> str:
+    if compat.WINDOWS:
+        return winservice.stop()
     if is_macos():
         if not shutil.which("launchctl"):
             return "  no launchctl; nothing to stop"
@@ -180,6 +189,8 @@ def stop() -> str:
 
 
 def start() -> str:
+    if compat.WINDOWS:
+        return winservice.start()
     if is_macos():
         path = unit_path()
         if not path.exists():
@@ -193,6 +204,8 @@ def start() -> str:
 
 
 def uninstall() -> list[str]:
+    if compat.WINDOWS:
+        return winservice.uninstall()
     out = [stop()]
     path = unit_path()
     if path.exists():
@@ -204,6 +217,8 @@ def uninstall() -> list[str]:
 
 
 def status() -> str:
+    if compat.WINDOWS:
+        return winservice.status()
     path = unit_path()
     if not path.exists():
         return "not installed"

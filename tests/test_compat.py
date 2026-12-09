@@ -16,9 +16,14 @@ UNIX_ONLY = {"fcntl", "termios", "pwd", "grp", "resource"}
 UNIX_ONLY_OS = {"getuid", "geteuid", "uname", "WNOHANG", "fork", "setsid", "killpg", "getpgid"}
 
 
-def _sources():
+# Split by platform on purpose: the pty half runs only off Windows, where aaw-term's host
+# is tested (the engine uses aaw-term on Windows alone).
+PLATFORM_SPLIT = {PACKAGE / "compat.py", PACKAGE / "host" / "winterm" / "ptys.py"}
+
+
+def _sources(skip=PLATFORM_SPLIT):
     for path in sorted(PACKAGE.rglob("*.py")):
-        if path.name != "compat.py":
+        if path not in skip:
             yield path, ast.parse(path.read_text(encoding="utf-8"))
 
 
@@ -39,7 +44,7 @@ def test_text_files_are_opened_as_utf_8():
     """Windows reads text in its own code page unless told: an agent's screen with "❯"
     failed to decode there."""
     found = []
-    for path, tree in _sources():
+    for path, tree in _sources(skip={PACKAGE / "compat.py"}):
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and _text_call_without_encoding(node):
                 found.append(f"{path.name}:{node.lineno}")

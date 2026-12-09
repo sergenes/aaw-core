@@ -177,6 +177,8 @@ def session_path(project: str) -> str | None:
 def attach_command(project: str) -> str:
     # Quoted: zsh reads a word that starts with "=" as the path of a command by that name
     # ("zsh: aaw-x not found", 2026-12-06), and the "=" keeps tmux to the exact name.
+    if compat.WINDOWS:  # cmd and PowerShell take "=name" as it is
+        return f"{tmux.TERMINAL} attach -t ={tmux_session(project)}"
     return f"tmux attach -t {tmux.sh_quote('=' + tmux_session(project))}"
 
 
@@ -374,7 +376,7 @@ def start_session(settings: Settings, project_dir: Path, project: str, agent: st
     if appsessions.exists(settings, project):
         raise SessionError(f"{project} runs as an app session; stop it first (aaw stop {project})")
     appsessions.remove(settings, project)  # a terminal session from here on
-    if not shutil.which("tmux"):
+    if not compat.WINDOWS and not shutil.which("tmux"):  # Windows: aaw-term, installed with the engine
         raise SessionError("tmux is not installed (brew install tmux / apt install tmux)")
     if not settings.enabled_flag.exists():
         from aaw_core.host import service

@@ -27,7 +27,7 @@ from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
 
-from aaw_core import encryption
+from aaw_core import compat, encryption
 from aaw_core.config import Settings, load_settings, make_private
 from aaw_core.hooks.common import NO_KEY_MESSAGE, desktop_banner, read_key, set_mobile_mode
 from aaw_core.host import fs, hooks_installer, mempressure, sessions
@@ -55,7 +55,10 @@ MEMORY_PRESSURE_NOTICE = ("{name} is critically low on memory: agent sessions ma
 
 
 def platform_name() -> str:
-    return "macos" if sys.platform == "darwin" else "linux"
+    """What the phones read to pick the computer's icon and its hints: macos, windows or linux."""
+    if sys.platform == "darwin":
+        return "macos"
+    return "windows" if compat.WINDOWS else "linux"
 
 
 class Supervisor:
