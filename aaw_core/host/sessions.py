@@ -32,9 +32,9 @@ DAEMON_MODULE = "aaw_core.daemon"
 LOG_ROTATE_BYTES = 20 * 1024 * 1024
 STOP_GRACE_S = 8.0  # the daemon notices tmux is gone within ~3 s and writes "stopped" itself
 
-AGENTS = ("claude", "codex", "gemini", "grok", "cursor", "scoot")
+AGENTS = ("claude", "codex", "gemini", "grok", "cursor", "scoot", "copilot")
 AGENT_BINARIES = {"claude": "claude", "codex": "codex", "gemini": "gemini",
-                  "grok": "grok", "cursor": "cursor-agent", "scoot": "scoot"}
+                  "grok": "grok", "cursor": "cursor-agent", "scoot": "scoot", "copilot": "copilot"}
 
 
 class SessionError(Exception):

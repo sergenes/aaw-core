@@ -161,7 +161,7 @@ _RULE = re.compile(r"^\s*─{10,}\d*─?\s*$")
 
 
 def _menu_result(title: str, options: list[str], cursor: int | None, agent: str) -> dict | None:
-    if len(options) < 2 and agent != "grok":
+    if len(options) < 2 and agent not in ("grok", "copilot"):
         return None
     if not options:
         return None
@@ -283,6 +283,127 @@ def _scoot_model_list(lines: list[str]) -> dict | None:
             "cursor": cursor, "menu": True, "answer_text": "/model {}"}
 
 
+_COPILOT_PICKER_ROW = re.compile(r"^ (?P<cursor>❯| ) (?P<text>\S.*?)\s*$")
+# The edge of Copilot's input field and of a picker's search field: a rule on a dark
+# terminal, a shaded band ("╻▄▄▄", "╹▀▀▀") on a light one. Copilot asks the terminal for
+# its background when it starts and draws for it (seen 2026-12-09: a session started from
+# a light Terminal window had bands, one started detached had rules).
+_COPILOT_EDGE = re.compile(r"^[\s╻╹]*[─▄▀]{10,}\s*$")
+
+
+def _copilot_model_menu(lines: list[str]) -> dict | None:
+    """Copilot CLI's model picker (/model, seen with 1.0.123 on 2026-12-09): a list above a
+    search field, with a footer that offers "routing profile". A model's row has a second
+    column (its tier or status) and "❯" in front when the cursor is on it; a group's title
+    ("Local and self-hosted") and the models the plan does not include have one column,
+    and the cursor steps over them. The list scrolls: the card shows the rows on screen."""
+    lines = [ln.rstrip().rstrip("┃").rstrip() for ln in lines]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    footer = next((i for i in range(len(lines) - 1, max(-1, len(lines) - 5), -1) if "to navigate" in lines[i]), None)
+    legend = "\n".join(lines[footer:]) if footer is not None else ""
+    if "routing profile" not in legend or "enter to select" not in legend:
+        return None
+    # Above the legend: the search field between its two edges, whatever is typed in it.
+    field = [i for i in range(footer - 1, max(-1, footer - 6), -1) if lines[i].strip()][:3]
+    if len(field) < 3 or not _COPILOT_EDGE.match(lines[field[0]]) or not _COPILOT_EDGE.match(lines[field[2]]):
+        return None
+    options: list[str] = []
+    cursor = None
+    for ln in lines[max(0, field[2] - 40):field[2]]:
+        if _RULE.match(ln):
+            options, cursor = [], None  # what is above a rule is the picker's explanation
+            continue
+        m = _COPILOT_PICKER_ROW.match(ln)
+        if not m:
+            continue
+        # The arrows around the tier are drawn on the cursor's row only.
+        text = m.group("text").replace("← ", "").replace(" →", "").strip()
+        if m.group("cursor") == "❯":
+            cursor = len(options)
+        elif not re.search(r"\S\s{2,}\S", text):
+            continue
+        options.append(text)
+    if cursor is None:
+        return None
+    return _menu_result("Choose the model", options, cursor, "copilot")
+
+
+_COPILOT_ANSWER_ROW = re.compile(r"^ (?P<mark>[❯✓ ]) (?P<text>\S.*?)\s*$")
+COPILOT_OWN_ANSWER = re.compile(r"^Other \(type your answer", re.IGNORECASE)
+
+
+def _copilot_question(lines: list[str]) -> dict | None:
+    """A question Copilot asks with its ``ask_user`` tool (seen with 1.0.124 on
+    2026-12-09). It replaces the input field, between two edges:
+
+         Copilot needs information.
+         Which color should the button be?
+         Button color:
+           Red
+         ❯ Blue
+           Green
+           Other (type your answer)
+         ↑/↓ select · enter accept · ctrl+d decline · esc cancel
+
+    The answers are the indented rows, "❯" on the cursor's and "✓" on the one already
+    chosen; what stands above them is the question. The last row is for an answer in the
+    user's own words, which a card cannot carry yet: it is left out, and the rows before
+    it keep their places, so the cursor still walks to the right one."""
+    lines = [ln.rstrip().rstrip("┃").rstrip() for ln in lines]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    footer = next((i for i in range(len(lines) - 1, max(-1, len(lines) - 5), -1)
+                   if "enter accept" in lines[i] and "decline" in lines[i]), None)
+    if footer is None:
+        return None
+    rows: list[tuple[str, str]] = []
+    first = footer
+    for i in range(footer - 1, max(-1, footer - 20), -1):
+        if not lines[i].strip() and not rows:
+            continue  # the blank line above the key hints
+        m = _COPILOT_ANSWER_ROW.match(lines[i])
+        if not m or (m.group("mark") == " " and not lines[i].startswith("   ")):
+            break
+        rows.insert(0, (m.group("mark"), m.group("text")))
+        first = i
+    # A line of the question starts in the second column, as the cursor does: the rows end
+    # where a line without the cursor follows one that is not indented.
+    while rows and rows[0][0] != "❯" and not lines[first].startswith("   "):
+        rows.pop(0)
+        first += 1
+    marked = [k for k, (mark, _) in enumerate(rows) if mark == "❯"]
+    if len(marked) != 1:
+        return None
+    above: list[str] = []
+    for ln in reversed(lines[max(0, first - 12):first]):
+        if _COPILOT_EDGE.match(ln) or _RULE.match(ln):
+            break
+        if ln.strip():
+            above.insert(0, ln.strip())
+    above = [ln for ln in above if ln != "Copilot needs information."]
+    options = [text for _, text in rows if not COPILOT_OWN_ANSWER.match(text)]
+    if not options:
+        return None
+    question = "\n".join(above) or "Copilot asks"
+    return {"question": question, "options": options,
+            "hash": _md5("copilot-question\n" + question + "\n" + "\n".join(options)),
+            "structure": f"copilot-question;opts={len(options)}", "cursor": min(marked[0], len(options) - 1),
+            "menu": True, "arrows": True, "screen": True, "kind": "choice"}
+
+
+COPILOT_NO_MODEL = "No model is selected for this session"
+
+
+def copilot_has_no_model(pane: str) -> bool:
+    """Copilot refused the prompt in its input: "✗ No model is selected for this session.
+    Choose a model with /model." is the newest thing it said (a new folder's first session
+    can start without a model; seen 2026-12-09). The prompt stays in the input field."""
+    lines = pane.split("\n")
+    said = next((i for i in range(len(lines) - 1, -1, -1) if COPILOT_NO_MODEL in lines[i]), None)
+    return said is not None and not any("Model changed to" in ln for ln in lines[said + 1:])
+
+
 def detect_agent_menu(content: str, agent: str) -> dict | None:
     """A selection menu Codex, Gemini CLI or Grok Build opened (/model and the like), in
     the shape detect_permission_prompt returns for Claude Code's, with "arrows": the
@@ -297,6 +418,8 @@ def detect_agent_menu(content: str, agent: str) -> dict | None:
         found = _grok_build_menu(lines)
     elif agent == "scoot":
         return _scoot_model_list(lines)
+    elif agent == "copilot":
+        found = _copilot_model_menu(lines) or _copilot_question(lines)
     else:
         return None
     return found or detect_screen_question(content, agent)
@@ -314,7 +437,7 @@ def detect_screen_question(content: str, agent: str) -> dict | None:
     question on the phone or the Mac (2026-12-06); Gemini and Grok Build ask theirs the
     same way when no hook decides. The specific readers go first; this is what is left.
     The answer walks the cursor from where it is when the answer comes."""
-    if agent not in ("codex", "gemini", "grok", "cursor"):
+    if agent not in ("codex", "gemini", "grok", "cursor", "copilot"):
         return None
     if detect_trust_dialog(content, agent) or (agent == "codex" and detect_codex_update_dialog(content)):
         return None  # their own readers answer these
@@ -322,7 +445,9 @@ def detect_screen_question(content: str, agent: str) -> dict | None:
     while lines and not lines[-1].strip():
         lines.pop()
     def inner(ln: str) -> str:
-        return ln.strip().strip("│┃").strip()
+        s = ln.strip().strip("│┃").strip()
+        # Copilot draws a box inside the dialog's box, and a scroll bar next to both.
+        return s.strip("│┃").strip() if agent == "copilot" else s
     # the bottom-most run of numbered rows, and what lies below it
     last = next((i for i in range(len(lines) - 1, max(-1, len(lines) - 8), -1)
                  if _QUESTION_ROW.match(inner(lines[i]))), None)
@@ -353,6 +478,12 @@ def detect_screen_question(content: str, agent: str) -> dict | None:
     above: list[str] = []
     for ln in reversed(lines[max(0, first - 14):first]):
         s = inner(ln)
+        if agent == "copilot":
+            if ln.lstrip().startswith("╭"):  # the top of the dialog's own box
+                break
+            if not set(s) <= set("─╭╮╰╯ "):  # the rules and the inner box's frame say nothing
+                above.insert(0, s)
+            continue
         if s.startswith(("•", "›", "✦")) or _RULE.match(ln):
             break
         above.insert(0, s)
@@ -360,7 +491,9 @@ def detect_screen_question(content: str, agent: str) -> dict | None:
     if q is None:
         q = next((k for k in range(len(above) - 1, -1, -1) if above[k]), None)
     title = above[q] if q is not None else "Choose one"
-    context = [ln for ln in (above[q + 1:] if q is not None else []) if ln][:8]
+    # Copilot says what the question is about (a title, the command) before it asks.
+    around = above[:q] if agent == "copilot" else above[q + 1:]
+    context = [ln for ln in (around if q is not None else []) if ln][:8]
     options = [_SHORTCUT.sub("", text) for _, text, _ in rows]
     yes_no = any(re.match(r"yes\b", o, re.IGNORECASE) for o in options) and \
         any(re.match(r"no\b", o, re.IGNORECASE) for o in options)
@@ -613,6 +746,35 @@ def detect_grok_trust_dialog(pane: str) -> dict | None:
             "keys": {GROK_TRUST_YES: ["y"], GROK_TRUST_NO: ["n"]}}
 
 
+COPILOT_TRUST_QUESTION = "Do you trust the files in this folder?"
+
+
+def detect_copilot_trust_dialog(pane: str) -> dict | None:
+    """Copilot CLI's question on the first open of a folder: a numbered menu in a box (Yes,
+    Yes and remember this folder, No), ❯ on the selected row, arrow keys and Enter (seen
+    with 1.0.123, 2026-12-09). Returns the same shape as the Claude one."""
+    if COPILOT_TRUST_QUESTION not in pane or "Confirm folder trust" not in pane:
+        return None
+    rows, selected = [], 0
+    after = pane.split(COPILOT_TRUST_QUESTION, 1)[1]
+    for ln in after.split("\n"):
+        m = _QUESTION_ROW.match(ln.strip().strip("│┃").strip())
+        if m and int(m.group("n")) == len(rows) + 1:
+            if m.group("cursor"):
+                selected = len(rows)
+            rows.append(_SHORTCUT.sub("", m.group("text")).strip())
+    if len(rows) < 2:
+        return None
+    question = ("Copilot asks whether to trust the files in this folder. In a trusted folder it can read files and, "
+                "with your permission, edit them or run code and shell commands.")
+    keys = {}
+    for i, row in enumerate(rows):
+        move = "Down" if i > selected else "Up"
+        keys[row] = [move] * abs(i - selected) + ["Enter"]
+    return {"question": question, "options": rows, "folder": "",
+            "hash": hashlib.sha1(f"trust:copilot:{'|'.join(rows)}".encode()).hexdigest(), "keys": keys}
+
+
 def detect_trust_dialog(pane: str, agent: str) -> dict | None:
     """The agent's own "trust this folder" question, for the agents that ask one (Codex
     and Cursor are started trusting; scoot does not ask). {question, options, folder,
@@ -623,6 +785,8 @@ def detect_trust_dialog(pane: str, agent: str) -> dict | None:
         return detect_gemini_trust_dialog(pane)
     if agent == "grok":
         return detect_grok_trust_dialog(pane)
+    if agent == "copilot":
+        return detect_copilot_trust_dialog(pane)
     return None
 
 
@@ -770,6 +934,12 @@ def _other_agent_idle(pane: str, agent: str) -> bool:
     if agent in ("grok", "cursor"):
         return (any("[unified]" in ln for ln in tail) and "Ctrl+c:cancel" not in pane
                 and any(re.match(r"^│\s*❯", ln) for ln in tail))
+    if agent == "copilot":
+        # The input field sits between its two edges above the footer, also while a turn
+        # runs; the footer then reads "Working ... ctrl+c interrupt". A dialog replaces the
+        # field. A picker's search field looks like it; its footer ends "esc to cancel".
+        return (len(tail) >= 4 and "ctrl+c interrupt" not in tail[-1] and "esc to cancel" not in tail[-1]
+                and bool(_COPILOT_EDGE.match(tail[-2])) and any(_COPILOT_EDGE.match(ln) for ln in tail[-8:-2]))
     return False
 
 
@@ -1067,6 +1237,11 @@ def interrupt_key(pane: str, agent: str) -> str | None:
             return "C-c"
         if "[unified]" in footer or "Shift+Tab:mode" in footer:  # Grok Build at rest
             return None
+    if agent == "copilot":
+        # Copilot ignores Escape mid-turn too and stops on Ctrl+C, which its footer offers
+        # only while a turn runs (1.0.123, 2026-12-09); at rest there is nothing to stop.
+        rows = [ln for ln in pane.splitlines() if ln.strip()]
+        return "C-c" if rows and "ctrl+c interrupt" in rows[-1] else None
     return "Escape"
 
 
