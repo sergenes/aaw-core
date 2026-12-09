@@ -81,3 +81,15 @@ def test_activity_time_moves_with_events_not_with_status_changes(tmp_path):
     t.write_event("notification", {"message": "waiting", "level": "info"})
     assert [f["type"] for f in sent] == ["event", "state", "event"]  # the message stamps, the notice does not
     assert sent[1]["fields"]["last_event_ts"] is not None
+
+
+def test_a_project_id_from_the_relay_never_leaves_the_mirror_folder(tmp_path):
+    """`../config` as an id wrote the mirrored document over ~/.aaw/config.json."""
+    mirror = tmp_path / "projects"
+    (tmp_path / "config.json").write_text("{}")
+    state.replace_projects(mirror, {"../config": {"status": "running"}, "ok": {"status": "running"}})
+    assert (tmp_path / "config.json").read_text() == "{}"
+    assert set(state.read_projects(mirror)) == {"ok"}
+    state.remove_project(mirror, "../config")
+    assert (tmp_path / "config.json").exists()
+    assert state.read_project(mirror, "../config") == {}

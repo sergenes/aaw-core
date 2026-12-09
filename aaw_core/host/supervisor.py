@@ -33,6 +33,7 @@ from aaw_core.hooks.common import NO_KEY_MESSAGE, desktop_banner, read_key, set_
 from aaw_core.host import fs, hooks_installer, mempressure, sessions
 from aaw_core.host.identity import load_identity
 from aaw_core.host.session_id import resolve
+from aaw_core.host.state import safe_id
 from aaw_core.transport.relay import RelayTransport
 
 HEARTBEAT_EVERY = 60
@@ -62,7 +63,13 @@ class Supervisor:
         self.settings = settings
         self.running = True
         self.session_lock = threading.Lock()  # daemons are started by duties and by requests
+        # Session requests wait here for the session lock on a thread of their own
+        # (_session_loop), once run() has started it; before that they are answered inline.
+        self.session_requests: queue.Queue | None = None
         self.transport = transport
+        if transport is not None and getattr(transport, "serves_requests", True) is False:
+            # A transport that does not say `serves` is handed no requests by the relay.
+            transport.serves_requests = True
         self.enc_key = read_key(settings)
         self.cache: dict[str, dict] = {}  # project id -> {status, agent, path, pending_question_id}
         self.missing_streak: dict[str, int] = {}
@@ -102,7 +109,7 @@ class Supervisor:
                 self.transport = RelayTransport(
                     relay_url=self.settings.relay_url, token=ident.token, computer_id=ident.computer_id,
                     project_id=SUPERVISOR_PROJECT, sessions_dir=self.settings.sessions_dir,
-                    computer_name=ident.computer_name, enc_key=self.enc_key,
+                    computer_name=ident.computer_name, enc_key=self.enc_key, serves_requests=True,
                 ).start()
                 return True
             if time.time() - warned > 60:
@@ -162,7 +169,7 @@ class Supervisor:
             pid: {"status": d.get("status") or "running", "agent": d.get("agent"),
                   "path": self.decrypt(d.get("project_path")),
                   "pending_question_id": d.get("pending_question_id") or ""}
-            for pid, d in docs.items() if not pid.startswith("_")
+            for pid, d in docs.items() if not pid.startswith("_") and safe_id(pid)
         }
         try:
             self.transport.mirror_projects(docs)
@@ -296,17 +303,26 @@ class Supervisor:
             except queue.Empty:
                 return
             block = False  # only the first get waits; the rest drain what is there
-            payload = frame.get("payload") or {}
-            kind = frame.get("kind") or ""
-            if kind.startswith(GUEST_PREFIX):
-                reply = self.handle_guest_request(kind[len(GUEST_PREFIX):], payload, frame.get("scope"))
-            elif kind in SESSION_REQUESTS:
-                with self.session_lock:
-                    reply = self.handle_request(kind, payload)
-            else:
+            if (frame.get("kind") or "") in SESSION_REQUESTS and self.session_requests is not None:
+                # The duties hold the session lock for as long as they run (170 s once,
+                # 2026-12-08, on a Mac out of memory), and a folder listing queued behind
+                # one session request waited with it.
+                self.session_requests.put(frame)
+                continue
+            self.answer(frame)
+
+    def answer(self, frame: dict) -> None:
+        payload = frame.get("payload") or {}
+        kind = frame.get("kind") or ""
+        if kind.startswith(GUEST_PREFIX):
+            reply = self.handle_guest_request(kind[len(GUEST_PREFIX):], payload, frame.get("scope"))
+        elif kind in SESSION_REQUESTS:
+            with self.session_lock:
                 reply = self.handle_request(kind, payload)
-            for part in (self.response_parts(reply) if payload.get("parts") else [reply]):
-                self.transport.respond(frame, part)
+        else:
+            reply = self.handle_request(kind, payload)
+        for part in (self.response_parts(reply) if payload.get("parts") else [reply]):
+            self.transport.respond(frame, part)
 
     def _serve_loop(self) -> None:
         while self.running:
@@ -314,6 +330,15 @@ class Supervisor:
                 self.serve_requests(wait=1)
             except Exception as e:  # noqa: BLE001 - one bad request must not end the thread
                 self.log(f"request thread: {e}")
+
+    def _session_loop(self) -> None:
+        while self.running:
+            try:
+                self.answer(self.session_requests.get(timeout=1))
+            except queue.Empty:
+                continue
+            except Exception as e:  # noqa: BLE001 - one bad request must not end the thread
+                self.log(f"session request thread: {e}")
 
     def handle_request(self, kind: str, payload: dict) -> dict:
         """Answer one request. Every error is a result code the phone renders; nothing
@@ -598,6 +623,8 @@ class Supervisor:
         self.refresh_cache()
         self.restart_all_daemons()
 
+        self.session_requests = queue.Queue()
+        threading.Thread(target=self._session_loop, name="aaw-session-requests", daemon=True).start()
         threading.Thread(target=self._serve_loop, name="aaw-requests", daemon=True).start()
         last_hb = time.time()
         last_wd = time.time()

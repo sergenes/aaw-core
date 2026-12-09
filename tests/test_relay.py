@@ -15,6 +15,7 @@ from starlette.testclient import TestClient
 from websockets.sync.client import connect as ws_connect
 
 from aaw_core.encryption import decrypt, generate_key_b64, is_encrypted
+from aaw_core.relay import server
 from aaw_core.relay.server import StalePushToken, create_app
 from aaw_core.transport.base import make_command
 from aaw_core.transport.relay import RelayTransport, new_token
@@ -455,7 +456,8 @@ def test_projects_listing_and_request_response_routing(relay):
 
 def test_transport_serves_requests_and_lists_projects(live_relay, tmp_path):
     rt = RelayTransport(relay_url=live_relay, token=new_token(), computer_id="mac-2", project_id="_supervisor",
-                        sessions_dir=tmp_path / "sessions", computer_name="box", enc_key=KEY).start()
+                        sessions_dir=tmp_path / "sessions", computer_name="box", enc_key=KEY,
+                        serves_requests=True).start()
     try:
         assert rt.wait_connected(10)
         phone = _phone_connect(live_relay, rt.register_phone_token())
@@ -472,6 +474,200 @@ def test_transport_serves_requests_and_lists_projects(live_relay, tmp_path):
         phone.close()
     finally:
         rt.stop()
+
+
+
+def _transport(url, tmp_path, token, project_id, *, serves=False):
+    return RelayTransport(relay_url=url, token=token, computer_id="mac-9", project_id=project_id,
+                          sessions_dir=tmp_path / project_id, computer_name="box", enc_key=KEY,
+                          serves_requests=serves).start()
+
+
+def test_requests_go_to_the_supervisor_alone(live_relay, tmp_path):
+    """A session daemon's socket is a computer socket too; a phone request reaches only the
+    supervisor's, which said `serves` in its hello."""
+    token = new_token()
+    sup = _transport(live_relay, tmp_path, token, "_supervisor", serves=True)
+    daemon = _transport(live_relay, tmp_path, token, "proj")
+    try:
+        assert sup.wait_connected(10) and daemon.wait_connected(10)
+        phone = _phone_connect(live_relay, sup.register_phone_token())
+        phone.send(json.dumps({"type": "request", "req": "r1", "kind": "fs_browse", "payload": {}}))
+        frame = sup.requests.get(timeout=5)
+        assert frame["req"] == "r1"
+        sup.respond(frame, {"entries": []})
+        assert _recv_until(phone, lambda f: f.get("type") == "response")["req"] == "r1"
+        assert daemon.requests.empty()
+        phone.close()
+    finally:
+        sup.stop()
+        daemon.stop()
+
+
+def _hello(ws, serves=None, token="ctok"):
+    hello = {"type": "hello", "role": "computer", "token": token, "computer_id": "c1", "computer_name": "box"}
+    if serves is not None:
+        hello["serves"] = serves
+    ws.send_json(hello)
+    assert ws.receive_json()["type"] == "welcome"
+
+
+def _settled(ws):
+    """A ping/pong barrier: the relay has handled everything this socket sent before it."""
+    ws.send_json({"type": "ping"})
+    assert ws.receive_json() == {"type": "pong"}
+
+
+def _gone(relay, count):
+    """Wait until the relay has only `count` live sockets for c1 (a close is seen a moment later)."""
+    assert _poll_until(lambda: len(relay.app.state.relay.live.get("c1", {})) == count or None)
+
+
+BROWSE = {"type": "request", "req": "q1", "kind": "fs_browse", "payload": {}}
+OFFLINE = {"type": "response", "req": "q1", "kind": "fs_browse", "payload": {"error": "offline"}}
+
+
+def test_a_request_while_the_supervisor_is_away_is_answered_offline_at_once(relay):
+    """The daemons are still connected, but nobody there answers: the phone hears `offline`
+    now instead of waiting out its timeout. When the supervisor is back, it is asked again."""
+    with relay.websocket_connect("/v1/ws") as daemon:
+        _hello(daemon, serves=False)
+        register_phone(daemon)
+        with relay.websocket_connect("/v1/ws") as phone:
+            hello_phone(phone, "ptok")
+            with relay.websocket_connect("/v1/ws") as sup:
+                _hello(sup, serves=True)
+                phone.send_json(BROWSE)
+                assert sup.receive_json()["req"] == "q1"
+            _gone(relay, 2)
+            phone.send_json(BROWSE)
+            assert phone.receive_json() == OFFLINE
+            with relay.websocket_connect("/v1/ws") as sup:
+                _hello(sup, serves=True)
+                phone.send_json(BROWSE)
+                assert sup.receive_json()["req"] == "q1"
+        _settled(daemon)  # nothing but the pong reached the daemon: no request ever did
+
+
+def test_an_engine_put_back_to_an_older_version_is_served_the_old_way(relay):
+    """Nothing is remembered about a computer: once its 0.1.35 supervisor is gone and an
+    older one (no `serves`) connects, the request reaches it, and it answers."""
+    with relay.websocket_connect("/v1/ws") as daemon:
+        _hello(daemon, serves=False)  # a daemon the newer engine left running
+        register_phone(daemon)
+        with relay.websocket_connect("/v1/ws") as sup:
+            _hello(sup, serves=True)
+        _gone(relay, 1)
+        with relay.websocket_connect("/v1/ws") as old, relay.websocket_connect("/v1/ws") as phone:
+            _hello(old)
+            hello_phone(phone, "ptok")
+            phone.send_json(BROWSE)
+            assert old.receive_json()["req"] == "q1"
+            old.send_json({"type": "response", "req": "q1", "kind": "fs_browse", "payload": {"entries": []}})
+            assert phone.receive_json()["payload"] == {"entries": []}
+
+
+def test_two_supervisor_sockets_get_one_request_between_them(relay):
+    with relay.websocket_connect("/v1/ws") as first, relay.websocket_connect("/v1/ws") as second:
+        _hello(first, serves=True)
+        _hello(second, serves=True)
+        register_phone(first)
+        with relay.websocket_connect("/v1/ws") as phone:
+            hello_phone(phone, "ptok")
+            phone.send_json(BROWSE)
+            assert second.receive_json()["req"] == "q1"
+            _settled(first)
+
+
+def test_an_answer_returns_to_the_phone_that_asked(relay):
+    """A file part is 0.7 MB: the owner's other phone is not sent it."""
+    with relay.websocket_connect("/v1/ws") as sup:
+        _hello(sup, serves=True)
+        register_phone(sup, "p1")
+        register_phone(sup, "p2")
+        with relay.websocket_connect("/v1/ws") as asker, relay.websocket_connect("/v1/ws") as other:
+            hello_phone(asker, "p1")
+            hello_phone(other, "p2")
+            asker.send_json(BROWSE)
+            assert sup.receive_json()["req"] == "q1"
+            sup.send_json({"type": "response", "req": "q1", "kind": "fs_browse", "payload": {"entries": []}})
+            assert asker.receive_json()["payload"] == {"entries": []}
+            _settled(other)
+
+
+def test_acks_never_close_the_socket_and_never_move_the_cursor_back(relay):
+    """The apps up to 2.19 ack every event, one task each: a catch-up of a long feed passed
+    the frame budget and the phone was disconnected, and a late low ack replayed old events."""
+    with relay.websocket_connect("/v1/ws") as comp:
+        hello_computer(comp)
+        register_phone(comp)
+        for n in range(3):
+            comp.send_json({"type": "event", "project_id": "p", "event": event(f"e{n}")})
+        _settled(comp)
+        with relay.websocket_connect("/v1/ws") as phone:
+            hello_phone(phone, "ptok")
+            for _ in range(server.FRAMES_PER_MINUTE + 50):
+                phone.send_json({"type": "ack", "project_id": "p", "seq": 3})
+            phone.send_json({"type": "ack", "project_id": "p", "seq": 1})
+            _settled(phone)
+            phone.send_json({"type": "subscribe", "project_id": "p"})
+            _settled(phone)  # nothing replayed: the cursor stayed at 3
+
+
+def test_a_subscribe_replays_the_newest_events_only(relay, monkeypatch):
+    monkeypatch.setattr(server, "REPLAY_MAX_EVENTS", 2)
+    with relay.websocket_connect("/v1/ws") as comp:
+        hello_computer(comp)
+        register_phone(comp)
+        for n in range(5):
+            comp.send_json({"type": "event", "project_id": "p", "event": event(f"e{n}")})
+        _settled(comp)
+        with relay.websocket_connect("/v1/ws") as phone:
+            hello_phone(phone, "ptok")
+            phone.send_json({"type": "subscribe", "project_id": "p"})
+            assert [phone.receive_json()["seq"] for _ in range(2)] == [4, 5]
+            _settled(phone)
+
+
+def test_a_project_id_that_names_another_folder_is_refused(relay):
+    """The id becomes a file name on the computer: `../config` wrote over ~/.aaw/config.json."""
+    with relay.websocket_connect("/v1/ws") as comp:
+        hello_computer(comp)
+        for bad in ("../config", "a/b", "a\\b", ".hidden", "a\x00b"):
+            comp.send_json({"type": "state", "project_id": bad, "fields": {"status": "running"}})
+            assert comp.receive_json()["message"] == "invalid project id"
+        comp.send_json({"type": "projects", "req": "r"})
+        assert comp.receive_json()["projects"] == {}
+
+
+def test_project_documents_are_counted_and_capped(relay, monkeypatch):
+    monkeypatch.setattr(server, "PROJECTS_MAX", 2)
+    monkeypatch.setattr(server, "DOC_MAX_BYTES", 200)
+    with relay.websocket_connect("/v1/ws") as comp:
+        hello_computer(comp)
+        for pid in ("a", "b"):
+            comp.send_json({"type": "state", "project_id": pid, "fields": {"status": "running"}})
+        comp.send_json({"type": "state", "project_id": "c", "fields": {"status": "running"}})
+        assert comp.receive_json()["message"] == "storage quota exceeded"
+        comp.send_json({"type": "state", "project_id": "a", "fields": {"big": "x" * 300}})
+        assert comp.receive_json()["message"] == "storage quota exceeded"
+        comp.send_json({"type": "state", "project_id": "a", "fields": {"status": "stopped"}})  # an update still fits
+        comp.send_json({"type": "projects", "req": "r"})
+        assert comp.receive_json()["projects"] == {"a": {"status": "stopped"}, "b": {"status": "running"}}
+
+
+def test_a_pairing_code_nobody_scanned_lapses_and_a_used_one_does_not(relay, monkeypatch):
+    with relay.websocket_connect("/v1/ws") as comp:
+        hello_computer(comp)
+        register_phone(comp, "used")
+        register_phone(comp, "unused")
+        with relay.websocket_connect("/v1/ws") as phone:
+            assert hello_phone(phone, "used")["type"] == "welcome"
+        monkeypatch.setattr(server, "PAIRING_CODE_TTL_S", -1)
+        with relay.websocket_connect("/v1/ws") as phone:
+            assert hello_phone(phone, "used")["type"] == "welcome"
+        with relay.websocket_connect("/v1/ws") as phone:
+            assert "expired" in hello_phone(phone, "unused")["message"]
 
 
 def test_auto_approve_skips_permission_pushes_but_not_choices(relay):
