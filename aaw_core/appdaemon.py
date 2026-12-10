@@ -757,8 +757,13 @@ class AppSession:
         self.current = None
         self.prompts_waiting, self.in_turn = 0, False
         update_subagents(self.settings, self.project_id, clear=True)
-        if not self.start_agent(str(record.get("conversation") or "") or None):
+        conversation = str(record.get("conversation") or "") or None
+        if not self.start_agent(conversation):
             self.ended("could not be restarted")
             return
         self.transport.set_project_status("idle", pending_question_id="")
         self.transport.update_project(background_agents=[])
+        # With no terminal to redraw, nothing else shows that the restart happened.
+        self.transport.write_notification(
+            "Claude Code was started again. " + ("It continues this conversation." if conversation
+                                                 else "This is a new conversation."), level="info")

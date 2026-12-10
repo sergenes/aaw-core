@@ -413,6 +413,11 @@ class RelayTransport:
         """Wipe this project's retained feed on the relay (the user ran /clear in the agent)."""
         self._send({"type": "clear_events", "project_id": self.project_id})
 
+    def delete_project(self) -> None:
+        """Forget this session on the relay: its document, feed, commands and cursors. The
+        relay tells the phones, which drop it from their lists (`aaw remove`)."""
+        self._send({"type": "project_delete", "project_id": self.project_id})
+
     def list_projects(self) -> dict[str, dict]:
         """Every project document of this computer, by project id (live and stopped sessions)."""
         reply = self._request({"type": "projects"})
