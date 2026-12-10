@@ -1,0 +1,133 @@
+"""What Windows lacked next to macOS and Linux: keep-awake, the clipboard card, and the
+update hints. The Windows branches are reached here by saying the system is Windows, so
+they are tested on every system; the calls only Windows has are tried in its CI job."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+
+import pytest
+
+from aaw_core import compat
+from aaw_core.config import Settings
+from aaw_core.hooks import on_post_tool
+from aaw_core.host import sessions, winawake
+
+
+@pytest.fixture
+def windows(monkeypatch):
+    monkeypatch.setattr(compat, "WINDOWS", True)
+    monkeypatch.setattr(on_post_tool, "WINDOWS", True)
+
+
+# ── keep-awake ───────────────────────────────────────────────────────────────
+
+
+def test_macos_and_linux_keep_their_own_keep_awake_tools():
+    cmd = sessions._keep_awake_cmd()
+    if sys.platform == "darwin":
+        assert cmd == ["caffeinate", "-d", "-i", "-m", "-s"]
+    elif not compat.WINDOWS:
+        assert cmd is None or cmd[0] == "systemd-inhibit"
+
+
+def test_windows_keeps_awake_with_a_process_of_the_engines_own(windows):
+    assert sessions._keep_awake_cmd() == [sys.executable, "-m", "aaw_core.host.winawake"]
+
+
+def test_a_keep_awake_helper_already_running_on_windows_is_adopted(windows, tmp_path, monkeypatch):
+    settings = Settings(state_dir=tmp_path, relay_url=None, computer_name="box", keep_awake=True)
+    started = []
+    monkeypatch.setattr(compat, "popen_detached", lambda cmd, **kw: started.append(cmd))
+    # as Windows reports it: the path to python.exe quoted, because it has a space in it
+    monkeypatch.setattr(sessions, "_processes", lambda: [
+        (11, r'"C:\Users\a b\AppData\Local\AgentBridge\python\python.exe" -m aaw_core.host.winawake'),
+        (12, r"C:\Windows\System32\notepad.exe winawake.txt")])
+    assert "pid 11, adopted" in sessions.start_keep_awake(settings)
+    assert started == [] and settings.keep_awake_pid_file.read_text(encoding="utf-8") == "11"
+
+
+@pytest.mark.unix_only
+def test_the_windows_helper_refuses_to_run_elsewhere():
+    r = subprocess.run([sys.executable, "-m", "aaw_core.host.winawake"], capture_output=True, text=True, timeout=30,
+                       check=False)
+    assert r.returncode == 2 and "for Windows" in r.stderr
+    assert winawake.ES_CONTINUOUS | winawake.ES_SYSTEM_REQUIRED == 0x80000001
+
+
+# ── the clipboard card ───────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("command", [
+    "echo hi | clip",
+    r"type post.txt | C:\Windows\System32\clip.exe",
+    r'type post.txt | "C:\Windows\System32\clip.exe"',
+    'Set-Clipboard -Value "the post"',
+    "Get-Content post.txt | set-clipboard",
+    "$post | scb",
+])
+def test_a_windows_command_that_writes_the_clipboard_is_recognized(windows, command):
+    assert on_post_tool.copies_to_clipboard(command)
+
+
+@pytest.mark.parametrize("command", ["Get-Clipboard", "echo 'use clip to copy'", "git clip-list", "npm test"])
+def test_a_windows_command_that_only_reads_or_mentions_it_is_not(windows, command):
+    assert not on_post_tool.copies_to_clipboard(command)
+
+
+@pytest.mark.unix_only
+def test_clip_is_not_a_clipboard_tool_on_macos_and_linux():
+    assert not on_post_tool.copies_to_clipboard("echo hi | clip")
+    assert not on_post_tool.copies_to_clipboard('Set-Clipboard -Value "x"')
+
+
+def test_windows_reads_the_clipboard_through_powershell_as_utf8(windows, monkeypatch):
+    seen = []
+
+    def run(cmd, **kw):
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="The post: café\r\nline two\r\n".encode(), stderr=b"")
+
+    monkeypatch.setattr(on_post_tool.shutil, "which", lambda name: name)
+    monkeypatch.setattr(on_post_tool.subprocess, "run", run)
+    assert on_post_tool.read_clipboard() == "The post: café\r\nline two"  # PowerShell's own last line break is dropped
+    assert seen[0][0] == "powershell.exe" and "Get-Clipboard -Raw" in seen[0][-1] and "UTF8" in seen[0][-1]
+
+
+# ── the update hints ─────────────────────────────────────────────────────────
+
+LOCAL = r"C:\Users\ann\AppData\Local"
+
+
+def test_the_engine_inside_the_windows_app_is_updated_by_the_app():
+    app = LOCAL + r"\AgentBridge\python"
+    exe = app + r"\python.exe"
+    assert sessions.win_engine_update_command(app, exe, LOCAL) == ""
+    assert sessions.win_engine_update_command(app.upper() + "\\", exe, LOCAL) == ""  # Windows paths ignore case
+    assert sessions.win_engine_update_command(LOCAL + r"\AgentBridge\python-old", exe, LOCAL) != ""
+
+
+def test_an_engine_installed_by_hand_on_windows_is_told_how():
+    assert sessions.win_engine_update_command(r"C:\Users\ann\pipx\venvs\aaw-core", "x", LOCAL) == "pipx upgrade aaw-core"
+    py = r"C:\Program Files\Python312\python.exe"
+    assert sessions.win_engine_update_command(r"C:\Program Files\Python312", py, LOCAL) == \
+        f'& "{py}" -m pip install --upgrade aaw-core'
+
+
+def test_scoot_on_windows_is_updated_the_way_it_was_installed(tmp_path):
+    assert sessions.win_scoot_update_command(r"C:\Users\ann\pipx\venvs\scootcli\Scripts\scoot.exe", "") == "pipx upgrade scootcli"
+    assert sessions.win_scoot_update_command(r"C:\Users\ann\AppData\Roaming\uv\tools\scootcli\Scripts\scoot.exe", "") == \
+        "uv tool upgrade scootcli"
+    # uv puts a copy of scoot.exe in ~/.local/bin: its tools folder is what tells
+    (tmp_path / "uv" / "tools" / "scootcli").mkdir(parents=True)
+    assert sessions.win_scoot_update_command(r"C:\Users\ann\.local\bin\scoot.exe", str(tmp_path)) == "uv tool upgrade scootcli"
+    assert sessions.win_scoot_update_command(r"C:\Python312\Scripts\scoot.exe", "") == "pip install --upgrade scootcli"
+
+
+def test_the_windows_answers_are_used_on_windows_alone(windows, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", LOCAL)
+    monkeypatch.setattr(sessions.sys, "prefix", LOCAL + r"\AgentBridge\python")
+    assert sessions.engine_update_command() == ""
+    monkeypatch.setattr(sessions.shutil, "which", lambda name: r"C:\Users\ann\pipx\venvs\scootcli\Scripts\scoot.exe")
+    assert sessions.scoot_update_command() == "pipx upgrade scootcli"

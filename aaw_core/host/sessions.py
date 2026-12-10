@@ -307,7 +307,12 @@ def stop_daemon(settings: Settings, project: str, grace: float = STOP_GRACE_S) -
 # ── keep-awake ────────────────────────────────────────────────────────────────
 
 
+WIN_KEEP_AWAKE_MODULE = "aaw_core.host.winawake"
+
+
 def _keep_awake_cmd() -> list[str] | None:
+    if compat.WINDOWS:  # no program for it there: a small process of our own (winawake.py)
+        return [sys.executable, "-m", WIN_KEEP_AWAKE_MODULE]
     if sys.platform == "darwin":
         # Spelled out, not "-dims": the commercial host adopts any "caffeinate -dims" as
         # its own and kills it when its last session ends, and this one would do the same
@@ -333,13 +338,15 @@ def start_keep_awake(settings: Settings) -> str:
         return f"  keep-awake already running (pid {pid})"
     wanted = " ".join(cmd)
     for p, args in _processes():
-        if args == wanted:
+        # Windows quotes a path with a space in it, so the command line is told by its end.
+        if args == wanted or (compat.WINDOWS and args.endswith(f"-m {WIN_KEEP_AWAKE_MODULE}")):
             pid_file.parent.mkdir(parents=True, exist_ok=True)
             pid_file.write_text(str(p), encoding="utf-8")
             return f"  keep-awake already running (pid {p}, adopted)"
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                stdin=subprocess.DEVNULL, start_new_session=True)
+        # On macOS and Linux this is the call it always was: a session of its own.
+        proc = compat.popen_detached(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     stdin=subprocess.DEVNULL)
     except OSError as e:
         return f"  keep-awake failed to start: {e}"
     pid_file.parent.mkdir(parents=True, exist_ok=True)
@@ -599,6 +606,8 @@ def scoot_update_command() -> str:
     found = shutil.which("scoot")
     if not found:
         return ""
+    if compat.WINDOWS:
+        return win_scoot_update_command(found, os.environ.get("APPDATA", ""))
     real = os.path.realpath(found)
     if "/pipx/" in real:
         return "pipx upgrade scootcli"
@@ -628,6 +637,8 @@ def engine_update_command(prefix: str | None = None) -> str:
     """How this engine was installed decides how it is updated: the one-line installer
     (its own venv), pipx, or pip in the Python environment that holds it. "" for the
     engine inside the Mac app, which the app replaces when the app itself is updated."""
+    if compat.WINDOWS:
+        return win_engine_update_command(prefix or sys.prefix, sys.executable, os.environ.get("LOCALAPPDATA", ""))
     prefix = os.path.realpath(prefix or sys.prefix)
     home = os.path.realpath(Path.home())
     if prefix == os.path.join(home, MAC_APP_PYTHON) or prefix.startswith(os.path.join(home, MAC_APP_PYTHON) + os.sep):
@@ -637,6 +648,42 @@ def engine_update_command(prefix: str | None = None) -> str:
     if "/pipx/" in prefix:
         return "pipx upgrade aaw-core"
     return f"{sys.executable} -m pip install --upgrade aaw-core"
+
+
+# ── the same two answers on Windows ──────────────────────────────────────────
+# Paths there use "\\" and a program is an .exe with no "#!" line to read, so the Unix
+# rules above say nothing. Both take what they look at as arguments: they are tested on
+# any system.
+
+WIN_APP_PYTHON = ("AgentBridge", "python")  # under %LOCALAPPDATA%: the Windows app's own Python
+
+
+def _win_path(path: str) -> str:
+    return path.replace("/", "\\").rstrip("\\").lower()
+
+
+def win_engine_update_command(prefix: str, executable: str, local_appdata: str) -> str:
+    """Nothing for the engine inside the Windows app, which the app replaces when the app
+    itself is updated (as the Mac app does); else pipx, or pip in the Python that holds it."""
+    where = _win_path(prefix)
+    if local_appdata:
+        app = _win_path(local_appdata) + "\\" + "\\".join(WIN_APP_PYTHON).lower()
+        if where == app or where.startswith(app + "\\"):
+            return ""
+    if "\\pipx\\" in where + "\\":
+        return "pipx upgrade aaw-core"
+    return f'& "{executable}" -m pip install --upgrade aaw-core'
+
+
+def win_scoot_update_command(found: str, appdata: str) -> str:
+    """How scoot is updated on Windows: `uv tool` when uv holds it (the setup guide's way;
+    uv puts a copy of scoot.exe on PATH, so its own folder is what tells), pipx, or pip."""
+    where = _win_path(os.path.realpath(found))
+    if "\\pipx\\" in where:
+        return "pipx upgrade scootcli"
+    if "\\uv\\tools\\" in where or (appdata and os.path.isdir(os.path.join(appdata, "uv", "tools", "scootcli"))):
+        return "uv tool upgrade scootcli"
+    return "pip install --upgrade scootcli"
 
 
 def engine_update(settings: Settings, installed: str | None = None) -> dict[str, str] | None:
