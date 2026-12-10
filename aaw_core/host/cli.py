@@ -887,6 +887,9 @@ def cmd_install_hooks(a, settings: Settings) -> None:
 
 def cmd_shell_integration(a, settings: Settings) -> None:
     rc = hooks_installer.shell_rc()
+    if compat.WINDOWS:
+        _shell_integration_windows(a.state)
+        return
     if a.state == "on":
         added = hooks_installer.add_shell_integration()
         print(f"{'added to' if added else 'already in'} {rc}: typing claude, codex, gemini, grok, cursor-agent, "
@@ -900,9 +903,31 @@ def cmd_shell_integration(a, settings: Settings) -> None:
         print(f"shell integration: {'on' if hooks_installer.shell_integration_status() else 'off'} ({rc})")
 
 
+def _shell_integration_windows(state: str | None) -> None:
+    """The same three answers for PowerShell. "on" is refused, with the way out, when
+    PowerShell would not load a profile on this PC."""
+    profiles = ", ".join(str(p) for p in hooks_installer.powershell_profiles())
+    if state == "on":
+        refusal = hooks_installer.powershell_refusal(hooks_installer.powershell_policy())
+        if refusal and not hooks_installer.shell_integration_status():
+            die(refusal)
+        added = hooks_installer.add_shell_integration()
+        print(f"{'added to' if added else 'already in'} {profiles}: typing claude, codex, grok, copilot or scoot "
+              "in a folder starts a bridged session.")
+        if added:
+            print("Takes effect in new PowerShell windows.")
+    elif state == "off":
+        removed = hooks_installer.remove_shell_integration()
+        print(f"{'removed from' if removed else 'not in'} {profiles}.")
+    else:
+        print(f"shell integration: {'on' if hooks_installer.shell_integration_status() else 'off'} ({profiles})")
+
+
 def cmd_shell_init(a, settings: Settings) -> None:
-    """The shell functions, for `eval "$(aaw shell-init)"` in a shell rc."""
-    sys.stdout.write((SCRIPTS_DIR / "shell_integration.sh").read_text(encoding="utf-8"))
+    """The shell functions: for `eval "$(aaw shell-init)"` in a shell rc, and on Windows for
+    `aaw shell-init | Out-String | Invoke-Expression` in the PowerShell profile."""
+    name = "shell_integration.ps1" if compat.WINDOWS else "shell_integration.sh"
+    sys.stdout.write((SCRIPTS_DIR / name).read_text(encoding="utf-8"))
 
 
 def cmd_service(a, settings: Settings) -> None:

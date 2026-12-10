@@ -24,6 +24,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from aaw_core import compat
 from aaw_core.host.sessions import AGENT_BINARIES
 
 MARKER = "-m aaw_core.hooks."
@@ -520,12 +521,95 @@ SHELL_COMMENT = "# Agents At Work Core: a plain claude/codex/gemini/grok/cursor-
 SHELL_LINE = 'command -v aaw >/dev/null 2>&1 && eval "$(aaw shell-init)"'
 
 
+# Windows: the same line for PowerShell, in the profile every PowerShell host reads
+# (profile.ps1), for Windows PowerShell 5 and, when it is installed, PowerShell 7.
+PS_LINE = "if (Get-Command aaw -ErrorAction SilentlyContinue) { aaw shell-init | Out-String | Invoke-Expression }"
+PS_COMMENT = "# Agents At Work Core: a plain claude/codex/grok/copilot/scoot starts a bridged session"
+PS_POLICIES_THAT_RUN_A_PROFILE = ("remotesigned", "unrestricted", "bypass")
+
+
+def win_documents() -> Path:  # pragma: no cover - Windows only
+    """The user's Documents folder, which OneDrive may have moved."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as k:
+            value, _ = winreg.QueryValueEx(k, "Personal")
+        return Path(winreg.ExpandEnvironmentStrings(str(value)))
+    except (OSError, ImportError):
+        return home() / "Documents"
+
+
+def powershell_profiles(documents: Path | None = None, pwsh: bool | None = None) -> list[Path]:
+    """The profiles the line goes into: Windows PowerShell's always (it is part of
+    Windows), PowerShell 7's when that is installed or has a profile already."""
+    documents = documents or win_documents()
+    seven = documents / "PowerShell" / "profile.ps1"
+    if pwsh is None:
+        pwsh = shutil.which("pwsh") is not None
+    return [documents / "WindowsPowerShell" / "profile.ps1"] + ([seven] if pwsh or seven.exists() else [])
+
+
+def powershell_policy() -> str:  # pragma: no cover - Windows only
+    """The execution policy in force for this user, lower case; "" when it cannot be read."""
+    import subprocess
+    try:
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Get-ExecutionPolicy"],
+                           capture_output=True, text=True, timeout=20, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return r.stdout.strip().lower()
+
+
+def powershell_refusal(policy: str) -> str:
+    """Why the line cannot be added, or "". PowerShell loads a profile only when scripts may
+    run; under "Restricted" (the default on Windows 11) a profile is an error at the top of
+    every new window, so the line is not written there."""
+    if policy in PS_POLICIES_THAT_RUN_A_PROFILE:
+        return ""
+    return (f"PowerShell does not run scripts on this PC (its execution policy is {policy.capitalize() or 'not known'}), "
+            "so it would not load the line. Allow scripts for your account, then turn this on again:\n"
+            "  Set-ExecutionPolicy -Scope CurrentUser RemoteSigned")
+
+
+def _rc_has_line(rc: Path) -> bool:
+    try:
+        return rc.exists() and SHELL_MARKER in rc.read_text(errors="replace", encoding="utf-8-sig")
+    except OSError:
+        return False
+
+
+def _rc_add(rc: Path, comment: str, line: str) -> bool:
+    existing = rc.read_text(errors="replace", encoding="utf-8-sig") if rc.exists() else ""
+    if SHELL_MARKER in existing:
+        return False
+    sep = "" if (not existing or existing.endswith("\n")) else "\n"
+    rc.parent.mkdir(parents=True, exist_ok=True)
+    rc.write_text(existing + sep + "\n" + comment + "\n" + line + "\n", encoding="utf-8")
+    return True
+
+
+def _rc_remove(rc: Path, comment: str) -> bool:
+    if not rc.exists():
+        return False
+    lines = rc.read_text(errors="replace", encoding="utf-8-sig").splitlines(keepends=True)
+    kept = [ln for ln in lines if SHELL_MARKER not in ln and ln.strip() != comment]
+    if len(kept) == len(lines):
+        return False
+    rc.write_text("".join(kept), encoding="utf-8")
+    return True
+
+
 def shell_rc() -> Path:
+    if compat.WINDOWS:
+        return powershell_profiles()[0]
     shell = os.path.basename(os.environ.get("SHELL", "")) or "bash"
     return home() / (".zshrc" if shell == "zsh" else ".bashrc")
 
 
 def shell_integration_status() -> bool:
+    if compat.WINDOWS:
+        return any(_rc_has_line(rc) for rc in powershell_profiles())
     rc = shell_rc()
     try:
         return rc.exists() and SHELL_MARKER in rc.read_text(errors="replace", encoding="utf-8")
@@ -535,6 +619,9 @@ def shell_integration_status() -> bool:
 
 def add_shell_integration() -> bool:
     """True when the line was added; False when it was already there."""
+    if compat.WINDOWS:
+        added = [_rc_add(rc, PS_COMMENT, PS_LINE) for rc in powershell_profiles()]  # every profile, not the first
+        return any(added)
     rc = shell_rc()
     existing = rc.read_text(errors="replace", encoding="utf-8") if rc.exists() else ""
     if SHELL_MARKER in existing:
@@ -545,6 +632,9 @@ def add_shell_integration() -> bool:
 
 
 def remove_shell_integration() -> bool:
+    if compat.WINDOWS:
+        removed = [_rc_remove(rc, PS_COMMENT) for rc in powershell_profiles()]
+        return any(removed)
     rc = shell_rc()
     if not rc.exists():
         return False

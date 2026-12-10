@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 
+from aaw_core.compat import WINDOWS
 from aaw_core.hooks.common import hook_log, open_transport, preamble, read_payload
 
 # The largest clipboard text sent to the phone. An event is one relay frame (1 MiB), and
@@ -27,12 +28,23 @@ CLIPBOARD_MAX_BYTES = 200_000
 _SEGMENTS = re.compile(r"\|\||&&|[|;&\n]")
 
 
+# What writes the clipboard on Windows: `clip` (cmd, Git Bash) and PowerShell's
+# Set-Clipboard with its alias. Looked for on Windows alone.
+WIN_CLIPBOARD_WRITERS = ("clip", "clip.exe", "set-clipboard", "scb")
+# -Raw: the text as one string, not one line per object. UTF-8 out: the console's own code
+# page would turn every accent into "?".
+WIN_CLIPBOARD_READ = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                      "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard -Raw"]
+
+
 def copies_to_clipboard(command: str) -> bool:
     """Whether a shell command line writes the clipboard: one of its commands is pbcopy,
-    wl-copy, or xclip / xsel used for input (their -o prints the clipboard instead)."""
+    wl-copy, or xclip / xsel used for input (their -o prints the clipboard instead); on
+    Windows, clip or Set-Clipboard."""
     for segment in _SEGMENTS.split(command):
         try:
-            words = shlex.split(segment, comments=True)
+            # Windows: a backslash is a path separator there, not an escape to be removed.
+            words = shlex.split(segment, comments=True, posix=not WINDOWS)
         except ValueError:
             words = segment.split()
         while words and (re.fullmatch(r"\w+=.*", words[0]) or words[0] in ("sudo", "command", "env", "exec")):
@@ -41,6 +53,8 @@ def copies_to_clipboard(command: str) -> bool:
             continue
         name, args = os.path.basename(words[0]), words[1:]
         if name in ("pbcopy", "wl-copy"):
+            return True
+        if WINDOWS and re.split(r"[\\/]", words[0].strip("\"'"))[-1].lower() in WIN_CLIPBOARD_WRITERS:
             return True
         if name == "xclip" and not any(a in ("-o", "-out") for a in args):
             return True
@@ -54,7 +68,9 @@ def read_clipboard() -> str:
 
     LC_CTYPE is set for the read: an agent started by a desktop app has no LANG, and
     then pbpaste answers in an old Mac encoding that turns every accent into "?"."""
-    if sys.platform == "darwin":
+    if WINDOWS:
+        candidates = [WIN_CLIPBOARD_READ]
+    elif sys.platform == "darwin":
         candidates = [["pbpaste"]]
     else:
         candidates = [["wl-paste", "--no-newline"], ["xclip", "-selection", "clipboard", "-o"],
@@ -68,7 +84,9 @@ def read_clipboard() -> str:
         except (OSError, subprocess.SubprocessError):
             continue
         if r.returncode == 0:
-            return r.stdout.decode("utf-8", errors="replace")
+            text = r.stdout.decode("utf-8", errors="replace")
+            # PowerShell ends what it prints with a line break of its own.
+            return text.removesuffix("\r\n") if WINDOWS else text
     return ""
 
 
