@@ -404,6 +404,29 @@ def copilot_has_no_model(pane: str) -> bool:
     return said is not None and not any("Model changed to" in ln for ln in lines[said + 1:])
 
 
+COPILOT_MODELS_FAILED = "Failed to load models:"
+
+
+def copilot_models_failed(pane: str) -> str:
+    """What Copilot said when it could not load its models, or "": "! Failed to load
+    models: access denied by Copilot policy. (Request ID: ...)" and, under it, "Check your
+    Copilot CLI policy setting. <link>" (an account whose policy does not allow the CLI;
+    seen on Windows, 2026-12-09). It then answers nothing, and says so only on its own
+    screen. Only while that is the newest thing it said: an answer or a changed model
+    after it means the line is history."""
+    lines = pane.split("\n")
+    said = next((i for i in range(len(lines) - 1, -1, -1) if COPILOT_MODELS_FAILED in lines[i]), None)
+    if said is None or any(ln.strip().startswith("●") or "Model changed to" in ln for ln in lines[said + 1:]):
+        return ""
+    words = [re.sub(r"\s*\(Request ID:[^)]*\)?", "", lines[said]).strip(" !✗│┃")]
+    for ln in lines[said + 1:said + 4]:  # the advice under it, across a blank line
+        text = ln.strip(" │┃")
+        if text.startswith("Check your"):
+            words.append(text)
+            break
+    return " ".join(w for w in words if w)
+
+
 def detect_agent_menu(content: str, agent: str) -> dict | None:
     """A selection menu Codex, Gemini CLI or Grok Build opened (/model and the like), in
     the shape detect_permission_prompt returns for Claude Code's, with "arrows": the

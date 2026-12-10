@@ -149,3 +149,63 @@ def test_the_path_is_left_alone_on_macos_and_linux(monkeypatch):
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     compat.refresh_path()
     assert __import__("os").environ["PATH"] == "/usr/bin:/bin"
+
+
+# ── shell integration for PowerShell ─────────────────────────────────────────
+
+
+def test_the_powershell_profiles_are_windows_powershells_and_sevens_when_it_is_there(tmp_path):
+    from aaw_core.host import hooks_installer as hi
+    five = tmp_path / "WindowsPowerShell" / "profile.ps1"
+    seven = tmp_path / "PowerShell" / "profile.ps1"
+    assert hi.powershell_profiles(tmp_path, pwsh=False) == [five]
+    assert hi.powershell_profiles(tmp_path, pwsh=True) == [five, seven]
+    seven.parent.mkdir()
+    seven.write_text("# mine\n", encoding="utf-8")  # a profile of its own, though pwsh is not on PATH
+    assert hi.powershell_profiles(tmp_path, pwsh=False) == [five, seven]
+
+
+def test_the_line_goes_into_the_powershell_profiles_and_comes_out_again(windows, tmp_path, monkeypatch):
+    from aaw_core.host import hooks_installer as hi
+    five = tmp_path / "WindowsPowerShell" / "profile.ps1"
+    seven = tmp_path / "PowerShell" / "profile.ps1"
+    seven.parent.mkdir()
+    seven.write_text("﻿Set-Alias ll Get-ChildItem", encoding="utf-8")  # a byte order mark, no last line break
+    monkeypatch.setattr(hi, "powershell_profiles", lambda: [five, seven])
+    assert hi.shell_integration_status() is False
+    assert hi.add_shell_integration() is True and hi.add_shell_integration() is False
+    assert five.read_text(encoding="utf-8") == f"\n{hi.PS_COMMENT}\n{hi.PS_LINE}\n"
+    assert seven.read_text(encoding="utf-8") == f"Set-Alias ll Get-ChildItem\n\n{hi.PS_COMMENT}\n{hi.PS_LINE}\n"
+    assert hi.shell_integration_status() is True and hi.shell_rc is not None
+    assert hi.remove_shell_integration() is True and hi.remove_shell_integration() is False
+    assert seven.read_text(encoding="utf-8") == "Set-Alias ll Get-ChildItem\n\n"
+    assert hi.SHELL_MARKER not in five.read_text(encoding="utf-8")
+
+
+def test_the_line_is_not_written_where_powershell_would_not_load_it(windows, tmp_path, monkeypatch, capsys):
+    from aaw_core.host import cli
+    from aaw_core.host import hooks_installer as hi
+    profile = tmp_path / "WindowsPowerShell" / "profile.ps1"
+    monkeypatch.setattr(hi, "powershell_profiles", lambda: [profile])
+    assert hi.powershell_refusal("remotesigned") == "" and hi.powershell_refusal("bypass") == ""
+    for policy in ("restricted", "allsigned", "undefined", ""):
+        assert "Set-ExecutionPolicy -Scope CurrentUser RemoteSigned" in hi.powershell_refusal(policy)
+    monkeypatch.setattr(hi, "powershell_policy", lambda: "restricted")
+    with pytest.raises(SystemExit):
+        cli.main(["shell-integration", "on"])
+    assert not profile.exists() and "Restricted" in capsys.readouterr().err
+    monkeypatch.setattr(hi, "powershell_policy", lambda: "remotesigned")
+    assert cli.main(["shell-integration", "on"]) == 0 and hi.PS_LINE in profile.read_text(encoding="utf-8")
+    assert "new PowerShell windows" in capsys.readouterr().out
+    assert cli.main(["shell-integration", "status"]) == 0 and "shell integration: on" in capsys.readouterr().out
+    assert cli.main(["shell-integration", "off"]) == 0 and hi.PS_LINE not in profile.read_text(encoding="utf-8")
+
+
+def test_shell_init_prints_powershell_on_windows_and_the_shell_functions_elsewhere(windows, capsys, monkeypatch):
+    from aaw_core.host import cli
+    assert cli.main(["shell-init"]) == 0
+    out = capsys.readouterr().out
+    assert "function global:copilot" in out and "Invoke-AawAgent" in out and "_aaw_run()" not in out
+    monkeypatch.setattr(compat, "WINDOWS", False)
+    assert cli.main(["shell-init"]) == 0
+    assert "_aaw_run()" in capsys.readouterr().out

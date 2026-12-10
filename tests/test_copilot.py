@@ -453,3 +453,51 @@ def test_a_prompt_refused_for_want_of_a_model_is_said_and_the_picker_opens(monke
                          ("copilot", {"text": "x", "ts": time.monotonic() - 999})):
         daemon.watch_for_copilot_without_model(feed, "s", agent, NO_MODEL, watch)
     assert len(feed.notifications) == 1 and len(typed) == 1
+
+
+# Copilot 1.0.124 on Windows, an account whose policy does not allow the CLI (2026-12-09).
+MODELS_FAILED = f"""
+ Copilot v1.0.124 uses AI.            Getting started
+ Check for mistakes.                  Use the tabs above to explore your sessions and pull requests
+
+ ! Failed to load models: access denied by Copilot policy. (Request ID: FCD7:37259A:511A05:5AE7FA:6B1A0FB9)
+
+   Check your Copilot CLI policy setting. https://github.com/settings/copilot/features
+
+ ~\\ai_projects
+{RULE}
+❯
+{RULE}
+ ← open sidebar · Interactive · Manual Approval · / commands · ? help
+"""
+MODELS_FAILED_SAID = ("Failed to load models: access denied by Copilot policy. "
+                      "Check your Copilot CLI policy setting. https://github.com/settings/copilot/features")
+
+
+def test_copilot_that_cannot_load_its_models_is_said_in_the_conversation(monkeypatch):
+    import time
+
+    from aaw_core import daemon
+
+    assert detect.copilot_models_failed(MODELS_FAILED) == MODELS_FAILED_SAID
+    assert detect.copilot_models_failed(IDLE) == "" and detect.copilot_models_failed(NO_MODEL) == ""
+    # An answer, or a model picked, after it: the line is history.
+    assert detect.copilot_models_failed(MODELS_FAILED.replace(" ~\\ai_projects", " ● Here is the plan.\n ~\\ai_projects")) == ""
+    assert detect.copilot_models_failed(MODELS_FAILED.replace(" ~\\ai_projects", " Model changed to: X\n ~\\ai_projects")) == ""
+
+    keys = []
+    monkeypatch.setattr(tmux, "send_keys", lambda session, *k: keys.append(k) or True)
+    monkeypatch.setattr(tmux, "send_text", lambda *a, **kw: keys.append(a) or True)
+    feed = _Feed()
+    # Just sent: a turn may still be starting, so nothing is said yet.
+    watch = {"text": "hello", "ts": time.monotonic()}
+    daemon.watch_for_copilot_without_model(feed, "p-copilot", "copilot", MODELS_FAILED, watch)
+    assert feed.notifications == [] and watch
+    watch["ts"] = time.monotonic() - daemon.COPILOT_SETTLE_S - 1
+    daemon.watch_for_copilot_without_model(feed, "p-copilot", "copilot", MODELS_FAILED, watch)
+    notice = daemon.COPILOT_MODELS_FAILED_NOTICE.format(said=MODELS_FAILED_SAID)
+    assert watch == {} and feed.notifications == [("error", notice)]
+    assert feed.events[0][1] == {"role": "assistant", "content": notice, "agent": "copilot"}
+    assert keys == []  # its screen is left alone: there is no model to pick
+    daemon.watch_for_copilot_without_model(feed, "p-copilot", "copilot", MODELS_FAILED, watch)  # said once per message
+    assert len(feed.notifications) == 1
