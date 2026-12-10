@@ -131,3 +131,21 @@ def test_the_windows_answers_are_used_on_windows_alone(windows, monkeypatch):
     assert sessions.engine_update_command() == ""
     monkeypatch.setattr(sessions.shutil, "which", lambda name: r"C:\Users\ann\pipx\venvs\scootcli\Scripts\scoot.exe")
     assert sessions.scoot_update_command() == "pipx upgrade scootcli"
+
+
+# ── an agent installed after the engine started ──────────────────────────────
+
+
+def test_folders_added_to_path_since_the_start_are_appended_once():
+    now = r"C:\Windows;C:\Py\\"
+    more = [r"c:\py", r"C:\Users\ann\.grok\bin", "", r'"C:\Program Files\nodejs\\"', r"C:\Users\ann\.grok\bin\\"]
+    assert compat.merged_path(now, more) == now + r";C:\Users\ann\.grok\bin;" + r'"C:\Program Files\nodejs\\"'
+    assert compat.merged_path(now, []) == now
+    assert compat.merged_path("", [r"C:\a"]) == r"C:\a"
+
+
+@pytest.mark.unix_only
+def test_the_path_is_left_alone_on_macos_and_linux(monkeypatch):
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    compat.refresh_path()
+    assert __import__("os").environ["PATH"] == "/usr/bin:/bin"

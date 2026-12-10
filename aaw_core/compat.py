@@ -157,6 +157,43 @@ _WIN_DETACH = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_G
 _WIN_BREAKAWAY = 0x01000000  # CREATE_BREAKAWAY_FROM_JOB
 
 
+def merged_path(current: str, more: list[str], sep: str = ";") -> str:
+    """`current` with the folders of `more` it lacks added at its end, in their order. Told
+    apart as Windows does: without regard to case or a last backslash."""
+    def key(folder: str) -> str:
+        return folder.strip().strip('"').rstrip("\\/").lower()
+
+    seen = {key(f) for f in current.split(sep)}
+    added = []
+    for folder in more:
+        if key(folder) and key(folder) not in seen:
+            seen.add(key(folder))
+            added.append(folder.strip())
+    return sep.join([current, *added]) if current else sep.join(added)
+
+
+def refresh_path() -> None:
+    """Windows: add to this process's PATH the folders that were put on the machine's and
+    the user's PATH since it started. A process there keeps the PATH it was started with,
+    and the supervisor starts at sign-in: an agent installed afterwards was "not installed"
+    to a session started from the phone until the next sign-in. Nothing happens on macOS
+    and Linux, where a session gets its PATH another way."""
+    if not WINDOWS:
+        return
+    import winreg  # pragma: no cover - Windows only
+
+    folders: list[str] = []  # pragma: no cover
+    for root, key in ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                      (winreg.HKEY_CURRENT_USER, "Environment")):  # pragma: no cover
+        try:
+            with winreg.OpenKey(root, key) as k:
+                value, _ = winreg.QueryValueEx(k, "Path")
+        except OSError:
+            continue
+        folders += winreg.ExpandEnvironmentStrings(str(value)).split(";")
+    os.environ["PATH"] = merged_path(os.environ.get("PATH", ""), folders)  # pragma: no cover
+
+
 def popen_detached(cmd: list[str], **kwargs) -> subprocess.Popen:
     """Start a process that outlives its caller and its terminal.
 

@@ -375,6 +375,7 @@ def start_app_session(settings: Settings, project_dir: Path, project: str, agent
     agent and drives it. No tmux. Starting a session that already runs changes nothing."""
     if agent not in appsessions.AGENTS:
         raise SessionError(f"an app session runs {', '.join(appsessions.AGENTS)} for now, not {agent}")
+    compat.refresh_path()  # Windows: an agent installed since this process started
     if not shutil.which(AGENT_BINARIES[agent]):
         raise SessionError(f"{AGENT_BINARIES[agent]} is not installed, or not on PATH")
     if not settings.enabled_flag.exists():
@@ -418,6 +419,7 @@ def start_session(settings: Settings, project_dir: Path, project: str, agent: st
                            "  The folder was moved or deleted, or is not mounted.")
     if agent not in AGENTS:
         raise SessionError(f"agent must be one of {', '.join(AGENTS)}")
+    compat.refresh_path()  # Windows: an agent installed since this process started
     if app or (app is None and was_app_session(settings, project, agent)):
         # A session that ran as an app session starts as one again, in its conversation.
         return start_app_session(settings, project_dir, project, agent)
