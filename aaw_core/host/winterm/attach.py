@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import queue
 import shutil
 import sys
 import threading
@@ -89,6 +90,11 @@ class _Console:
             k32.GetConsoleMode(self._out, ctypes.byref(self._modes[1]))
             k32.SetConsoleMode(self._in, 0x0200)  # VIRTUAL_TERMINAL_INPUT only: raw, no echo
             k32.SetConsoleMode(self._out, self._modes[1].value | 0x0004 | 0x0001)  # VT processing
+            # ReadConsoleW cannot be given a timeout, and a session that ends while it
+            # waits would leave this terminal stuck until a key is pressed. So a thread
+            # of its own does the waiting, and read() looks at what it has collected.
+            self._keys: queue.Queue[str] = queue.Queue()
+            threading.Thread(target=self._pump, daemon=True).start()
         else:
             import termios
             import tty
@@ -98,14 +104,20 @@ class _Console:
             tty.setraw(self._fd)
         return self
 
+    def _pump(self) -> None:
+        import ctypes
+
+        buf = ctypes.create_unicode_buffer(256)
+        n = ctypes.c_ulong()
+        while ctypes.windll.kernel32.ReadConsoleW(self._in, buf, 256, ctypes.byref(n), None):
+            self._keys.put(buf.value[: n.value])
+
     def read(self) -> str:
         if registry.WINDOWS:
-            import ctypes
-
-            buf = ctypes.create_unicode_buffer(256)
-            n = ctypes.c_ulong()
-            ctypes.windll.kernel32.ReadConsoleW(self._in, buf, 256, ctypes.byref(n), None)
-            return buf.value[: n.value]
+            try:
+                return self._keys.get(timeout=0.2)
+            except queue.Empty:
+                return ""
         import os
         import select
 
