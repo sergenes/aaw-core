@@ -72,6 +72,10 @@ _PROBE_TIMEOUT = 10.0
 _CLOSE_TIMEOUT = 3.0  # a dead socket answers no close frame either
 
 
+class NotDelivered(Exception):
+    """A command written to the relay is not there: the reason, for the user."""
+
+
 def new_token() -> str:
     """An opaque routing token (not an encryption key)."""
     return secrets.token_urlsafe(32)
@@ -106,6 +110,9 @@ class RelayTransport:
 
         self._lock = threading.Lock()
         self._inbox: dict[str, dict] = {}  # unconsumed commands for this project, by id
+        self._refusals = 0  # error frames the relay has answered with
+        self._last_refusal = ""
+        self._written: dict[str, int] = {}  # command id -> the refusals counted before it was written
         self._pending: dict[str, Future] = {}  # request id -> reply future
         self.requests: queue.Queue[dict] = queue.Queue()  # phone requests for the supervisor to answer
         # Set when a phone deleted this session (a forwarded project_delete frame).
@@ -320,6 +327,9 @@ class RelayTransport:
             if self.serves_requests:  # an older relay still sends every request to every socket
                 self.requests.put(frame)
         elif kind == "error":
+            with self._lock:
+                self._refusals += 1
+                self._last_refusal = str(frame.get("message") or "error")
             print(f"[relay] error: {frame.get('message')}", file=sys.stderr, flush=True)
 
     # ── pairing ───────────────────────────────────────────────────────────────
@@ -418,9 +428,9 @@ class RelayTransport:
         reply = self._request({"type": "projects"})
         return reply.get("projects") or {}
 
-    def list_commands(self, project_id: str) -> list:
+    def list_commands(self, project_id: str, timeout: float = _REQUEST_TIMEOUT) -> list:
         """The unconsumed command documents of any project on this computer (raw, undecrypted)."""
-        reply = self._request({"type": "commands", "project_id": project_id})
+        reply = self._request({"type": "commands", "project_id": project_id}, timeout)
         return reply.get("commands") or []
 
     # ── phone requests (answered by the supervisor) ───────────────────────────
@@ -612,8 +622,29 @@ class RelayTransport:
         doc = make_command(args, self._enc_key, deliver_at=deliver_at, status=status, source=source)
         with self._lock:
             self._inbox[doc["id"]] = doc
+            self._written[doc["id"]] = self._refusals
         self._send({"type": "command", "project_id": self.project_id, "command": doc})
         return doc["id"]
+
+    def confirm_command(self, command_id: str, timeout: float = _REQUEST_TIMEOUT) -> None:
+        """Make sure the relay holds a command written with `write_command`, or raise
+        `NotDelivered` with the reason (0.1.37). A frame handed to the socket proves
+        nothing: the relay may refuse it, or the connection may be gone already. The relay
+        handles one socket's frames in order, so its answer to a request sent after the
+        command says what became of the command. It works with every relay: `commands`
+        is as old as the protocol."""
+        try:
+            waiting = self.list_commands(self.project_id, timeout=timeout)
+        except TimeoutError as e:
+            raise NotDelivered(f"the relay did not confirm it ({e})") from None
+        with self._lock:
+            refused = self._refusals > self._written.pop(command_id, 0)
+            reason = self._last_refusal
+        if any(doc.get("id") == command_id for doc in waiting):
+            return
+        if refused:
+            raise NotDelivered(f"the relay refused it ({reason})")
+        # Not waiting and not refused: the session took it in the time it took to ask.
 
     def write_answer(self, question_id: str, answer: str) -> str:
         """Answer a pending question from this computer, as a phone would (0.1.23: `aaw

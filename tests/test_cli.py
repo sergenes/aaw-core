@@ -369,6 +369,10 @@ class _RecordingTransport:
 
     def write_command(self, text, **kw):
         self.commands.append((text, kw))
+        return f"c{len(self.commands)}"
+
+    def confirm_command(self, command_id):
+        assert command_id == f"c{len(self.commands)}"
 
     def update_project(self, **fields):
         self.fields.append(fields)
