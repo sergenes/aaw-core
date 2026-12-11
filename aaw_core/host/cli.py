@@ -36,7 +36,7 @@ from aaw_core.hooks.common import NO_KEY_MESSAGE, read_key
 from aaw_core.host import hooks_installer, service, sessions, state
 from aaw_core.host.identity import load_identity, load_or_create_identity
 from aaw_core.host.session_id import resolve
-from aaw_core.transport.relay import RelayTransport
+from aaw_core.transport.relay import NotDelivered, RelayTransport
 
 SCRIPTS_DIR = Path(__file__).resolve().parent / "scripts"
 QR_VERSION = 1
@@ -560,6 +560,17 @@ def fmt_when(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000, tz=UTC).astimezone().strftime("%Y-%m-%d %H:%M")
 
 
+def _confirmed(t, command_id: str, done: str) -> None:
+    """End with an error unless the relay holds the prompt just written (0.1.37). "Sent"
+    used to mean "written to the socket": a prompt the relay refused, or one written to
+    a connection that was already gone, was reported as sent and was nowhere."""
+    t.flush()
+    try:
+        t.confirm_command(command_id)
+    except NotDelivered as e:
+        die(f"not {done}: {e}. The prompt is not with the session; send it again.")
+
+
 def cmd_send(a, settings: Settings) -> None:
     if not sessions.session_alive(a.id):
         print(f"note: no running session '{a.id}': it will only deliver once that session runs", file=sys.stderr)
@@ -567,8 +578,7 @@ def cmd_send(a, settings: Settings) -> None:
     try:
         # --desktop (0.1.30): typed at this computer, in an app. The daemon does not take
         # it for phone activity, so it does not turn mobile mode on.
-        t.write_command(a.text, source="desktop" if a.desktop else "cli")
-        t.flush()
+        _confirmed(t, t.write_command(a.text, source="desktop" if a.desktop else "cli"), "sent")
     finally:
         t.stop()
     print(f"Sent to {a.id}.")
@@ -599,8 +609,7 @@ def cmd_schedule(a, settings: Settings) -> None:
         die(str(e))
     t = _transport(settings, a.id)
     try:
-        t.write_command(a.text, deliver_at=ms)
-        t.flush()
+        _confirmed(t, t.write_command(a.text, deliver_at=ms), "scheduled")
     finally:
         t.stop()
     print(f"Scheduled for {fmt_when(ms)} (this computer's time): {a.text}")
