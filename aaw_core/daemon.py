@@ -413,6 +413,10 @@ COPILOT_NO_MODEL_NOTICE = ("Copilot has no model selected for this session, so i
                            "Pick a model, then send the message again.")
 
 
+COPILOT_MODELS_FAILED_NOTICE = "Copilot could not load its models, so it will not answer in this session. It says: {said}"
+COPILOT_SETTLE_S = 4.0  # a turn that does start is under way by then
+
+
 def watch_for_copilot_without_model(transport: RelayTransport, session: str, agent: str, pane: str,
                                     turn_watch: dict) -> None:
     """Copilot answers a prompt with "No model is selected for this session" and leaves the
@@ -422,6 +426,21 @@ def watch_for_copilot_without_model(transport: RelayTransport, session: str, age
         return
     if time.monotonic() - turn_watch.get("ts", 0) > REFUSAL_WINDOW_S:
         turn_watch.clear()
+        return
+    # No models at all (the account's policy, say): the picker would have nothing to offer,
+    # so say what Copilot printed and leave its screen alone.
+    said = detect.copilot_models_failed(pane)
+    if said:
+        if time.monotonic() - turn_watch.get("ts", 0) < COPILOT_SETTLE_S or not detect.detect_idle_prompt(pane, agent):
+            return
+        turn_watch.clear()
+        notice = COPILOT_MODELS_FAILED_NOTICE.format(said=said)
+        log(f"copilot could not load its models: {said}")
+        try:
+            transport.write_event("message", {"role": "assistant", "content": notice, "agent": agent})
+            transport.write_notification(notice, level="error")
+        except Exception as e:  # noqa: BLE001
+            log(f"could not post the models notice: {e}", err=True)
         return
     if not detect.copilot_has_no_model(pane):
         return

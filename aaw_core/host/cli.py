@@ -33,7 +33,8 @@ from aaw_core import __version__, compat
 from aaw_core.config import HOSTED_RELAY_URL, Settings, load_settings, make_private, save_config
 from aaw_core.encryption import load_or_create_key
 from aaw_core.hooks.common import NO_KEY_MESSAGE, read_key
-from aaw_core.host import hooks_installer, service, sessions, state
+from aaw_core.hooks.on_subagent import subagents_file
+from aaw_core.host import appsessions, hooks_installer, service, sessions, state
 from aaw_core.host.identity import load_identity, load_or_create_identity
 from aaw_core.host.session_id import resolve
 from aaw_core.transport.relay import NotDelivered, RelayTransport
@@ -299,6 +300,37 @@ def cmd_stop(a, settings: Settings) -> None:
         die(f"no running session {a.id}")
     print("\n".join(sessions.stop_session(settings, a.id)))
     _write_stopped(settings, a.id)
+
+
+def cmd_remove(a, settings: Settings) -> None:
+    """Forget an ended session (0.1.37): its conversation and its record on this computer,
+    and on the relay, so the phones drop it too. What the phone's "remove" does, from here.
+    A running session is refused: a remove never ends an agent."""
+    if sessions.session_alive(a.id) or sessions.daemon_pid(settings, a.id):
+        die(f"session {a.id} is running. Stop it first: aaw stop {a.id}")
+    mirror = state.mirror_dir(settings.state_dir)
+    log = settings.sessions_dir / f"{a.id}.jsonl"
+    if a.id not in state.read_projects(mirror) and not log.exists() and appsessions.read(settings, a.id) is None:
+        die(f"no session {a.id}")
+    if settings.relay_url and load_identity(settings) is not None:
+        # The relay first: were it to keep the session, the next read of the relay would
+        # bring the session back into the list here.
+        t = _transport(settings, a.id, wait=5)
+        try:
+            t.delete_project()
+            if not t.flush(5):
+                die(f"could not reach the relay at {settings.relay_url}; {a.id} was not removed")
+            t.delete_local_log()
+            t.delete_local_mirror()
+        finally:
+            t.stop(flush_timeout=0)
+    else:
+        for path in (log, log.with_suffix(".typed")):
+            path.unlink(missing_ok=True)
+        state.remove_project(mirror, a.id)
+    appsessions.remove(settings, a.id)
+    subagents_file(settings, a.id).unlink(missing_ok=True)
+    print(f"Removed {a.id}.")
 
 
 def _write_stopped(settings: Settings, project: str) -> None:
@@ -896,6 +928,9 @@ def cmd_install_hooks(a, settings: Settings) -> None:
 
 def cmd_shell_integration(a, settings: Settings) -> None:
     rc = hooks_installer.shell_rc()
+    if compat.WINDOWS:
+        _shell_integration_windows(a.state)
+        return
     if a.state == "on":
         added = hooks_installer.add_shell_integration()
         print(f"{'added to' if added else 'already in'} {rc}: typing claude, codex, gemini, grok, cursor-agent, "
@@ -909,9 +944,31 @@ def cmd_shell_integration(a, settings: Settings) -> None:
         print(f"shell integration: {'on' if hooks_installer.shell_integration_status() else 'off'} ({rc})")
 
 
+def _shell_integration_windows(state: str | None) -> None:
+    """The same three answers for PowerShell. "on" is refused, with the way out, when
+    PowerShell would not load a profile on this PC."""
+    profiles = ", ".join(str(p) for p in hooks_installer.powershell_profiles())
+    if state == "on":
+        refusal = hooks_installer.powershell_refusal(hooks_installer.powershell_policy())
+        if refusal and not hooks_installer.shell_integration_status():
+            die(refusal)
+        added = hooks_installer.add_shell_integration()
+        print(f"{'added to' if added else 'already in'} {profiles}: typing claude, codex, grok, copilot or scoot "
+              "in a folder starts a bridged session.")
+        if added:
+            print("Takes effect in new PowerShell windows.")
+    elif state == "off":
+        removed = hooks_installer.remove_shell_integration()
+        print(f"{'removed from' if removed else 'not in'} {profiles}.")
+    else:
+        print(f"shell integration: {'on' if hooks_installer.shell_integration_status() else 'off'} ({profiles})")
+
+
 def cmd_shell_init(a, settings: Settings) -> None:
-    """The shell functions, for `eval "$(aaw shell-init)"` in a shell rc."""
-    sys.stdout.write((SCRIPTS_DIR / "shell_integration.sh").read_text(encoding="utf-8"))
+    """The shell functions: for `eval "$(aaw shell-init)"` in a shell rc, and on Windows for
+    `aaw shell-init | Out-String | Invoke-Expression` in the PowerShell profile."""
+    name = "shell_integration.ps1" if compat.WINDOWS else "shell_integration.sh"
+    sys.stdout.write((SCRIPTS_DIR / name).read_text(encoding="utf-8"))
 
 
 def cmd_service(a, settings: Settings) -> None:
@@ -1066,6 +1123,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("id", nargs="?")
     s.add_argument("--all", action="store_true", help="stop every session")
     s.set_defaults(fn=cmd_stop)
+    s = sp.add_parser("remove", help="forget an ended session: its conversation here, and on the phones")
+    s.add_argument("id")
+    s.set_defaults(fn=cmd_remove)
     s = sp.add_parser("status", help="sessions, daemons, supervisor, pairing")
     s.add_argument("--json", action="store_true", help="machine-readable, with the mirrored project documents")
     s.add_argument("--agents", action="store_true", help="with --json: also probe the installed agents and models")
