@@ -41,8 +41,10 @@ def home() -> Path:
     return Path.home()
 
 
-def hook_command(name: str) -> str:
-    return f'"{sys.executable}" -m aaw_core.hooks.{name}'
+def hook_command(name: str, *, powershell: bool = False) -> str:
+    """``powershell``: with PowerShell's call operator in front, which a shell that is
+    PowerShell needs to run a quoted program path rather than print it as a string."""
+    return f'{"& " if powershell else ""}"{sys.executable}" -m aaw_core.hooks.{name}'
 
 
 def is_ours(entry: object) -> bool:
@@ -94,15 +96,18 @@ def _write_json(path: Path, data: dict) -> None:
 
 
 def merge_hook(hooks: dict, event: str, name: str, *, matcher: str | None = None,
-               timeout: int | None = None, exec_form: bool = False) -> None:
+               timeout: int | None = None, exec_form: bool = False, powershell: bool = False) -> None:
     """One entry per hook per event: replace the group that already runs this hook, else append.
 
     ``exec_form`` writes the program and its arguments apart ("command" plus "args"), which
     Claude Code runs with no shell. Without it, Claude Code on Windows runs a hook's command
     in PowerShell when Git Bash is not installed, and PowerShell reads the quoted program
-    path as a string: "Unexpected token '-m'", and the hook never runs."""
+    path as a string: "Unexpected token '-m'", and the hook never runs.
+
+    ``powershell`` writes the shell form with PowerShell's call operator, for an agent that
+    always runs its hooks in PowerShell on Windows and has no exec form (Gemini CLI)."""
     hook_dict: dict = ({"type": "command", "command": sys.executable, "args": ["-m", f"aaw_core.hooks.{name}"]}
-                       if exec_form else {"type": "command", "command": hook_command(name)})
+                       if exec_form else {"type": "command", "command": hook_command(name, powershell=powershell)})
     if timeout is not None:
         hook_dict["timeout"] = timeout
     entry: dict = {"hooks": [hook_dict]}
@@ -261,9 +266,12 @@ def update_gemini_hooks() -> Path:
     # Gemini CLI counts a hook's timeout in milliseconds, the others in seconds. With 30
     # written here its AfterAgent hook had 30 ms: Gemini reported it as failed at every
     # turn, and with 360 ms the phone's answer to a tool card never reached the agent.
-    merge_hook(hooks, "BeforeTool", "on_pre_tool", matcher="*", timeout=PRE_TOOL_TIMEOUT * 1000)
-    merge_hook(hooks, "AfterAgent", "on_stop", timeout=30 * 1000)
-    merge_hook(hooks, "SessionEnd", "on_stop", timeout=30 * 1000)
+    # Gemini CLI runs hooks in PowerShell on Windows, even with Git Bash installed (seen with
+    # 0.73.0, 2026-12-13), and has no exec form: the command gets the call operator there.
+    ps = compat.WINDOWS
+    merge_hook(hooks, "BeforeTool", "on_pre_tool", matcher="*", timeout=PRE_TOOL_TIMEOUT * 1000, powershell=ps)
+    merge_hook(hooks, "AfterAgent", "on_stop", timeout=30 * 1000, powershell=ps)
+    merge_hook(hooks, "SessionEnd", "on_stop", timeout=30 * 1000, powershell=ps)
     settings["hooks"] = hooks
     _write_json(path, settings)
     return path

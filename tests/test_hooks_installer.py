@@ -77,6 +77,23 @@ def test_claude_off_windows_keeps_the_shell_form(home, monkeypatch):
     assert hooks and all("args" not in h and hi.MARKER in h["command"] for h in hooks)
 
 
+def test_gemini_on_windows_gets_the_powershell_call_operator(home, monkeypatch):
+    path = home / ".gemini" / "settings.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"hooks": {"AfterAgent": [{"hooks": [{"type": "command", "command": hi.hook_command("on_stop")}]}]}}),
+                    encoding="utf-8")
+    monkeypatch.setattr(hi.compat, "WINDOWS", True)
+    hi.update_gemini_hooks()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    commands = [h["command"] for groups in data["hooks"].values() for g in groups for h in g["hooks"]]
+    assert len(data["hooks"]["AfterAgent"]) == 1  # the old entry was replaced, not doubled
+    assert commands and all(c.startswith('& "') and hi.MARKER in c for c in commands)
+    monkeypatch.setattr(hi.compat, "WINDOWS", False)
+    hi.update_gemini_hooks()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert all(h["command"].startswith('"') for groups in data["hooks"].values() for g in groups for h in g["hooks"])
+
+
 def test_exec_form_entry_is_replaced_by_the_shell_form_and_back(home):
     hooks: dict = {}
     hi.merge_hook(hooks, "Stop", "on_stop", timeout=30, exec_form=True)
