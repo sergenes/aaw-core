@@ -391,7 +391,7 @@ def status_snapshot(settings: Settings) -> dict:
 
 def _sealed_since(settings: Settings) -> int | None:
     try:
-        return int(settings.sealed_since_file.read_text().strip())
+        return int(settings.sealed_since_file.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         return None
 

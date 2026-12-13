@@ -359,7 +359,7 @@ class Trust:
 
     def fields(self) -> dict:
         try:
-            doc = json.loads(self._file.read_text())
+            doc = json.loads(self._file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
         return doc if isinstance(doc, dict) else {}
@@ -373,7 +373,7 @@ class Trust:
             self._file.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._file.with_suffix(f".tmp{os.getpid()}")
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as f:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(doc, f, sort_keys=True)
             tmp.replace(self._file)
         except OSError:
@@ -418,7 +418,7 @@ class Guests:
 
     def _doc(self) -> dict:
         try:
-            doc = json.loads(self.file.read_text())
+            doc = json.loads(self.file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
         return doc if isinstance(doc, dict) else {}
@@ -444,7 +444,7 @@ class Guests:
         self.file.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.file.with_suffix(f".tmp{os.getpid()}")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump({"epoch": epoch, "guests": guests, "revoked": revoked[-REVOKED_REMEMBERED:], "labels": labels}, f)
         tmp.replace(self.file)
 

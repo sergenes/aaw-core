@@ -166,7 +166,7 @@ class Supervisor:
             self.log(f"protocol 2: could not write the guests' keys: {e}")
         marker = self.settings.sealed_since_file
         if not marker.exists():
-            marker.write_text(str(int(time.time())))
+            marker.write_text(str(int(time.time())), encoding="utf-8")
             self.log(SEALED_NOTICE)
 
     def heartbeat(self) -> None:
