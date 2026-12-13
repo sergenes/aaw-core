@@ -80,6 +80,7 @@ The one-line installer handles this for you.
 aaw status                          # the computer, the relay, and every session
 aaw start ~/my-project              # start a session (--agent codex, gemini, grok, cursor, scoot, copilot)
 aaw stop my-project                 # stop one session
+aaw remove my-project               # forget an ended session, here and on the phones
 aaw feed my-project                 # the conversation, paged; -f follows it live
 aaw send my-project "run the tests" # send a prompt
 aaw schedule my-project --at 2am "continue with the refactor"   # a prompt for later
@@ -102,6 +103,7 @@ It is off until you turn it on with `aaw peers on`.
 - Answer a card on the phone, or on the computer with `aaw answer <session> <option>`.
 - Turn a session's auto-approve on or off on the computer with `aaw auto-approve <session> on|off`.
 - `aaw send --desktop <session> <text>` sends a prompt typed at the computer: unlike a plain `aaw send`, it does not turn mobile mode on.
+- `aaw send` and `aaw schedule` say "Sent" or "Scheduled" only once the relay holds the prompt. If the relay refuses it or does not answer, they end with status 1 and say why.
 - In an app session (Claude Code with no terminal), `/model` asks which model on a card, and `/model <name>` changes to it.
 
 Every agent learns the commands by itself. Claude Code, Codex, scoot and Copilot are told by a hook when a session starts.

@@ -327,6 +327,61 @@ def test_app_session_end_to_end(host):
         reader.stop(flush_timeout=0)
 
 
+def test_restart_says_what_it_did_and_an_ended_session_can_be_removed(host, capsys):
+    """`/restart` in an app session shows nothing by itself (no terminal redraws), so the
+    feed says it; and `aaw remove` forgets an ended session here and on the relay, which
+    tells the phone."""
+    from aaw_core.host import cli, state
+    settings, ident, key, project, relay_url, notes = host
+    sessions.start_session(settings, project, SESSION_ID, "claude", app=True)
+    reader = RelayTransport(relay_url=relay_url, token=ident.token, computer_id=ident.computer_id,
+                            project_id=SESSION_ID, sessions_dir=settings.sessions_dir / "reader", enc_key=key).start()
+    log = settings.sessions_dir / f"{SESSION_ID}.jsonl"
+    mirror = state.mirror_dir(settings.state_dir)
+    try:
+        assert reader.wait_connected(10)
+
+        def status():
+            return (reader.list_projects().get(SESSION_ID) or {}).get("status")
+
+        assert _poll_until(lambda: status() == "idle", timeout=30)
+        conversation = _poll_until(lambda: (appsessions.read(settings, SESSION_ID) or {}).get("conversation"),
+                                   timeout=15)
+        phone = _phone_connect(relay_url, reader.register_phone_token())
+        phone.send(json.dumps({"type": "subscribe", "project_id": SESSION_ID}))
+        phone.send(json.dumps({"type": "command", "project_id": SESSION_ID,
+                               "command": make_command("/restart", key, source="phone")}))
+        again = _poll_until(lambda: [n for n in notes() if "argv" in n][1:2], timeout=30)[0]
+        assert again["argv"][again["argv"].index("--resume") + 1] == conversation
+        assert _poll_until(lambda: "Claude Code was started again" in log.read_text(encoding="utf-8"), timeout=15)
+        assert {"prompt": "/restart"} not in notes()
+
+        # a running session is not removed
+        with pytest.raises(SystemExit):
+            cli.main(["remove", SESSION_ID])
+        assert "is running" in capsys.readouterr().err
+        assert log.exists()
+
+        sessions.stop_session(settings, SESSION_ID)
+        assert _poll_until(lambda: status() == "stopped", timeout=30)
+        assert _poll_until(lambda: sessions.daemon_pid(settings, SESSION_ID) is None, timeout=30)
+        reader.mirror_projects(reader.list_projects())
+        assert SESSION_ID in state.read_projects(mirror)
+
+        assert cli.main(["remove", SESSION_ID]) == 0
+        assert capsys.readouterr().out.strip() == f"Removed {SESSION_ID}."
+        _recv_until(phone, lambda f: f == {"type": "project_delete", "project_id": SESSION_ID}, timeout=15)
+        assert SESSION_ID not in reader.list_projects()
+        assert not log.exists() and SESSION_ID not in state.read_projects(mirror)
+        assert appsessions.read(settings, SESSION_ID) is None
+        with pytest.raises(SystemExit):  # nothing left by that name
+            cli.main(["remove", SESSION_ID])
+        assert "no session" in capsys.readouterr().err
+        phone.close()
+    finally:
+        reader.stop(flush_timeout=0)
+
+
 def test_a_conversation_that_cannot_be_opened_starts_fresh(host):
     settings, _ident, _key, project, _relay_url, notes = host
     appsessions.write(settings, SESSION_ID, agent="claude", path=str(project), conversation="conv-gone", stopped=True)
