@@ -912,7 +912,7 @@ def _shell_integration_windows(state: str | None) -> None:
         if refusal and not hooks_installer.shell_integration_status():
             die(refusal)
         added = hooks_installer.add_shell_integration()
-        print(f"{'added to' if added else 'already in'} {profiles}: typing claude, codex, grok, copilot or scoot "
+        print(f"{'added to' if added else 'already in'} {profiles}: typing claude, codex, gemini, grok, copilot or scoot "
               "in a folder starts a bridged session.")
         if added:
             print("Takes effect in new PowerShell windows.")
