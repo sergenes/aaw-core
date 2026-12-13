@@ -10,8 +10,8 @@
 
 Every hook command is ``"<this python>" -m aaw_core.hooks.<name>``, so the entries
 are recognizable (``-m aaw_core.hooks.``) whatever the install location (Copilot's
-file names the program and its arguments apart, see there, and so do Claude Code's
-entries on Windows, see ``merge_hook``). Merging
+file names the program and its arguments apart, see there; where an agent needs another
+form on one OS, ``HOOK_FORMS`` says so). Merging
 replaces an existing entry for the same hook and appends otherwise, so a user's own
 hooks are never touched. Uninstall strips only our entries.
 """
@@ -45,6 +45,34 @@ def hook_command(name: str, *, powershell: bool = False) -> str:
     """``powershell``: with PowerShell's call operator in front, which a shell that is
     PowerShell needs to run a quoted program path rather than print it as a string."""
     return f'{"& " if powershell else ""}"{sys.executable}" -m aaw_core.hooks.{name}'
+
+
+# How each agent's hook command has to be written where the plain shell form,
+# '"<python>" -m aaw_core.hooks.<name>', does not run. One row per agent and OS that
+# needs it; everything else gets the shell form. The rest of this module (merging,
+# recognizing, removing) is the same on every OS.
+#   "exec":       program and arguments apart ("command" plus "args"), run with no shell.
+#   "powershell": the shell form behind PowerShell's call operator, "& ".
+HOOK_FORMS: dict[tuple[str, str], str] = {
+    # Claude Code runs hooks in Git Bash when it is installed and in PowerShell when it
+    # is not, where the shell form is "Unexpected token '-m'" (seen 2026-12-13).
+    ("claude", "windows"): "exec",
+    # Gemini CLI runs hooks in PowerShell, even with Git Bash installed, and has no exec
+    # form (0.73.0, 2026-12-13).
+    ("gemini", "windows"): "powershell",
+    # Not listed, on purpose: Codex runs hooks through cmd /C on Windows, where the shell
+    # form works; Copilot's file is in exec form everywhere (see update_copilot_hooks).
+}
+
+
+def hook_form(agent: str) -> str:
+    return HOOK_FORMS.get((agent, "windows" if compat.WINDOWS else "unix"), "shell")
+
+
+def hook_entry(name: str, form: str = "shell") -> dict:
+    if form == "exec":
+        return {"type": "command", "command": sys.executable, "args": ["-m", f"aaw_core.hooks.{name}"]}
+    return {"type": "command", "command": hook_command(name, powershell=form == "powershell")}
 
 
 def is_ours(entry: object) -> bool:
@@ -96,18 +124,10 @@ def _write_json(path: Path, data: dict) -> None:
 
 
 def merge_hook(hooks: dict, event: str, name: str, *, matcher: str | None = None,
-               timeout: int | None = None, exec_form: bool = False, powershell: bool = False) -> None:
+               timeout: int | None = None, form: str = "shell") -> None:
     """One entry per hook per event: replace the group that already runs this hook, else append.
-
-    ``exec_form`` writes the program and its arguments apart ("command" plus "args"), which
-    Claude Code runs with no shell. Without it, Claude Code on Windows runs a hook's command
-    in PowerShell when Git Bash is not installed, and PowerShell reads the quoted program
-    path as a string: "Unexpected token '-m'", and the hook never runs.
-
-    ``powershell`` writes the shell form with PowerShell's call operator, for an agent that
-    always runs its hooks in PowerShell on Windows and has no exec form (Gemini CLI)."""
-    hook_dict: dict = ({"type": "command", "command": sys.executable, "args": ["-m", f"aaw_core.hooks.{name}"]}
-                       if exec_form else {"type": "command", "command": hook_command(name, powershell=powershell)})
+    ``form`` is the agent's, from hook_form(); an entry in another form is replaced too."""
+    hook_dict = hook_entry(name, form)
     if timeout is not None:
         hook_dict["timeout"] = timeout
     entry: dict = {"hooks": [hook_dict]}
@@ -161,14 +181,13 @@ def detected_agents() -> list[str]:
 # ── per-agent files ───────────────────────────────────────────────────────────
 
 
-def _claude_shaped(hooks: dict, *, session_start_matcher: str | None, exec_form: bool = False) -> None:
-    x = exec_form
-    merge_hook(hooks, "Stop", "on_stop", timeout=30, exec_form=x)
-    merge_hook(hooks, "Notification", "on_notification", timeout=10, exec_form=x)
-    merge_hook(hooks, "PreToolUse", "on_pre_tool", timeout=PRE_TOOL_TIMEOUT, exec_form=x)
-    merge_hook(hooks, "PostToolUse", "on_post_tool", timeout=10, exec_form=x)
-    merge_hook(hooks, "UserPromptSubmit", "on_user_prompt", timeout=10, exec_form=x)
-    merge_hook(hooks, "SessionStart", "on_session_start", matcher=session_start_matcher, timeout=10, exec_form=x)
+def _claude_shaped(hooks: dict, *, session_start_matcher: str | None, form: str = "shell") -> None:
+    merge_hook(hooks, "Stop", "on_stop", timeout=30, form=form)
+    merge_hook(hooks, "Notification", "on_notification", timeout=10, form=form)
+    merge_hook(hooks, "PreToolUse", "on_pre_tool", timeout=PRE_TOOL_TIMEOUT, form=form)
+    merge_hook(hooks, "PostToolUse", "on_post_tool", timeout=10, form=form)
+    merge_hook(hooks, "UserPromptSubmit", "on_user_prompt", timeout=10, form=form)
+    merge_hook(hooks, "SessionStart", "on_session_start", matcher=session_start_matcher, timeout=10, form=form)
 
 
 def update_claude_hooks() -> Path:
@@ -177,16 +196,14 @@ def update_claude_hooks() -> Path:
     hooks = settings.get("hooks") if isinstance(settings.get("hooks"), dict) else {}
     # Every source: "clear" wipes the feed, and startup / resume stamp the session's model
     # (registered for "clear" alone until 0.1.11, which left that path dead for Claude).
-    # Windows: exec form, which runs no shell (see merge_hook). macOS and Linux keep the
-    # shell form they always had.
-    x = compat.WINDOWS
-    _claude_shaped(hooks, session_start_matcher=None, exec_form=x)
+    form = hook_form("claude")
+    _claude_shaped(hooks, session_start_matcher=None, form=form)
     # Claude only: the running-subagents set behind "Waiting for N background agents".
-    merge_hook(hooks, "SubagentStart", "on_subagent", timeout=10, exec_form=x)
-    merge_hook(hooks, "SubagentStop", "on_subagent", timeout=10, exec_form=x)
+    merge_hook(hooks, "SubagentStart", "on_subagent", timeout=10, form=form)
+    merge_hook(hooks, "SubagentStop", "on_subagent", timeout=10, form=form)
     # Claude only: a turn that dies on an API error (an expired login, a connection out
     # of retries) fires StopFailure instead of Stop.
-    merge_hook(hooks, "StopFailure", "on_stop_failure", timeout=30, exec_form=x)
+    merge_hook(hooks, "StopFailure", "on_stop_failure", timeout=30, form=form)
     settings["hooks"] = hooks
     _write_json(path, settings)
     return path
@@ -266,12 +283,10 @@ def update_gemini_hooks() -> Path:
     # Gemini CLI counts a hook's timeout in milliseconds, the others in seconds. With 30
     # written here its AfterAgent hook had 30 ms: Gemini reported it as failed at every
     # turn, and with 360 ms the phone's answer to a tool card never reached the agent.
-    # Gemini CLI runs hooks in PowerShell on Windows, even with Git Bash installed (seen with
-    # 0.73.0, 2026-12-13), and has no exec form: the command gets the call operator there.
-    ps = compat.WINDOWS
-    merge_hook(hooks, "BeforeTool", "on_pre_tool", matcher="*", timeout=PRE_TOOL_TIMEOUT * 1000, powershell=ps)
-    merge_hook(hooks, "AfterAgent", "on_stop", timeout=30 * 1000, powershell=ps)
-    merge_hook(hooks, "SessionEnd", "on_stop", timeout=30 * 1000, powershell=ps)
+    form = hook_form("gemini")
+    merge_hook(hooks, "BeforeTool", "on_pre_tool", matcher="*", timeout=PRE_TOOL_TIMEOUT * 1000, form=form)
+    merge_hook(hooks, "AfterAgent", "on_stop", timeout=30 * 1000, form=form)
+    merge_hook(hooks, "SessionEnd", "on_stop", timeout=30 * 1000, form=form)
     settings["hooks"] = hooks
     _write_json(path, settings)
     return path

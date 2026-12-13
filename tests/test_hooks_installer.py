@@ -94,12 +94,19 @@ def test_gemini_on_windows_gets_the_powershell_call_operator(home, monkeypatch):
     assert all(h["command"].startswith('"') for groups in data["hooks"].values() for g in groups for h in g["hooks"])
 
 
+def test_the_forms_table_changes_only_windows(monkeypatch):
+    monkeypatch.setattr(hi.compat, "WINDOWS", False)
+    assert {hi.hook_form(a) for a in ("claude", "codex", "gemini", "grok", "cursor", "scoot", "copilot")} == {"shell"}
+    monkeypatch.setattr(hi.compat, "WINDOWS", True)
+    assert (hi.hook_form("claude"), hi.hook_form("gemini"), hi.hook_form("codex")) == ("exec", "powershell", "shell")
+
+
 def test_exec_form_entry_is_replaced_by_the_shell_form_and_back(home):
     hooks: dict = {}
-    hi.merge_hook(hooks, "Stop", "on_stop", timeout=30, exec_form=True)
+    hi.merge_hook(hooks, "Stop", "on_stop", timeout=30, form="exec")
     hi.merge_hook(hooks, "Stop", "on_stop", timeout=30)
     assert hooks["Stop"] == [{"hooks": [{"type": "command", "command": hi.hook_command("on_stop"), "timeout": 30}]}]
-    hi.merge_hook(hooks, "Stop", "on_stop", timeout=30, exec_form=True)
+    hi.merge_hook(hooks, "Stop", "on_stop", timeout=30, form="exec")
     assert len(hooks["Stop"]) == 1 and hooks["Stop"][0]["hooks"][0]["args"] == ["-m", "aaw_core.hooks.on_stop"]
     assert hi.is_ours(hooks["Stop"][0])
     assert not hi.is_ours({"hooks": [{"command": "python", "args": ["-m", "mytool"]}]})
