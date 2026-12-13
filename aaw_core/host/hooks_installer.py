@@ -10,7 +10,8 @@
 
 Every hook command is ``"<this python>" -m aaw_core.hooks.<name>``, so the entries
 are recognizable (``-m aaw_core.hooks.``) whatever the install location (Copilot's
-file names the program and its arguments apart, see there). Merging
+file names the program and its arguments apart, see there; where an agent needs another
+form on one OS, ``HOOK_FORMS`` says so). Merging
 replaces an existing entry for the same hook and appends otherwise, so a user's own
 hooks are never touched. Uninstall strips only our entries.
 """
@@ -28,6 +29,8 @@ from aaw_core import compat
 from aaw_core.host.sessions import AGENT_BINARIES
 
 MARKER = "-m aaw_core.hooks."
+# The same hook in exec form, where "-m" and the module are two items of "args".
+EXEC_MARKER = '"-m", "aaw_core.hooks.'
 
 # PreToolUse 360 s: on_pre_tool blocks up to 300 s polling the phone; an agent's default
 # (60 s) would kill it mid-approval, orphaning the question on the phone.
@@ -38,8 +41,50 @@ def home() -> Path:
     return Path.home()
 
 
-def hook_command(name: str) -> str:
-    return f'"{sys.executable}" -m aaw_core.hooks.{name}'
+def hook_command(name: str, *, powershell: bool = False) -> str:
+    """``powershell``: with PowerShell's call operator in front, which a shell that is
+    PowerShell needs to run a quoted program path rather than print it as a string."""
+    return f'{"& " if powershell else ""}"{sys.executable}" -m aaw_core.hooks.{name}'
+
+
+# How each agent's hook command has to be written where the plain shell form,
+# '"<python>" -m aaw_core.hooks.<name>', does not run. One row per agent and OS that
+# needs it; everything else gets the shell form. The rest of this module (merging,
+# recognizing, removing) is the same on every OS.
+#   "exec":       program and arguments apart ("command" plus "args"), run with no shell.
+#   "powershell": the shell form behind PowerShell's call operator, "& ".
+HOOK_FORMS: dict[tuple[str, str], str] = {
+    # Claude Code runs hooks in Git Bash when it is installed and in PowerShell when it
+    # is not, where the shell form is "Unexpected token '-m'" (seen 2026-12-13).
+    ("claude", "windows"): "exec",
+    # Gemini CLI runs hooks in PowerShell, even with Git Bash installed, and has no exec
+    # form (0.73.0, 2026-12-13).
+    ("gemini", "windows"): "powershell",
+    # Not listed, on purpose: Codex runs hooks through cmd /C on Windows, where the shell
+    # form works; Copilot's file is in exec form everywhere (see update_copilot_hooks).
+}
+
+
+def hook_form(agent: str) -> str:
+    return HOOK_FORMS.get((agent, "windows" if compat.WINDOWS else "unix"), "shell")
+
+
+def hook_entry(name: str, form: str = "shell") -> dict:
+    if form == "exec":
+        return {"type": "command", "command": sys.executable, "args": ["-m", f"aaw_core.hooks.{name}"]}
+    return {"type": "command", "command": hook_command(name, powershell=form == "powershell")}
+
+
+def is_ours(entry: object) -> bool:
+    """A hook entry or group that runs one of our hooks, in shell form or in exec form."""
+    text = json.dumps(entry)
+    return MARKER in text or EXEC_MARKER in text
+
+
+def _runs(hook: dict, name: str) -> bool:
+    words = [hook.get("command") or ""] + [a for a in (hook.get("args") or []) if isinstance(a, str)]
+    joined = " ".join(words)
+    return f"{MARKER}{name}" in joined
 
 
 def _read_json(path: Path) -> dict:
@@ -79,10 +124,10 @@ def _write_json(path: Path, data: dict) -> None:
 
 
 def merge_hook(hooks: dict, event: str, name: str, *, matcher: str | None = None,
-               timeout: int | None = None) -> None:
-    """One entry per hook per event: replace the group that already runs this hook, else append."""
-    ident = f"{MARKER}{name}"
-    hook_dict: dict = {"type": "command", "command": hook_command(name)}
+               timeout: int | None = None, form: str = "shell") -> None:
+    """One entry per hook per event: replace the group that already runs this hook, else append.
+    ``form`` is the agent's, from hook_form(); an entry in another form is replaced too."""
+    hook_dict = hook_entry(name, form)
     if timeout is not None:
         hook_dict["timeout"] = timeout
     entry: dict = {"hooks": [hook_dict]}
@@ -90,8 +135,7 @@ def merge_hook(hooks: dict, event: str, name: str, *, matcher: str | None = None
         entry["matcher"] = matcher
     event_list = list(hooks.get(event) or [])
     for i, group in enumerate(event_list):
-        cmds = [h.get("command") or "" for h in (group.get("hooks") or []) if isinstance(h, dict)]
-        if any(ident in c for c in cmds):
+        if any(_runs(h, name) for h in (group.get("hooks") or []) if isinstance(h, dict)):
             event_list[i] = entry
             break
     else:
@@ -137,13 +181,13 @@ def detected_agents() -> list[str]:
 # ── per-agent files ───────────────────────────────────────────────────────────
 
 
-def _claude_shaped(hooks: dict, *, session_start_matcher: str | None) -> None:
-    merge_hook(hooks, "Stop", "on_stop", timeout=30)
-    merge_hook(hooks, "Notification", "on_notification", timeout=10)
-    merge_hook(hooks, "PreToolUse", "on_pre_tool", timeout=PRE_TOOL_TIMEOUT)
-    merge_hook(hooks, "PostToolUse", "on_post_tool", timeout=10)
-    merge_hook(hooks, "UserPromptSubmit", "on_user_prompt", timeout=10)
-    merge_hook(hooks, "SessionStart", "on_session_start", matcher=session_start_matcher, timeout=10)
+def _claude_shaped(hooks: dict, *, session_start_matcher: str | None, form: str = "shell") -> None:
+    merge_hook(hooks, "Stop", "on_stop", timeout=30, form=form)
+    merge_hook(hooks, "Notification", "on_notification", timeout=10, form=form)
+    merge_hook(hooks, "PreToolUse", "on_pre_tool", timeout=PRE_TOOL_TIMEOUT, form=form)
+    merge_hook(hooks, "PostToolUse", "on_post_tool", timeout=10, form=form)
+    merge_hook(hooks, "UserPromptSubmit", "on_user_prompt", timeout=10, form=form)
+    merge_hook(hooks, "SessionStart", "on_session_start", matcher=session_start_matcher, timeout=10, form=form)
 
 
 def update_claude_hooks() -> Path:
@@ -152,13 +196,14 @@ def update_claude_hooks() -> Path:
     hooks = settings.get("hooks") if isinstance(settings.get("hooks"), dict) else {}
     # Every source: "clear" wipes the feed, and startup / resume stamp the session's model
     # (registered for "clear" alone until 0.1.11, which left that path dead for Claude).
-    _claude_shaped(hooks, session_start_matcher=None)
+    form = hook_form("claude")
+    _claude_shaped(hooks, session_start_matcher=None, form=form)
     # Claude only: the running-subagents set behind "Waiting for N background agents".
-    merge_hook(hooks, "SubagentStart", "on_subagent", timeout=10)
-    merge_hook(hooks, "SubagentStop", "on_subagent", timeout=10)
+    merge_hook(hooks, "SubagentStart", "on_subagent", timeout=10, form=form)
+    merge_hook(hooks, "SubagentStop", "on_subagent", timeout=10, form=form)
     # Claude only: a turn that dies on an API error (an expired login, a connection out
     # of retries) fires StopFailure instead of Stop.
-    merge_hook(hooks, "StopFailure", "on_stop_failure", timeout=30)
+    merge_hook(hooks, "StopFailure", "on_stop_failure", timeout=30, form=form)
     settings["hooks"] = hooks
     _write_json(path, settings)
     return path
@@ -238,9 +283,10 @@ def update_gemini_hooks() -> Path:
     # Gemini CLI counts a hook's timeout in milliseconds, the others in seconds. With 30
     # written here its AfterAgent hook had 30 ms: Gemini reported it as failed at every
     # turn, and with 360 ms the phone's answer to a tool card never reached the agent.
-    merge_hook(hooks, "BeforeTool", "on_pre_tool", matcher="*", timeout=PRE_TOOL_TIMEOUT * 1000)
-    merge_hook(hooks, "AfterAgent", "on_stop", timeout=30 * 1000)
-    merge_hook(hooks, "SessionEnd", "on_stop", timeout=30 * 1000)
+    form = hook_form("gemini")
+    merge_hook(hooks, "BeforeTool", "on_pre_tool", matcher="*", timeout=PRE_TOOL_TIMEOUT * 1000, form=form)
+    merge_hook(hooks, "AfterAgent", "on_stop", timeout=30 * 1000, form=form)
+    merge_hook(hooks, "SessionEnd", "on_stop", timeout=30 * 1000, form=form)
     settings["hooks"] = hooks
     _write_json(path, settings)
     return path
@@ -317,7 +363,7 @@ def update_cursor_hooks() -> Path:
         "stop": ("on_stop", 30), "sessionEnd": ("on_stop", 30), "notification": ("on_notification", 10),
     }
     for event, (name, timeout) in wanted.items():
-        entries = [e for e in (hooks.get(event) or []) if MARKER not in json.dumps(e)]
+        entries = [e for e in (hooks.get(event) or []) if not is_ours(e)]
         entries.append({"command": hook_command(name), "type": "command", "timeout": timeout})
         hooks[event] = entries
     data["version"] = data.get("version", 1)
@@ -367,7 +413,7 @@ def _strip_merged_hooks(path: Path) -> bool:
         groups = hooks[event]
         if not isinstance(groups, list):
             continue
-        kept = [g for g in groups if MARKER not in json.dumps(g)]
+        kept = [g for g in groups if not is_ours(g)]
         if len(kept) != len(groups):
             changed = True
             if kept:
