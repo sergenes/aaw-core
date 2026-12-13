@@ -47,6 +47,47 @@ def test_claude_settings_merge_preserves_other_keys_and_is_idempotent(home):
     assert "matcher" not in data["hooks"]["SessionStart"][0]  # every source: clear, startup, resume
 
 
+def test_claude_on_windows_gets_exec_form_and_replaces_the_shell_form(home, monkeypatch):
+    """Claude Code on Windows without Git Bash runs a hook's command in PowerShell, which
+    cannot run '"python.exe" -m ...'. Exec form names the program and its arguments apart."""
+    path = home / ".claude" / "settings.json"
+    path.parent.mkdir()
+    old = {"hooks": [{"type": "command", "command": hi.hook_command("on_stop"), "timeout": 30}]}
+    mine = {"hooks": [{"type": "command", "command": "echo mine"}]}
+    path.write_text(json.dumps({"hooks": {"Stop": [mine, old]}}), encoding="utf-8")
+    monkeypatch.setattr(hi.compat, "WINDOWS", True)
+    hi.update_claude_hooks()
+    hi.update_claude_hooks()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["hooks"]["Stop"] == [mine, {"hooks": [
+        {"type": "command", "command": sys.executable, "args": ["-m", "aaw_core.hooks.on_stop"], "timeout": 30}]}]
+    for groups in data["hooks"].values():
+        for group in groups:
+            for h in group["hooks"]:
+                assert h["command"] == "echo mine" or (h["command"] == sys.executable and h["args"][0] == "-m")
+    assert hi._strip_merged_hooks(path)
+    assert json.loads(path.read_text(encoding="utf-8"))["hooks"] == {"Stop": [mine]}
+
+
+def test_claude_off_windows_keeps_the_shell_form(home, monkeypatch):
+    monkeypatch.setattr(hi.compat, "WINDOWS", False)
+    hi.update_claude_hooks()
+    data = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    hooks = [h for groups in data["hooks"].values() for g in groups for h in g["hooks"]]
+    assert hooks and all("args" not in h and hi.MARKER in h["command"] for h in hooks)
+
+
+def test_exec_form_entry_is_replaced_by_the_shell_form_and_back(home):
+    hooks: dict = {}
+    hi.merge_hook(hooks, "Stop", "on_stop", timeout=30, exec_form=True)
+    hi.merge_hook(hooks, "Stop", "on_stop", timeout=30)
+    assert hooks["Stop"] == [{"hooks": [{"type": "command", "command": hi.hook_command("on_stop"), "timeout": 30}]}]
+    hi.merge_hook(hooks, "Stop", "on_stop", timeout=30, exec_form=True)
+    assert len(hooks["Stop"]) == 1 and hooks["Stop"][0]["hooks"][0]["args"] == ["-m", "aaw_core.hooks.on_stop"]
+    assert hi.is_ours(hooks["Stop"][0])
+    assert not hi.is_ours({"hooks": [{"command": "python", "args": ["-m", "mytool"]}]})
+
+
 def test_corrupt_settings_are_backed_up_not_clobbered(home, capsys):
     path = home / ".claude" / "settings.json"
     path.parent.mkdir()

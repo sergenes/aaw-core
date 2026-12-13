@@ -10,7 +10,8 @@
 
 Every hook command is ``"<this python>" -m aaw_core.hooks.<name>``, so the entries
 are recognizable (``-m aaw_core.hooks.``) whatever the install location (Copilot's
-file names the program and its arguments apart, see there). Merging
+file names the program and its arguments apart, see there, and so do Claude Code's
+entries on Windows, see ``merge_hook``). Merging
 replaces an existing entry for the same hook and appends otherwise, so a user's own
 hooks are never touched. Uninstall strips only our entries.
 """
@@ -28,6 +29,8 @@ from aaw_core import compat
 from aaw_core.host.sessions import AGENT_BINARIES
 
 MARKER = "-m aaw_core.hooks."
+# The same hook in exec form, where "-m" and the module are two items of "args".
+EXEC_MARKER = '"-m", "aaw_core.hooks.'
 
 # PreToolUse 360 s: on_pre_tool blocks up to 300 s polling the phone; an agent's default
 # (60 s) would kill it mid-approval, orphaning the question on the phone.
@@ -40,6 +43,18 @@ def home() -> Path:
 
 def hook_command(name: str) -> str:
     return f'"{sys.executable}" -m aaw_core.hooks.{name}'
+
+
+def is_ours(entry: object) -> bool:
+    """A hook entry or group that runs one of our hooks, in shell form or in exec form."""
+    text = json.dumps(entry)
+    return MARKER in text or EXEC_MARKER in text
+
+
+def _runs(hook: dict, name: str) -> bool:
+    words = [hook.get("command") or ""] + [a for a in (hook.get("args") or []) if isinstance(a, str)]
+    joined = " ".join(words)
+    return f"{MARKER}{name}" in joined
 
 
 def _read_json(path: Path) -> dict:
@@ -79,10 +94,15 @@ def _write_json(path: Path, data: dict) -> None:
 
 
 def merge_hook(hooks: dict, event: str, name: str, *, matcher: str | None = None,
-               timeout: int | None = None) -> None:
-    """One entry per hook per event: replace the group that already runs this hook, else append."""
-    ident = f"{MARKER}{name}"
-    hook_dict: dict = {"type": "command", "command": hook_command(name)}
+               timeout: int | None = None, exec_form: bool = False) -> None:
+    """One entry per hook per event: replace the group that already runs this hook, else append.
+
+    ``exec_form`` writes the program and its arguments apart ("command" plus "args"), which
+    Claude Code runs with no shell. Without it, Claude Code on Windows runs a hook's command
+    in PowerShell when Git Bash is not installed, and PowerShell reads the quoted program
+    path as a string: "Unexpected token '-m'", and the hook never runs."""
+    hook_dict: dict = ({"type": "command", "command": sys.executable, "args": ["-m", f"aaw_core.hooks.{name}"]}
+                       if exec_form else {"type": "command", "command": hook_command(name)})
     if timeout is not None:
         hook_dict["timeout"] = timeout
     entry: dict = {"hooks": [hook_dict]}
@@ -90,8 +110,7 @@ def merge_hook(hooks: dict, event: str, name: str, *, matcher: str | None = None
         entry["matcher"] = matcher
     event_list = list(hooks.get(event) or [])
     for i, group in enumerate(event_list):
-        cmds = [h.get("command") or "" for h in (group.get("hooks") or []) if isinstance(h, dict)]
-        if any(ident in c for c in cmds):
+        if any(_runs(h, name) for h in (group.get("hooks") or []) if isinstance(h, dict)):
             event_list[i] = entry
             break
     else:
@@ -137,13 +156,14 @@ def detected_agents() -> list[str]:
 # ── per-agent files ───────────────────────────────────────────────────────────
 
 
-def _claude_shaped(hooks: dict, *, session_start_matcher: str | None) -> None:
-    merge_hook(hooks, "Stop", "on_stop", timeout=30)
-    merge_hook(hooks, "Notification", "on_notification", timeout=10)
-    merge_hook(hooks, "PreToolUse", "on_pre_tool", timeout=PRE_TOOL_TIMEOUT)
-    merge_hook(hooks, "PostToolUse", "on_post_tool", timeout=10)
-    merge_hook(hooks, "UserPromptSubmit", "on_user_prompt", timeout=10)
-    merge_hook(hooks, "SessionStart", "on_session_start", matcher=session_start_matcher, timeout=10)
+def _claude_shaped(hooks: dict, *, session_start_matcher: str | None, exec_form: bool = False) -> None:
+    x = exec_form
+    merge_hook(hooks, "Stop", "on_stop", timeout=30, exec_form=x)
+    merge_hook(hooks, "Notification", "on_notification", timeout=10, exec_form=x)
+    merge_hook(hooks, "PreToolUse", "on_pre_tool", timeout=PRE_TOOL_TIMEOUT, exec_form=x)
+    merge_hook(hooks, "PostToolUse", "on_post_tool", timeout=10, exec_form=x)
+    merge_hook(hooks, "UserPromptSubmit", "on_user_prompt", timeout=10, exec_form=x)
+    merge_hook(hooks, "SessionStart", "on_session_start", matcher=session_start_matcher, timeout=10, exec_form=x)
 
 
 def update_claude_hooks() -> Path:
@@ -152,13 +172,16 @@ def update_claude_hooks() -> Path:
     hooks = settings.get("hooks") if isinstance(settings.get("hooks"), dict) else {}
     # Every source: "clear" wipes the feed, and startup / resume stamp the session's model
     # (registered for "clear" alone until 0.1.11, which left that path dead for Claude).
-    _claude_shaped(hooks, session_start_matcher=None)
+    # Windows: exec form, which runs no shell (see merge_hook). macOS and Linux keep the
+    # shell form they always had.
+    x = compat.WINDOWS
+    _claude_shaped(hooks, session_start_matcher=None, exec_form=x)
     # Claude only: the running-subagents set behind "Waiting for N background agents".
-    merge_hook(hooks, "SubagentStart", "on_subagent", timeout=10)
-    merge_hook(hooks, "SubagentStop", "on_subagent", timeout=10)
+    merge_hook(hooks, "SubagentStart", "on_subagent", timeout=10, exec_form=x)
+    merge_hook(hooks, "SubagentStop", "on_subagent", timeout=10, exec_form=x)
     # Claude only: a turn that dies on an API error (an expired login, a connection out
     # of retries) fires StopFailure instead of Stop.
-    merge_hook(hooks, "StopFailure", "on_stop_failure", timeout=30)
+    merge_hook(hooks, "StopFailure", "on_stop_failure", timeout=30, exec_form=x)
     settings["hooks"] = hooks
     _write_json(path, settings)
     return path
@@ -317,7 +340,7 @@ def update_cursor_hooks() -> Path:
         "stop": ("on_stop", 30), "sessionEnd": ("on_stop", 30), "notification": ("on_notification", 10),
     }
     for event, (name, timeout) in wanted.items():
-        entries = [e for e in (hooks.get(event) or []) if MARKER not in json.dumps(e)]
+        entries = [e for e in (hooks.get(event) or []) if not is_ours(e)]
         entries.append({"command": hook_command(name), "type": "command", "timeout": timeout})
         hooks[event] = entries
     data["version"] = data.get("version", 1)
@@ -367,7 +390,7 @@ def _strip_merged_hooks(path: Path) -> bool:
         groups = hooks[event]
         if not isinstance(groups, list):
             continue
-        kept = [g for g in groups if MARKER not in json.dumps(g)]
+        kept = [g for g in groups if not is_ours(g)]
         if len(kept) != len(groups):
             changed = True
             if kept:
