@@ -80,6 +80,7 @@ The one-line installer handles this for you.
 aaw status                          # the computer, the relay, and every session
 aaw start ~/my-project              # start a session (--agent codex, gemini, grok, cursor, scoot, copilot)
 aaw stop my-project                 # stop one session
+aaw remove my-project               # forget an ended session, here and on the phones
 aaw feed my-project                 # the conversation, paged; -f follows it live
 aaw send my-project "run the tests" # send a prompt
 aaw schedule my-project --at 2am "continue with the refactor"   # a prompt for later
