@@ -92,6 +92,13 @@ def test_keep_awake_respects_the_setting(settings, monkeypatch):
     assert sessions.stop_keep_awake_if_idle(settings) == "  keep-awake was not running"
 
 
+
+def test_stop_does_not_claim_a_keep_awake_that_never_ran(settings, monkeypatch):
+    """With other sessions running and no keep-awake helper (no tool on the system, or it
+    is off), `aaw stop` said "keep-awake left running" (found 2026-12-13 in Docker)."""
+    monkeypatch.setattr(sessions, "list_sessions", lambda: ["other"])
+    assert sessions.stop_keep_awake_if_idle(settings) == "  keep-awake was not running"
+
 def test_log_rotation(settings):
     settings.logs_dir.mkdir()
     log = settings.daemon_log_file("proj")

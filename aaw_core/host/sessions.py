@@ -356,15 +356,17 @@ def start_keep_awake(settings: Settings) -> str:
 
 def stop_keep_awake_if_idle(settings: Settings) -> str:
     """Release the shared helper only once no bridged session is left."""
-    if list_sessions():
-        return "  keep-awake left running (other sessions still active)"
     pid_file = settings.keep_awake_pid_file
     pid = _read_pid(pid_file)
+    running = bool(pid and _alive(pid))
+    if not running:  # no tool on this system, switched off, or ended on its own
+        pid_file.unlink(missing_ok=True)
+        return "  keep-awake was not running"
+    if list_sessions():
+        return "  keep-awake left running (other sessions still active)"
     pid_file.unlink(missing_ok=True)
-    if pid and _alive(pid):
-        _terminate(pid, 2.0)
-        return f"  keep-awake stopped (pid {pid})"
-    return "  keep-awake was not running"
+    _terminate(pid, 2.0)
+    return f"  keep-awake stopped (pid {pid})"
 
 
 # ── sessions ─────────────────────────────────────────────────────────────────
