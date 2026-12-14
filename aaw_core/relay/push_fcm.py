@@ -72,7 +72,8 @@ def build_message(*, push_token: str, platform: str, computer_id: str, project_i
         return None
     kind = event.get("type", "")
     payload = event.get("payload") or {}
-    encrypted = (payload.get("question") if kind == "question" else payload.get("message")) or ""
+    # Protocol 2: the event is sealed whole, and `push_s` is the short text sealed for a push.
+    encrypted = payload.get("push_s") or (payload.get("question") if kind == "question" else payload.get("message")) or ""
     if len(encrypted.encode()) > ENCRYPTED_BODY_BUDGET:
         encrypted = ""
     question_kind = payload.get("kind") or "permission"

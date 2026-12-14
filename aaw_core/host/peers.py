@@ -348,9 +348,14 @@ def ask(transport, project: str, agent: str, question: str, context: str, option
         answer = _await_answer(transport, timeout_s)
         if answer is None:
             return None
-        if not getattr(transport, "last_answer_from", None):
+        owners = transport.answer_was_owners() if hasattr(transport, "answer_was_owners") \
+            else not getattr(transport, "last_answer_from", None)
+        if owners:
             return answer
-        transport.write_notification("Only the owner of this computer can approve this. Asking again.", "info")
+        transport.write_notification(
+            "Update Agents At Work on this phone to approve this: the answer did not prove it is the owner's. "
+            "Asking again." if owners is None
+            else "Only the owner of this computer can approve this. Asking again.", "info")
     return None
 
 

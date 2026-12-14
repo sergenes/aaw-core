@@ -1,0 +1,55 @@
+{
+ "note": "Protocol 2, section 8: a session at key epoch 2 with one guest. Made by aaw-core; the phones open these.",
+ "root_key_b64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+ "computer_id": "0123456789abcdef0123456789abcdef",
+ "project_id": "my-app",
+ "guest_id": "9f2c4e6a8b0d1f35",
+ "epoch": 2,
+ "session_key_hex": {
+  "0": "a3a923af63919b6a3b08bdb56c39f78141eb5ef7169b15d3ff4fddde71a50b3c",
+  "1": "b0f44207b3ae963f0b6110f2d8a6ab12a838cc0b03a6c40d05ecec82988f9f6b",
+  "2": "f70381efc175cb0f8d5b73952a18e34e374142700fc785adadbc8df897d125b5"
+ },
+ "guest_key_hex": "28af1646c9d00e94694c235b8bb47fd0f75a5e4848ca8fb7ced14a44f72b39df",
+ "event": {
+  "id": "e9",
+  "type": "message",
+  "ts": 1765300000000,
+  "payload": {
+   "sealed": "s2.2.Q6tCPW3eBOft4u893MIb_H8VVPJgIHZPot5GfVvEXVccF0jSXLM7GpoI_CD0PH_UBl3WwdNQnrHKb1Wjklqlv9QWESjUFQ56n4VkVa2Z0_PyVw43JsTIb1DZW4cPJAq8oU8LhLdnhJlwOmdNjG6QfeAhrDhJ1NpGUm_Lv50a9o9oTbMp94I",
+   "agent": "claude"
+  }
+ },
+ "event_payload": {
+  "role": "assistant",
+  "content": "after the guest left",
+  "agent": "claude"
+ },
+ "project_fields": {
+  "status": "running",
+  "agent": "claude",
+  "project_path_s": "s2.2.ZyYKAeK8hPTK-1kUjJ9n-eDqbJl0_502Nc8ozFv_SpXrcNJPomSIYYPBoXZEJVl9JsTjR1RJQucY3koDLIdvD42yasWE2PXElxNyEg",
+  "last_event_summary_s": "s2.2.9jrBffHfqVwqEO8P6BHw-qtQuZ2cymNA0OjyRe9Zk1PpnFa1S_UN-T_2ZLdC-Kh0b8lgQGM6YP5d0gF4Mecn4hOOKEenC4Xuc5gA",
+  "auto_approve_s": "s2.2.r3sicegT97ngfpz1QKzAVVapyqMXw8TTrJyYFM1ob3X0_5_3DmxZnDyU7oukatseRLdVW9q4xVX_LQ",
+  "auto_approve": false,
+  "sec_s": "s2.2.MBf-tiRz6vdidxPhwzAevVH-oinvxKSW7mg9NE8z0h_rQdKRCl0u7qbeInpcUlfRYE5wDOD9",
+  "guest_keys": {
+   "9f2c4e6a8b0d1f35": "s2.Hom_llsNC7sZntMlORFxaxdce_mJm10A19gPiKODsAqJNYYg2Fg7Nb7sRs5O3IOCs12SykTV-bSTT_5b3FVaUD9uMfBbtVW3Jb4yJhdG1eNtG1D7RcG3wRFvf-zK6Q5fVDu03j2b2SF8cHpOUnS-_eRtCNcFdkvG36eYgyTiYN3iYqxX-ZxIi-nNaMH_Dv14gcsuc8UHP7IlT5SOLk48tPiDiFOgyCT344KYIyl356YprcLG937P2fiUK9yNFoIyCELzExotXjTfA_uikn-O0_eLCFG_"
+  }
+ },
+ "own_command": {
+  "id": "c9",
+  "type": "command",
+  "ts": 1765300000000,
+  "consumed": false,
+  "deliver_at": 1765303600000,
+  "status": "scheduled",
+  "payload": {
+   "sealed": "s2.2.o96y9AquhS0gE5HUA_tDYecYFY8i7WJMMMdjAvef3LQ2_CCbaZ7UvDohBaQuD8wUObdFL46kPbcodUGpyFehjTuIWM9LjN6jGdi8gx40bhnLaV_mjYSj8K7mlEt09x-Zoxgd39pNbDVv21fTP6LOWoT-bAvCVpGh3HKBT5ALV77q"
+  }
+ },
+ "guest_response": {
+  "sealed": "s2.2.dZwk93rGZzojvpio9heHFq3LembboKCfG1oAZ_7VpvFVw-vNIZn6KxPSD95128hKtJJt0Daon0oRZyoQjVx3XXOijbnT-EVE3eK_KhcG9vE6d160hg2pwBpjFpVgJtMpXkWpWzSabT9DrYnm"
+ },
+ "guest_response_rid": "r7"
+}

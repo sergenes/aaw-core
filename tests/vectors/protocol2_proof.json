@@ -1,0 +1,66 @@
+{
+ "note": "Protocol 2, section 9: who wrote a command or an answer. Made by aaw-core; the phones make the same proofs.",
+ "root_key_b64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+ "computer_id": "0123456789abcdef0123456789abcdef",
+ "project_id": "my-app",
+ "guest_id": "9f2c4e6a8b0d1f35",
+ "owner_key_hex": "2b7028715e03d33e47d6971acef46430f5c8ebc4e271f6e35a111c28bec1f758",
+ "guest_key_hex": "28af1646c9d00e94694c235b8bb47fd0f75a5e4848ca8fb7ced14a44f72b39df",
+ "proofs": [
+  {
+   "name": "an owner's prompt",
+   "by": "owner",
+   "kind": "command",
+   "id": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+   "ts": 1765300000000,
+   "deliver_at": 0,
+   "first": "run the tests",
+   "second": "",
+   "m": "K9CmVQ3rDTb1qDnJRAWO6vf4GhJD6Rx0Mdfts5Wopx0"
+  },
+  {
+   "name": "an owner's scheduled prompt, not ASCII",
+   "by": "owner",
+   "kind": "command",
+   "id": "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e",
+   "ts": 1765300000001,
+   "deliver_at": 1765303600000,
+   "first": "запусти тесты ✅",
+   "second": "",
+   "m": "UlAaQ8sbIsHEMXHKbEqalzedsPeGpK4dDM20DrRhzCc"
+  },
+  {
+   "name": "an owner's answer",
+   "by": "owner",
+   "kind": "answer",
+   "id": "2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d",
+   "ts": 1765300000002,
+   "deliver_at": 0,
+   "first": "q-7f3a",
+   "second": "Yes",
+   "m": "ul913UEkHtU4K9kJYgvTLf3dX0C_vSAPZlb3hGvj9Dw"
+  },
+  {
+   "name": "a guest's prompt",
+   "by": "guest",
+   "kind": "command",
+   "id": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+   "ts": 1765300000003,
+   "deliver_at": 0,
+   "first": "hello from a guest",
+   "second": "",
+   "m": "M-5lwI7LqSJrFLRERmoC_Q3vez3VY2A145mj-YBEBeI"
+  },
+  {
+   "name": "a guest's answer",
+   "by": "guest",
+   "kind": "answer",
+   "id": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+   "ts": 1765300000004,
+   "deliver_at": 0,
+   "first": "q-7f3a",
+   "second": "No",
+   "m": "JZwLkbn48xdN53NUHDKNMOeMDmtFAKjLpZ2_B5n-fKI"
+  }
+ ]
+}

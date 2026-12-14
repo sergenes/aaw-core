@@ -1,0 +1,172 @@
+{
+ "note": "Protocol 2 test vectors (docs/protocol.2.md). Fixed nonces, for tests only.",
+ "root_key_b64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+ "computer_id": "0123456789abcdef0123456789abcdef",
+ "computer_key_hex": "ad551104f0bbddd5a7b53c6fbb4caf3601a12fc90866c20f66caf16667841697",
+ "session_key_hex": {
+  "my-app": "a3a923af63919b6a3b08bdb56c39f78141eb5ef7169b15d3ff4fddde71a50b3c",
+  "другой проект": "e6fed1a606164f9998b6f322474173ed09c00a939dda974cf683a9db223575d1"
+ },
+ "cases": [
+  {
+   "name": "event",
+   "key": "session",
+   "place": {
+    "dir": "c",
+    "computer_id": "0123456789abcdef0123456789abcdef",
+    "project_id": "my-app",
+    "kind": "event",
+    "id": "e1",
+    "field": ""
+   },
+   "aad": "aaw2\nc\n0123456789abcdef0123456789abcdef\nmy-app\nevent\ne1\n",
+   "nonce_hex": "010101010101010101010101",
+   "plaintext": "{\"type\":\"message\",\"ts\":1765200000000,\"role\":\"assistant\",\"content\":\"Done. Tests pass ✓\"}",
+   "sealed": "s2.AQEBAQEBAQEBAQEBgcs1LDvtwE2A8rklPFSta3ho-ReQWVn3FElP_H0LbpNXJrbo_ec3dsNPt5Qg-rvoiVVIrIX5SJG1mlaMLLpYgvmZCXOMhzvtriQlFSFk5CVXjdmFwPJVEG9fKqkep9DmX9f9mQmsXsjn"
+  },
+  {
+   "name": "command",
+   "key": "session",
+   "place": {
+    "dir": "p",
+    "computer_id": "0123456789abcdef0123456789abcdef",
+    "project_id": "my-app",
+    "kind": "command",
+    "id": "c1",
+    "field": ""
+   },
+   "aad": "aaw2\np\n0123456789abcdef0123456789abcdef\nmy-app\ncommand\nc1\n",
+   "nonce_hex": "020202020202020202020202",
+   "plaintext": "{\"command\":\"text\",\"args\":\"run the tests\",\"source\":\"phone\",\"ts\":1765200001000}",
+   "sealed": "s2.AgICAgICAgICAgICxy1dGZhpVHylXqQg4S_19tSN_kjZ9DSXHcnHAeQmoYbyq--c3dmTvOGMMm7cx_BPY46uCrK_V2LUmJ0jbd4RSr2NKbMzrJqB2OKgrT8cmh4dBgvgEDoRXP0iVDox"
+  },
+  {
+   "name": "answer",
+   "key": "session",
+   "place": {
+    "dir": "p",
+    "computer_id": "0123456789abcdef0123456789abcdef",
+    "project_id": "my-app",
+    "kind": "answer",
+    "id": "a1",
+    "field": ""
+   },
+   "aad": "aaw2\np\n0123456789abcdef0123456789abcdef\nmy-app\nanswer\na1\n",
+   "nonce_hex": "030303030303030303030303",
+   "plaintext": "{\"question_id\":\"e9\",\"answer\":\"Yes\",\"ts\":1765200002000}",
+   "sealed": "s2.AwMDAwMDAwMDAwMDzCGLHV9acgFr2okv5QbYB2H1dy1wMf_Eso-e5EUAYq30ZpW74qyqTX37djEQD3jOcQImh9d5_cIy_rvN7IAKkCC0whpZfA"
+  },
+  {
+   "name": "setting",
+   "key": "session",
+   "place": {
+    "dir": "p",
+    "computer_id": "0123456789abcdef0123456789abcdef",
+    "project_id": "my-app",
+    "kind": "command",
+    "id": "c2",
+    "field": ""
+   },
+   "aad": "aaw2\np\n0123456789abcdef0123456789abcdef\nmy-app\ncommand\nc2\n",
+   "nonce_hex": "040404040404040404040404",
+   "plaintext": "{\"command\":\"set\",\"key\":\"auto_approve\",\"value\":true,\"ts\":1765200003000}",
+   "sealed": "s2.BAQEBAQEBAQEBAQEjacfvSbDIeO37ykhkV0zORrpGPLCsnkh8NGQIeSeWlRgT-qgJMLQsXKIawR6D5NjY7nXaIhPuSJ3_2qgFYv8TMxveG1X-R9S2DcRwt5a0Ff_XcuBBEs"
+  },
+  {
+   "name": "project field",
+   "key": "session",
+   "place": {
+    "dir": "c",
+    "computer_id": "0123456789abcdef0123456789abcdef",
+    "project_id": "my-app",
+    "kind": "project",
+    "id": "",
+    "field": "project_path"
+   },
+   "aad": "aaw2\nc\n0123456789abcdef0123456789abcdef\nmy-app\nproject\n\nproject_path",
+   "nonce_hex": "050505050505050505050505",
+   "plaintext": "{\"v\":\"/Users/me/code/my-app\",\"ts\":1765200004000}",
+   "sealed": "s2.BQUFBQUFBQUFBQUFaciVF1toYeRpN88WQMgfPWzXTTUGfyYDdFpdV6VWxzFJ50IF9ipaop0ZdIgC0KE5UB8qwfh3fB32VLo0tqx9kA"
+  },
+  {
+   "name": "computer field",
+   "key": "computer",
+   "place": {
+    "dir": "c",
+    "computer_id": "0123456789abcdef0123456789abcdef",
+    "project_id": "",
+    "kind": "computer",
+    "id": "",
+    "field": "sec"
+   },
+   "aad": "aaw2\nc\n0123456789abcdef0123456789abcdef\n\ncomputer\n\nsec",
+   "nonce_hex": "060606060606060606060606",
+   "plaintext": "{\"v\":2,\"ts\":1765200005000}",
+   "sealed": "s2.BgYGBgYGBgYGBgYGHT6MaDSTGmKpnNe2icnknj7yNiaVL5uevfuXimzRjPQJbFPyFeQdge6u"
+  },
+  {
+   "name": "request",
+   "key": "computer",
+   "place": {
+    "dir": "p",
+    "computer_id": "0123456789abcdef0123456789abcdef",
+    "project_id": "",
+    "kind": "request",
+    "id": "",
+    "field": "fs_browse"
+   },
+   "aad": "aaw2\np\n0123456789abcdef0123456789abcdef\n\nrequest\n\nfs_browse",
+   "nonce_hex": "070707070707070707070707",
+   "plaintext": "{\"path\":\"~/code\",\"rid\":\"r1\",\"ts\":1765200006000}",
+   "sealed": "s2.BwcHBwcHBwcHBwcHXsW1PL8SULodZTuBN-wQaJHm7DXv4Hz_WEUYBh8R92OqmhRydsID-N9EpmuZ3kcmPPddS2fnDxQXu9Q44HR1"
+  },
+  {
+   "name": "response",
+   "key": "computer",
+   "place": {
+    "dir": "c",
+    "computer_id": "0123456789abcdef0123456789abcdef",
+    "project_id": "",
+    "kind": "response",
+    "id": "",
+    "field": "fs_browse"
+   },
+   "aad": "aaw2\nc\n0123456789abcdef0123456789abcdef\n\nresponse\n\nfs_browse",
+   "nonce_hex": "080808080808080808080808",
+   "plaintext": "{\"rid\":\"r1\",\"resolved_path\":\"/Users/me/code\",\"entries\":[{\"name\":\"my-app\",\"kind\":\"dir\"}],\"error\":\"\"}",
+   "sealed": "s2.CAgICAgICAgICAgI0PMy7DR17JOEQ-x43CL3rVOnzQ_KKFN8AssxiZjHFfrQ_93vbLJ3NOqJmB9b3NlguxR8vZRc9qes9Ud3KaYYdngM9sAbl_vZhVDBSYMnIWbMkLKs0-fUSmiCYhfC1lB_L00mujZ0g-HoRhidNW9_Q5rKhw"
+  },
+  {
+   "name": "guest request",
+   "key": "session",
+   "place": {
+    "dir": "p",
+    "computer_id": "0123456789abcdef0123456789abcdef",
+    "project_id": "my-app",
+    "kind": "request",
+    "id": "",
+    "field": "fs_browse"
+   },
+   "aad": "aaw2\np\n0123456789abcdef0123456789abcdef\nmy-app\nrequest\n\nfs_browse",
+   "nonce_hex": "090909090909090909090909",
+   "plaintext": "{\"rid\":\"r2\",\"ts\":1765200007000}",
+   "sealed": "s2.CQkJCQkJCQkJCQkJjueHtOfwYuaOGXTkOzmtbLG1HYeCcNLHc2FMH1Ml4YyUaYyJVH_WkQtAMQTeNQ8"
+  },
+  {
+   "name": "push",
+   "key": "session",
+   "place": {
+    "dir": "c",
+    "computer_id": "0123456789abcdef0123456789abcdef",
+    "project_id": "my-app",
+    "kind": "push",
+    "id": "e1",
+    "field": ""
+   },
+   "aad": "aaw2\nc\n0123456789abcdef0123456789abcdef\nmy-app\npush\ne1\n",
+   "nonce_hex": "0a0a0a0a0a0a0a0a0a0a0a0a",
+   "plaintext": "{\"body\":\"Allow: npm run build?\"}",
+   "sealed": "s2.CgoKCgoKCgoKCgoKmvxl6UurwzzpAvb4w7Z3V0GOQF90IX7a74qEDUGvx9KNGp88IAH49Kdtn7GBcLIS"
+  }
+ ]
+}

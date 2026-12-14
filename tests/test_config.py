@@ -81,3 +81,14 @@ def test_identity_prefers_the_saved_name_over_the_hostname_fallback_on_macos(mon
     monkeypatch.setattr(identity.sys, "platform", "linux")
     assert load_identity(fallback).computer_name == "Sergeys-MacBook-Pro"  # on Linux the hostname is the name
 
+
+
+def test_protocol_2_is_the_default_and_1_is_a_choice(tmp_path, monkeypatch):
+    from aaw_core.config import load_settings
+    monkeypatch.setenv("AAW_STATE_DIR", str(tmp_path))
+    monkeypatch.delenv("AAW_PROTOCOL")
+    assert load_settings().protocol == 2
+    (tmp_path / "config.json").write_text('{"protocol": 1}')
+    assert load_settings().protocol == 1
+    monkeypatch.setenv("AAW_PROTOCOL", "2")
+    assert load_settings().protocol == 2

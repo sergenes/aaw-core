@@ -164,7 +164,7 @@ def open_transport(settings: Settings, project_id: str, *, wait: float = 10.0) -
     transport = RelayTransport(
         relay_url=settings.relay_url, token=ident.token, computer_id=ident.computer_id,
         project_id=project_id, sessions_dir=settings.sessions_dir,
-        computer_name=ident.computer_name, enc_key=read_key(settings),
+        computer_name=ident.computer_name, enc_key=read_key(settings), level=settings.protocol,
     ).start()
     if not transport.wait_connected(wait):
         transport.stop(flush_timeout=0)
