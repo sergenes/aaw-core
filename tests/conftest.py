@@ -43,3 +43,12 @@ def _one_person_computer(monkeypatch):
     the computer's name gets the account after it only on a shared computer."""
     from aaw_core import config
     monkeypatch.setattr(config, "people_accounts", lambda: ["someone"])
+
+
+@pytest.fixture(autouse=True)
+def _never_the_real_state_dir(tmp_path_factory, monkeypatch):
+    """No test reads or writes the developer's own ~/.aaw. A test that built Settings on a
+    temporary folder still reached the real one through load_settings() (found 2026-12-14:
+    `aaw link` re-reads the settings after saving the relay, and printed this machine's real
+    pairing payload). A test that sets AAW_STATE_DIR itself overrides this one."""
+    monkeypatch.setenv("AAW_STATE_DIR", str(tmp_path_factory.mktemp("aaw-state")))

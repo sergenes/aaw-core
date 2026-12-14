@@ -153,7 +153,7 @@ def cmd_link(a, settings: Settings) -> None:
         # with --json the payload is the whole of stdout.
         settings = configure_relay(settings, url=HOSTED_RELAY_URL, quiet=True)
     elif a.relay or not settings.relay_url:
-        settings = configure_relay(settings, url=a.relay)
+        settings = configure_relay(settings, url=a.relay, quiet=a.json)
     make_private(settings.state_dir)
     ident = load_or_create_identity(settings)
     load_or_create_key(settings.session_key_file)
@@ -464,7 +464,10 @@ def render_feed(entries: list, width: int, tty: bool) -> str:
         t = e.get("type")
         if t == "message":
             role = e.get("role", "") or "?"
-            block(f"[{ts}] {role}", e.get("content", ""), role_color.get(role, ""))
+            who = ""
+            if e.get("from"):  # a guest's prompt, as the phone and the agent see it
+                who = f" (from {e['from_label']})" if e.get("from_label") else " (from a guest)"
+            block(f"[{ts}] {role}{who}", e.get("content", ""), role_color.get(role, ""))
         elif t == "question":
             body = e.get("question", "")
             if e.get("options"):
