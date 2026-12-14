@@ -478,6 +478,10 @@ def test_a_session_is_deleted_on_the_owners_sealed_word_only(world):
         == {"result": "not_found"}
     session.update_project(status="stopped", agent="claude")
     session.flush()
+    # The relay dropped the document at the frame above; the write that brings it back
+    # goes over the session's socket and the supervisor reads over its own, so wait until
+    # the relay holds it (a read that came first answered "not_found").
+    _poll_until(lambda: phone.project().get("status") == "stopped", timeout=10)
     sup.refresh_cache()
     gone = phone.request("share_remove", {"project_id": PID, "guest_id": "a" * 16})
     assert phone.response(gone["req"], "share_remove") == {"result": "ok", "epoch": 1}
