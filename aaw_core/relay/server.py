@@ -119,7 +119,7 @@ import aiosqlite
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route, WebSocketRoute
-from starlette.websockets import WebSocket, WebSocketDisconnect
+from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 
 from aaw_core.transport.base import COMMAND_TTL_DAYS, EVENT_TTL_DAYS, PROTO_VERSION, RateLimiter
 
@@ -632,6 +632,13 @@ class Relay:
             await self._error(ws, "hello timeout")
         except WebSocketDisconnect:
             pass
+        except RuntimeError:
+            # Another task's send (a fan-out to the phones) failed on this socket and
+            # Starlette marked it closed; the next read or send here raises RuntimeError
+            # (WebSocketDisconnected in newer Starlette), not WebSocketDisconnect. The
+            # client is gone either way. Any other RuntimeError is a bug and goes on.
+            if ws.application_state != WebSocketState.DISCONNECTED:
+                raise
         except (ValueError, KeyError, TypeError) as e:
             log.warning("bad frame from %s: %r", addr, e)
             await self._error(ws, "bad frame")

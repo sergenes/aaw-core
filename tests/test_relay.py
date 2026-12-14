@@ -1011,3 +1011,73 @@ def test_command_quota_refuses_oversized_and_too_many(relay, monkeypatch):
             "id": "c3", "type": "command", "ts": 1, "consumed": False, "payload": {"command": "text", "args_enc": "s"}}})
         comp.send_json({"type": "commands", "req": "c", "project_id": "p"})
         assert [c["id"] for c in comp.receive_json()["commands"]] == ["c1", "c3"]
+
+
+def test_a_socket_another_task_found_closed_ends_its_handler_quietly(tmp_path, monkeypatch):
+    """A send from another task (an event fanned out to the phones) fails on a socket whose
+    client is gone, and Starlette marks the socket closed. The socket's own handler, busy
+    with a frame at that moment, then reads again and gets a RuntimeError, which escaped
+    as "Exception in ASGI application" 23 times in a week on the hosted relay."""
+    import asyncio
+
+    from starlette.websockets import WebSocketState
+
+    from aaw_core.relay.server import Relay
+
+    escaped: list[BaseException] = []
+    original_handle, original_dispatch = Relay.handle, Relay._dispatch
+    busy, paused = threading.Event(), {}
+
+    async def handle(self, ws):
+        try:
+            await original_handle(self, ws)
+        except BaseException as e:  # what reaches uvicorn is the bug
+            escaped.append(e)
+            raise
+
+    async def dispatch(self, conn, frame):
+        if conn.role == "phone" and frame.get("type") == "project":
+            paused["gate"], paused["loop"] = asyncio.Event(), asyncio.get_running_loop()
+            busy.set()
+            await paused["gate"].wait()  # the handler is not reading while the fan-out fails
+            return
+        await original_dispatch(self, conn, frame)
+
+    monkeypatch.setattr(Relay, "handle", handle)
+    monkeypatch.setattr(Relay, "_dispatch", dispatch)
+    port = _free_port()
+    app = create_app(str(tmp_path / "relay.sqlite"))
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="critical"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    _poll_until(lambda: server.started, timeout=10)
+    url = f"ws://127.0.0.1:{port}/v1/ws"
+    rt = RelayTransport(relay_url=url, token=new_token(), computer_id="mac-1", project_id="proj",
+                        sessions_dir=tmp_path / "sessions", computer_name="box", enc_key=KEY).start()
+    try:
+        assert rt.wait_connected(10)
+        rt.init_local_log()
+        phone = _phone_connect(url, rt.register_phone_token())
+        phone.send(json.dumps({"type": "subscribe", "project_id": "proj"}))
+        rt.write_event("message", {"role": "user", "content": "first"})
+        _recv_until(phone, lambda f: f.get("type") == "event")
+        phone.send(json.dumps({"type": "project", "req": "p", "project_id": "proj"}))
+        assert busy.wait(5)
+        phone.close()
+
+        relay = app.state.relay
+        socket = next(c.ws for c in relay.live["mac-1"].values() if c.role == "phone")
+
+        def found_closed() -> bool:
+            rt.write_event("message", {"role": "user", "content": "to a phone that left"})
+            return socket.application_state == WebSocketState.DISCONNECTED
+
+        _poll_until(found_closed, timeout=10)
+        paused["loop"].call_soon_threadsafe(paused["gate"].set)
+        _poll_until(lambda: not any(c.role == "phone" for c in relay.live.get("mac-1", {}).values()), timeout=10)
+        time.sleep(0.2)
+        assert escaped == []
+    finally:
+        rt.stop(flush_timeout=0)
+        server.should_exit = True
+        thread.join(timeout=5)
