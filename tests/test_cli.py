@@ -198,6 +198,33 @@ def test_link_json_prints_only_the_payload(tmp_path, monkeypatch, capsys):
     assert len(out) == 1 and json.loads(out[0])["token"] == "tok"
 
 
+
+def test_link_json_with_a_relay_prints_the_payload_alone(tmp_path, monkeypatch, capsys):
+    """`aaw link --relay URL --json` printed "Relay saved to ..." before the payload
+    (found 2026-12-13 while pairing a test computer by script)."""
+    from aaw_core.config import Settings
+    monkeypatch.setenv("AAW_STATE_DIR", str(tmp_path))  # the folder link saves to and reads back
+    settings = Settings(state_dir=tmp_path, relay_url=None, computer_name="box", keep_awake=False)
+    monkeypatch.setattr(cli, "_transport", lambda s, p: type("T", (), {
+        "register_phone_token": lambda self: "tok", "flush": lambda self, t: True, "stop": lambda self, **k: None})())
+    a = cli.build_parser().parse_args(["link", "--relay", "ws://192.168.1.2:8790/v1/ws", "--json"])
+    cli.cmd_link(a, settings)
+    out = capsys.readouterr().out.strip().splitlines()
+    assert len(out) == 1 and json.loads(out[0])["relay_url"] == "ws://192.168.1.2:8790/v1/ws"
+
+
+def test_feed_names_the_guest_who_wrote_a_prompt():
+    """The phone and the agent see who wrote a guest's prompt; `aaw feed` did not."""
+    entries = [
+        {"type": "message", "role": "user", "ts": 0, "content": "hi", "from": "ab12", "from_label": "Gina"},
+        {"type": "message", "role": "user", "ts": 0, "content": "hey", "from": "cd34"},
+        {"type": "message", "role": "user", "ts": 0, "content": "mine"},
+    ]
+    text = cli.render_feed(entries, 60, tty=False)
+    assert "] user (from Gina)\n  hi" in text
+    assert "] user (from a guest)\n  hey" in text
+    assert "] user\n  mine" in text
+
 @pytest.mark.unix_only
 def test_root_is_refused_with_what_to_do(monkeypatch, capsys):
     monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
