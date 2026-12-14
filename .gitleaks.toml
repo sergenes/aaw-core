@@ -1,0 +1,8 @@
+# The default rules, and one exception: the published test vectors of the protocol
+# (docs/protocol.2.md) hold made-up keys that other implementations check against.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "protocol test vectors: fixed, public, made-up keys"
+paths = ['''^tests/vectors/[^/]+\.json$''']
