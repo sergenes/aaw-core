@@ -15,13 +15,13 @@ class _Uname:
 
 def test_linux_strips_local_suffix(monkeypatch):
     monkeypatch.setattr(config.sys, "platform", "linux")
-    monkeypatch.setattr(config.os, "uname", lambda: _Uname("rocky.local"))
+    monkeypatch.setattr(config.os, "uname", lambda: _Uname("rocky.local"), raising=False)
     assert config.default_computer_name() == "rocky"
 
 
 def test_linux_plain_hostname(monkeypatch):
     monkeypatch.setattr(config.sys, "platform", "linux")
-    monkeypatch.setattr(config.os, "uname", lambda: _Uname("rocky"))
+    monkeypatch.setattr(config.os, "uname", lambda: _Uname("rocky"), raising=False)
     assert config.default_computer_name() == "rocky"
 
 
@@ -37,14 +37,14 @@ def test_macos_falls_back_to_hostname(monkeypatch):
         raise OSError("no scutil")
     monkeypatch.setattr(config.sys, "platform", "darwin")
     monkeypatch.setattr(config.subprocess, "run", fail)
-    monkeypatch.setattr(config.os, "uname", lambda: _Uname("Sergeys-MacBook-Pro.local"))
+    monkeypatch.setattr(config.os, "uname", lambda: _Uname("Sergeys-MacBook-Pro.local"), raising=False)
     assert config.default_computer_name() == "Sergeys-MacBook-Pro"
 
 
 def test_configured_name_wins_and_skips_the_lookup(monkeypatch, tmp_path):
     monkeypatch.setenv("AAW_STATE_DIR", str(tmp_path))
     monkeypatch.delenv("AAW_COMPUTER_NAME", raising=False)
-    (tmp_path / "config.json").write_text(json.dumps({"computer_name": "studio"}))
+    (tmp_path / "config.json").write_text(json.dumps({"computer_name": "studio"}), encoding="utf-8")
     monkeypatch.setattr(config, "default_computer_name", lambda: (_ for _ in ()).throw(AssertionError))
     assert config.load_settings().computer_name == "studio"
     monkeypatch.setenv("AAW_COMPUTER_NAME", "desk")
@@ -57,7 +57,7 @@ def test_identity_follows_the_current_name(monkeypatch, tmp_path):
     monkeypatch.setenv("AAW_COMPUTER_NAME", "Sergey's MacBook Pro")
     settings = config.load_settings()
     settings.host_file.write_text(json.dumps(
-        {"computer_id": "c1", "token": "t1", "computer_name": "Sergeys-MacBook-Pro.local"}))
+        {"computer_id": "c1", "token": "t1", "computer_name": "Sergeys-MacBook-Pro.local"}), encoding="utf-8")
     assert load_identity(settings).computer_name == "Sergey's MacBook Pro"
 
 
@@ -68,10 +68,10 @@ def test_identity_prefers_the_saved_name_over_the_hostname_fallback_on_macos(mon
     The name saved at setup beats the hostname; a real name, or a Linux hostname, stands."""
     monkeypatch.setenv("AAW_STATE_DIR", str(tmp_path))
     monkeypatch.delenv("AAW_COMPUTER_NAME", raising=False)
-    monkeypatch.setattr(config.os, "uname", lambda: _Uname("Sergeys-MacBook-Pro.local"))
+    monkeypatch.setattr(config.os, "uname", lambda: _Uname("Sergeys-MacBook-Pro.local"), raising=False)
     settings = config.load_settings()
     host = settings.host_file
-    host.write_text(json.dumps({"computer_id": "c1", "token": "t1", "computer_name": "Sergey's MacBook Pro"}))
+    host.write_text(json.dumps({"computer_id": "c1", "token": "t1", "computer_name": "Sergey's MacBook Pro"}), encoding="utf-8")
     from aaw_core.host import identity
     monkeypatch.setattr(identity.sys, "platform", "darwin")
     fallback = dataclasses.replace(settings, computer_name="Sergeys-MacBook-Pro")  # what the fallback produced

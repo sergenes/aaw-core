@@ -6,6 +6,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from aaw_core.host import detect
 
 PERM_PANE = """\
@@ -377,7 +379,7 @@ def test_last_logged_assistant_message(tmp_path):
         json.dumps({"type": "message", "role": "assistant", "content": "first"}),
         "broken",
         json.dumps({"type": "message", "role": "assistant", "content": "last"}),
-    ]))
+    ]), encoding="utf-8")
     assert detect.last_logged_assistant_message(log) == "last"
 
 
@@ -401,14 +403,23 @@ def test_dialog_is_open():
     assert not detect.dialog_is_open("output\n────\n❯ \n", "claude")
 
 
+def _claude_folder(project) -> str:
+    """The name Claude Code gives a folder's history: the separators, "_", "." and, on
+    Windows, the drive's ":" each become "-"."""
+    name = str(project)
+    for ch in "/\\:_.$":
+        name = name.replace(ch, "-")
+    return name
+
+
 def test_has_claude_history_encodes_the_path_like_claude(tmp_path, monkeypatch):
     monkeypatch.setattr("aaw_core.host.detect.Path.home", lambda: tmp_path)
     project = tmp_path / "ai_projects" / "x.y"
-    hist = tmp_path / ".claude" / "projects" / f"-{str(project)[1:].replace('/', '-').replace('_', '-').replace('.', '-')}"
+    hist = tmp_path / ".claude" / "projects" / _claude_folder(project)
     assert not detect.has_claude_history(project)
     hist.mkdir(parents=True)
     assert not detect.has_claude_history(project)  # a folder with no transcript does not count
-    (hist / "s.jsonl").write_text("{}")
+    (hist / "s.jsonl").write_text("{}", encoding="utf-8")
     assert detect.has_claude_history(project)
 
 
@@ -451,9 +462,9 @@ def test_resumes_conversation_matches_agent_command(tmp_path, monkeypatch):
     project.mkdir()
     assert not tmux.resumes_conversation("claude", project)
     assert tmux.agent_command("claude", project) == "claude"
-    hist = tmp_path / ".claude" / "projects" / f"-{str(project)[1:].replace('/', '-').replace('_', '-').replace('.', '-')}"
+    hist = tmp_path / ".claude" / "projects" / _claude_folder(project)
     hist.mkdir(parents=True)
-    (hist / "s.jsonl").write_text("{}")
+    (hist / "s.jsonl").write_text("{}", encoding="utf-8")
     assert tmux.resumes_conversation("claude", project)
     assert tmux.agent_command("claude", project) == "claude --continue"
     for agent in ("codex", "gemini", "grok", "cursor"):
@@ -461,6 +472,7 @@ def test_resumes_conversation_matches_agent_command(tmp_path, monkeypatch):
     assert not tmux.resumes_conversation("claude", None)
 
 
+@pytest.mark.unix_only
 def test_create_session_pause_holds_in_zsh_not_just_bash(tmp_path, monkeypatch):
     """A crashing agent must leave its error on screen. `read -p` is a bash-ism that in zsh
     returns at once, so the pane would exit and the crash vanish (seen live: a broken codex
@@ -601,9 +613,9 @@ def _cursor_transcript(home, folder: str, workspace: str | None, name: str = "t1
     base = home / ".cursor" / "projects" / folder
     path = base / "agent-transcripts" / name / f"{name}.jsonl"
     path.parent.mkdir(parents=True)
-    path.write_text("{}\n")
+    path.write_text("{}\n", encoding="utf-8")
     if workspace is not None:
-        (base / ".workspace-trusted").write_text(json.dumps({"workspacePath": workspace}))
+        (base / ".workspace-trusted").write_text(json.dumps({"workspacePath": workspace}), encoding="utf-8")
     return str(path)
 
 
@@ -667,7 +679,7 @@ def test_views_that_swallow_typed_text_are_closed_first():
 
 
 def _menu_screen(name: str) -> str:
-    return (Path(__file__).parent / "fixtures" / "menus" / f"{name}.txt").read_text()
+    return (Path(__file__).parent / "fixtures" / "menus" / f"{name}.txt").read_text(encoding="utf-8")
 
 
 def test_codex_menus_become_cards():
@@ -758,7 +770,7 @@ def test_a_quoted_cancel_legend_is_not_a_running_grok_turn():
     """Review, 2026-12-06: "Ctrl+c:cancel" anywhere in the pane sent Ctrl+C, and Ctrl+C at
     an empty prompt quits Grok Build."""
     from pathlib import Path
-    rest = (Path(__file__).parent / "fixtures" / "menus" / "grok-closed.txt").read_text()
+    rest = (Path(__file__).parent / "fixtures" / "menus" / "grok-closed.txt").read_text(encoding="utf-8")
     quoted = "   The footer shows Ctrl+c:cancel while a turn runs.\n" + rest
     assert detect.interrupt_key(quoted, "grok") is None
     working = rest.rsplit("\n", 2)[0] + "\n  Ctrl+c:cancel  │  Shift+Tab:mode\n"
@@ -867,7 +879,7 @@ def test_a_trust_answer_moves_from_where_the_cursor_is_now():
 
 def _fixture(name: str) -> str:
     from pathlib import Path
-    return (Path(__file__).parent / "fixtures" / "menus" / f"{name}.txt").read_text()
+    return (Path(__file__).parent / "fixtures" / "menus" / f"{name}.txt").read_text(encoding="utf-8")
 
 
 def test_a_question_codex_asks_on_its_own_screen_is_found():

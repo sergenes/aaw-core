@@ -45,6 +45,11 @@ from aaw_core.transport.base import typed_for
 from aaw_core.transport.relay import RelayTransport
 
 UNDELIVERED_NOTICE = "Your message did not reach the session. Please send it again."
+# The same on a computer that is very busy: the text may be drawn late and go after all
+# (2026-12-09: a prompt sent again on the first notice went twice, as one).
+BUSY_UNDELIVERED_NOTICE = ("This computer is very busy, and your message may not have reached the session. "
+                           "Look at the session before you send it again.")
+LATE_NOTICE = "Your message reached the session after all: this computer was slow."
 # The agent exited or was killed and its pane is still open (tmux.agent_gone).
 AGENT_GONE_CHECK_S = 2.0
 AGENT_GONE_STREAK = 3  # checks in a row before the session is called stopped
@@ -178,6 +183,7 @@ def forward_text(transport: RelayTransport, session: str, agent: str, text: str,
     payload = {"role": "user", "content": text, "agent": agent, **(sender or {})}
     if command_id:
         payload["command_id"] = command_id
+    deliver_late(transport, session)  # an earlier prompt still in the input goes first, alone
     # The agent's prompt hook reports the same prompt and may be first: it writes this entry.
     transport.expect_typed(typed, payload)
     if tmux.send_text(typed, session, agent):
@@ -188,12 +194,37 @@ def forward_text(transport: RelayTransport, session: str, agent: str, text: str,
             turn_watch["text"], turn_watch["ts"] = typed, time.monotonic()
         return True
     transport.expect_typed(typed, None)
+    _late[session] = (typed, payload)  # tmux.late_text looks for it a while longer
     log(f"message NOT delivered after {tmux.SEND_ATTEMPTS} attempts: {text[:60]!r}", err=True)
     return False
 
 
+_late: dict[str, tuple[str, dict]] = {}  # session -> the prompt reported as not delivered
+
+
+def deliver_late(transport: RelayTransport, session: str) -> bool:
+    """A prompt reported as not delivered has shown in the agent's input after all (a
+    computer too busy to draw it in time): it is sent, and the feed says so. Left there,
+    it would go out glued to the front of the next prompt. True when one was sent."""
+    if session not in _late:
+        return False
+    typed, payload = _late[session]
+    # As in forward_text: the agent's prompt hook may report the prompt first.
+    if not tmux.late_text(session, before_enter=lambda: transport.expect_typed(typed, payload)):
+        if session not in tmux._unconfirmed:  # too long ago, it never could be read, or Enter failed
+            _late.pop(session, None)
+        return False
+    _late.pop(session, None)
+    try:
+        transport.write_event("message", payload, via="daemon", typed=typed)
+        transport.write_notification(LATE_NOTICE, level="info")
+    except Exception as e:  # noqa: BLE001
+        log(f"could not write the late prompt to the feed: {e}", err=True)
+    return True
+
+
 AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini CLI", "grok": "Grok",
-                "cursor": "Cursor", "scoot": "scoot"}
+                "cursor": "Cursor", "scoot": "scoot", "copilot": "GitHub Copilot"}
 
 
 def agent_label(agent: str) -> str:
@@ -206,7 +237,8 @@ def agent_gone_notice(agent: str) -> str:
 
 def report_undelivered(transport: RelayTransport) -> None:
     try:
-        transport.write_notification(UNDELIVERED_NOTICE, level="error")
+        transport.write_notification(BUSY_UNDELIVERED_NOTICE if tmux.computer_is_busy() else UNDELIVERED_NOTICE,
+                                     level="error")
     except Exception as e:  # noqa: BLE001
         log(f"could not post the undelivered notice: {e}", err=True)
 
@@ -249,9 +281,9 @@ REFUSAL_WINDOW_S = 25.0
 # its SessionStart hook; these agents run no such hook of ours (a new Codex hook loses
 # Codex's trust), so the daemon resets the feed when it delivers one. Commands typed in
 # the terminal itself are not seen. Captured 2026-12-06: Codex 0.162.1, Grok Build 2.0.13
-# (also `cursor-agent`), Gemini CLI 0.72.0.
+# (also `cursor-agent`), Gemini CLI 0.72.0; Copilot CLI 1.0.123 on 2026-12-09.
 RESET_COMMANDS = {"codex": ("/new", "/clear"), "grok": ("/new", "/clear"), "cursor": ("/new", "/clear"),
-                  "gemini": ("/clear",)}
+                  "gemini": ("/clear",), "copilot": ("/new", "/clear")}
 # What each agent prints when its context was compacted; no hook reports it, so the
 # daemon watches the screen after it delivers the command and posts the line.
 COMPACT_RESULTS = {
@@ -375,6 +407,53 @@ def watch_for_compact(transport: RelayTransport, agent: str, pane: str, turn_wat
         log(f"compact result posted: {line!r}")
     except Exception as e:  # noqa: BLE001
         log(f"could not post the compact result: {e}", err=True)
+
+
+COPILOT_NO_MODEL_NOTICE = ("Copilot has no model selected for this session, so it did not take your message. "
+                           "Pick a model, then send the message again.")
+
+
+COPILOT_MODELS_FAILED_NOTICE = "Copilot could not load its models, so it will not answer in this session. It says: {said}"
+COPILOT_SETTLE_S = 4.0  # a turn that does start is under way by then
+
+
+def watch_for_copilot_without_model(transport: RelayTransport, session: str, agent: str, pane: str,
+                                    turn_watch: dict) -> None:
+    """Copilot answers a prompt with "No model is selected for this session" and leaves the
+    prompt in its input, where the next message would be typed behind it. Say what
+    happened, empty the input, and open the model picker, which arrives as a card."""
+    if agent != "copilot" or not turn_watch.get("text"):
+        return
+    if time.monotonic() - turn_watch.get("ts", 0) > REFUSAL_WINDOW_S:
+        turn_watch.clear()
+        return
+    # No models at all (the account's policy, say): the picker would have nothing to offer,
+    # so say what Copilot printed and leave its screen alone.
+    said = detect.copilot_models_failed(pane)
+    if said:
+        if time.monotonic() - turn_watch.get("ts", 0) < COPILOT_SETTLE_S or not detect.detect_idle_prompt(pane, agent):
+            return
+        turn_watch.clear()
+        notice = COPILOT_MODELS_FAILED_NOTICE.format(said=said)
+        log(f"copilot could not load its models: {said}")
+        try:
+            transport.write_event("message", {"role": "assistant", "content": notice, "agent": agent})
+            transport.write_notification(notice, level="error")
+        except Exception as e:  # noqa: BLE001
+            log(f"could not post the models notice: {e}", err=True)
+        return
+    if not detect.copilot_has_no_model(pane):
+        return
+    turn_watch.clear()
+    log("copilot has no model for this session: the prompt was not taken; opening /model")
+    try:
+        transport.write_event("message", {"role": "assistant", "content": COPILOT_NO_MODEL_NOTICE, "agent": agent})
+        transport.write_notification(COPILOT_NO_MODEL_NOTICE, level="error")
+    except Exception as e:  # noqa: BLE001
+        log(f"could not post the no-model notice: {e}", err=True)
+    tmux.send_keys(session, "C-u")
+    time.sleep(0.5)
+    tmux.send_text("/model", session, agent)
 
 
 def watch_for_refusal(transport: RelayTransport, settings: Settings, agent: str, pane: str,
@@ -634,11 +713,11 @@ def check_claude_ui_version(settings: Settings, prompt: dict) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
-            stored = path.read_text().strip()
+            stored = path.read_text(encoding="utf-8").strip()
             if stored and stored != fingerprint:
                 log(f"Claude Code version/UI changed: stored {stored!r}, now {fingerprint!r}; "
                     "permission prompt detection may need re-calibration")
-        path.write_text(fingerprint)
+        path.write_text(fingerprint, encoding="utf-8")
     except OSError:
         pass
 
@@ -664,7 +743,7 @@ def claude_session_status(pid: int) -> dict | None:
     """Claude Code's own live session-state file (an undocumented internal): a diagnostic
     cross-check only, never the source of truth."""
     try:
-        return json.loads((Path.home() / ".claude" / "sessions" / f"{pid}.json").read_text())
+        return json.loads((Path.home() / ".claude" / "sessions" / f"{pid}.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
 
@@ -828,6 +907,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
         turn_watch["slash_since"] = time.monotonic()
     while running:
         now = time.time()
+        deliver_late(transport, session)
 
         if now - last_heartbeat >= HEARTBEAT_S:
             if not settings.enabled_flag.exists():
@@ -923,6 +1003,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                 # With room when a small terminal folds a dialog (tmux.dialog_pane).
                 pane = tmux.dialog_pane(session)
                 watch_for_refusal(transport, settings, agent, pane, turn_watch)
+                watch_for_copilot_without_model(transport, session, agent, pane, turn_watch)
                 watch_for_compact(transport, agent, pane, turn_watch)
                 if agent == "scoot":
                     scoot_model_seen = watch_scoot(transport, pane, turn_watch, scoot_model_seen)
@@ -1380,7 +1461,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--project-dir", metavar="PATH", required=True, help="the project folder the agent runs in")
     p.add_argument("--project-id", metavar="ID", default=None,
                    help="session identity (feed id, tmux name minus 'aaw-'); defaults to the folder basename")
-    p.add_argument("--agent", metavar="NAME", default="claude", help="claude, codex, gemini, grok, cursor, or scoot")
+    p.add_argument("--agent", metavar="NAME", default="claude", help="claude, codex, gemini, grok, cursor, scoot, or copilot")
     p.add_argument("--app", action="store_true",
                    help="an app session: run the agent as a child process, with no terminal (appdaemon.py)")
     p.add_argument("--new-agent", action="store_true",

@@ -49,7 +49,7 @@ def _sample_macos() -> str:
 
 def _sample_linux() -> str:
     try:
-        with open("/proc/pressure/memory") as f:
+        with open("/proc/pressure/memory", encoding="utf-8") as f:
             text = f.read()
     except OSError:
         return UNKNOWN

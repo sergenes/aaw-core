@@ -1,4 +1,33 @@
+import os
+
 import pytest
+
+WINDOWS = os.name == "nt"
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "unix_only: about macOS and Linux alone (launchd, systemd, tmux, a POSIX shell)")
+
+
+def pytest_collection_modifyitems(items):
+    """On Windows a test marked unix_only is skipped: what it checks does not exist there."""
+    if not WINDOWS:
+        return
+    skip = pytest.mark.skip(reason="about macOS and Linux alone")
+    for item in items:
+        if item.get_closest_marker("unix_only"):
+            item.add_marker(skip)
+
+
+@pytest.fixture
+def assert_mode():
+    """Check a path's permission bits. Windows keeps none (a file there reads as 0666
+    whatever was asked), and a user's own folders are private to them, so there the
+    check passes."""
+    def check(path, want: int) -> None:
+        if not WINDOWS:
+            assert oct(os.stat(path).st_mode & 0o777) == oct(want)
+    return check
 
 
 @pytest.fixture(autouse=True)

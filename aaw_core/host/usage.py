@@ -44,7 +44,7 @@ def fetch_usage_claude(transport, project_dir: Path) -> bool:
     today_msgs = week_msgs = 0
     if history_path.exists():
         try:
-            for raw in history_path.read_text(errors="replace").splitlines():
+            for raw in history_path.read_text(errors="replace", encoding="utf-8").splitlines():
                 raw = raw.strip()
                 if not raw:
                     continue
@@ -67,7 +67,7 @@ def fetch_usage_claude(transport, project_dir: Path) -> bool:
     first_session_date = stats_as_of = ""
     if stats_path.exists():
         try:
-            cache = json.loads(stats_path.read_text())
+            cache = json.loads(stats_path.read_text(encoding="utf-8"))
             model_usage = cache.get("modelUsage", {})
             total_messages = cache.get("totalMessages", 0)
             total_sessions = cache.get("totalSessions", 0)
@@ -170,7 +170,7 @@ def fetch_usage_grok(transport, project_dir: Path) -> bool:
     models: dict[str, int] = {}
     for summary in root.glob("*/*/summary.json"):
         try:
-            d = json.loads(summary.read_text())
+            d = json.loads(summary.read_text(encoding="utf-8"))
             created = datetime.fromisoformat(d.get("created_at", ""))
         except (OSError, ValueError):
             continue
@@ -273,7 +273,7 @@ def fetch_usage_scoot(transport, project_dir: Path) -> bool:
     week_tokens: dict[str, int] = {}
     for path in files:
         try:
-            d = json.loads(path.read_text())
+            d = json.loads(path.read_text(encoding="utf-8"))
             when = datetime.fromtimestamp(float(d.get("updated") or d.get("created")), UTC)
         except (OSError, ValueError, TypeError):
             continue
@@ -347,7 +347,7 @@ def fetch_usage_gemini(transport, project_dir: Path) -> bool:
     proj_name = project_dir.name
     if proj_file.exists():
         try:
-            proj_name = json.loads(proj_file.read_text()).get("projects", {}).get(str(project_dir), proj_name)
+            proj_name = json.loads(proj_file.read_text(encoding="utf-8")).get("projects", {}).get(str(project_dir), proj_name)
         except (OSError, ValueError):
             pass
     now_utc = datetime.now(UTC)
@@ -356,10 +356,10 @@ def fetch_usage_gemini(transport, project_dir: Path) -> bool:
     def parse_session(path: Path) -> tuple[int, datetime | None]:
         try:
             if path.suffix == ".json":
-                d = json.loads(path.read_text())
+                d = json.loads(path.read_text(encoding="utf-8"))
                 msgs, st = d.get("userMessageCount", 0) or 0, d.get("startTime") or d.get("lastUpdated")
             else:
-                rows = [ln for ln in path.read_text().splitlines() if ln.strip()]
+                rows = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
                 if not rows:
                     return 0, None
                 header = json.loads(rows[0])

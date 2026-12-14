@@ -56,15 +56,15 @@ def test_render_feed_wraps_and_labels(monkeypatch):
     assert "\033[36m" in colored
 
 
-def test_qr_payload_creates_identity_and_key(tmp_path):
+def test_qr_payload_creates_identity_and_key(tmp_path, assert_mode):
     settings = Settings(state_dir=tmp_path, relay_url="wss://relay.example/v1/ws", computer_name="box",
                         keep_awake=False)
     payload = json.loads(cli.qr_payload(settings, "phone-token"))
     ident = load_identity(settings)
     assert payload == {"v": 1, "computer_id": ident.computer_id, "name": "box",
-                       "relay_url": "wss://relay.example/v1/ws", "key": settings.session_key_file.read_text().strip(),
+                       "relay_url": "wss://relay.example/v1/ws", "key": settings.session_key_file.read_text(encoding="utf-8").strip(),
                        "token": "phone-token"}
-    assert oct(settings.session_key_file.stat().st_mode & 0o777) == "0o600"
+    assert_mode(settings.session_key_file, 0o600)
 
 
 def test_deep_link_round_trips_the_qr_payload(tmp_path):
@@ -90,7 +90,7 @@ def test_configure_relay_offers_the_hosted_relay_and_saves_the_choice(tmp_path, 
     answers = iter([""])  # Enter = the hosted relay
     settings = cli.configure_relay(settings, ask=lambda prompt: next(answers))
     assert settings.relay_url == cli.HOSTED_RELAY_URL
-    assert json.loads((tmp_path / "config.json").read_text()) == {"relay_url": cli.HOSTED_RELAY_URL}
+    assert json.loads((tmp_path / "config.json").read_text(encoding="utf-8")) == {"relay_url": cli.HOSTED_RELAY_URL}
 
     answers = iter(["2", "wss://relay.example/v1/ws"])
     settings = cli.configure_relay(settings, ask=lambda prompt: next(answers))
@@ -135,7 +135,7 @@ def test_status_json_reads_the_mirror_and_host_state(tmp_path, monkeypatch, caps
     from aaw_core.host import sessions, state
     settings = Settings(state_dir=tmp_path, relay_url="wss://r/v1/ws", computer_name="box", keep_awake=False)
     state.merge_project(state.mirror_dir(tmp_path), "proj", {"status": "running", "agent": "claude"})
-    tmp_path.joinpath("mobile_mode").write_text("manual")
+    tmp_path.joinpath("mobile_mode").write_text("manual", encoding="utf-8")
     monkeypatch.setattr(sessions, "list_sessions", lambda: [sessions.Session(id="aaw-proj", project="proj", path="/p", attached=False)])
     monkeypatch.setattr(sessions, "session_agent", lambda p: "claude")
     monkeypatch.setattr(sessions, "daemon_pid", lambda s, p: 4242)
@@ -198,6 +198,7 @@ def test_link_json_prints_only_the_payload(tmp_path, monkeypatch, capsys):
     assert len(out) == 1 and json.loads(out[0])["token"] == "tok"
 
 
+@pytest.mark.unix_only
 def test_root_is_refused_with_what_to_do(monkeypatch, capsys):
     monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
     ran = []
@@ -218,6 +219,7 @@ def test_root_is_refused_with_what_to_do(monkeypatch, capsys):
     assert not cli._refused_as_root(["start", "proj"])
 
 
+@pytest.mark.unix_only
 def test_without_tmux_the_cli_says_so_instead_of_a_traceback(tmp_path, monkeypatch, capsys):
     """Seen 2026-11-14 in a pip-only install in a clean container: `aaw status` ended in
     FileNotFoundError: 'tmux'. The installer checks for tmux; the CLI did not."""
@@ -239,6 +241,7 @@ def test_a_missing_file_that_is_not_tmux_is_not_swallowed(tmp_path, monkeypatch)
         cli.main(["status"])
 
 
+@pytest.mark.unix_only
 @pytest.mark.parametrize("shell", ["bash", "zsh"])
 def test_a_wrapper_without_its_helper_reaches_the_real_binary(shell, tmp_path):
     """Claude Code's Bash tool copies the shell's functions into its own shell and leaves
@@ -253,7 +256,7 @@ def test_a_wrapper_without_its_helper_reaches_the_real_binary(shell, tmp_path):
     bindir = tmp_path / "bin"
     bindir.mkdir()
     for name in ("claude", "codex", "gemini", "grok", "cursor-agent", "scoot", "agent"):
-        (bindir / name).write_text(f'#!/bin/sh\necho "real {name} $*"\n')
+        (bindir / name).write_text(f'#!/bin/sh\necho "real {name} $*"\n', encoding="utf-8")
         (bindir / name).chmod(0o755)
     run = (f'. "{script}"; unset -f _aaw_run _aaw_interactive; PATH="{bindir}:$PATH"; '
            'claude a; codex b; gemini c; grok d; cursor-agent e; scoot f; agent; agent g')
@@ -263,6 +266,7 @@ def test_a_wrapper_without_its_helper_reaches_the_real_binary(shell, tmp_path):
     assert "_aaw_run" not in r.stderr
 
 
+@pytest.mark.unix_only
 @pytest.mark.parametrize("shell", ["bash", "zsh"])
 def test_agent_is_bridged_as_the_program_it_really_is(shell, tmp_path):
     """2026-12-06: a session started as `agent` was not bridged. Grok Build owns `agent`
@@ -278,7 +282,7 @@ def test_agent_is_bridged_as_the_program_it_really_is(shell, tmp_path):
         root = tmp_path / target_name.replace("/", "_")
         real = root / target_name
         real.parent.mkdir(parents=True)
-        real.write_text('#!/bin/sh\necho "real $*"\n')
+        real.write_text('#!/bin/sh\necho "real $*"\n', encoding="utf-8")
         real.chmod(0o755)
         bindir = root / "bin"
         bindir.mkdir()
@@ -365,6 +369,10 @@ class _RecordingTransport:
 
     def write_command(self, text, **kw):
         self.commands.append((text, kw))
+        return f"c{len(self.commands)}"
+
+    def confirm_command(self, command_id):
+        assert command_id == f"c{len(self.commands)}"
 
     def update_project(self, **fields):
         self.fields.append(fields)
@@ -416,6 +424,7 @@ def test_auto_approve_reads_and_sets_the_session_field(tmp_path, monkeypatch, ca
     assert capsys.readouterr().out.strip().endswith("off")
 
 
+@pytest.mark.unix_only
 @pytest.mark.parametrize("shell", ["bash", "zsh"])
 def test_a_call_with_arguments_reaches_the_agent_with_them(shell, tmp_path):
     """Review, 2026-12-06: `claude --model opus` was bridged, and `aaw start` dropped the
@@ -429,11 +438,11 @@ def test_a_call_with_arguments_reaches_the_agent_with_them(shell, tmp_path):
     bindir, state = tmp_path / "bin", tmp_path / "state"
     bindir.mkdir()
     state.mkdir()
-    (state / "enabled").write_text("")
-    (bindir / "claude").write_text('#!/bin/sh\necho "real claude $*"\n')
+    (state / "enabled").write_text("", encoding="utf-8")
+    (bindir / "claude").write_text('#!/bin/sh\necho "real claude $*"\n', encoding="utf-8")
     calls = tmp_path / "aaw-calls"
-    (bindir / "aaw").write_text(f'#!/bin/sh\necho "aaw $*" >> "{calls}"\n')
-    (bindir / "tmux").write_text("#!/bin/sh\nexit 1\n")
+    (bindir / "aaw").write_text(f'#!/bin/sh\necho "aaw $*" >> "{calls}"\n', encoding="utf-8")
+    (bindir / "tmux").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
     for f in bindir.iterdir():
         f.chmod(0o755)
 
@@ -445,4 +454,4 @@ def test_a_call_with_arguments_reaches_the_agent_with_them(shell, tmp_path):
     r = run("--model opus")
     assert r.stdout.strip() == "real claude --model opus" and not calls.exists()
     run("")
-    assert "aaw start" in calls.read_text()  # a bare call is still bridged
+    assert "aaw start" in calls.read_text(encoding="utf-8")  # a bare call is still bridged

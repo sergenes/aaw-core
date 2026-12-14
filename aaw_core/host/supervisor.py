@@ -27,7 +27,7 @@ from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
 
-from aaw_core import encryption
+from aaw_core import compat, encryption
 from aaw_core.config import Settings, load_settings, make_private
 from aaw_core.hooks.common import NO_KEY_MESSAGE, desktop_banner, read_key, set_mobile_mode
 from aaw_core.host import fs, hooks_installer, mempressure, sessions
@@ -60,7 +60,10 @@ MEMORY_PRESSURE_NOTICE = ("{name} is critically low on memory: agent sessions ma
 
 
 def platform_name() -> str:
-    return "macos" if sys.platform == "darwin" else "linux"
+    """What the phones read to pick the computer's icon and its hints: macos, windows or linux."""
+    if sys.platform == "darwin":
+        return "macos"
+    return "windows" if compat.WINDOWS else "linux"
 
 
 class Supervisor:
@@ -91,7 +94,7 @@ class Supervisor:
         print(line, flush=True)
         try:
             self.settings.logs_dir.mkdir(parents=True, exist_ok=True)
-            with self.settings.supervisor_log_file.open("a") as f:
+            with self.settings.supervisor_log_file.open("a", encoding="utf-8") as f:
                 f.write(line + "\n")
         except OSError:
             pass
@@ -218,7 +221,9 @@ class Supervisor:
             return
         self.log(f"start: restarting {len(live)} daemon(s) for live session(s)")
         for s in live:
-            sessions.start_daemon(self.settings, Path(s.path), s.project, self.agent_for(s.project))
+            for line in sessions.refresh_daemon(self.settings, Path(s.path), s.project, self.agent_for(s.project)):
+                if "is working" in line:
+                    self.log(f"start: {line}")
 
     def restart_orphans(self) -> None:
         for s in sessions.list_sessions():
@@ -717,7 +722,7 @@ class Supervisor:
 
         make_private(self.settings.state_dir)
         hooks_installer.extend_path()  # a service's PATH lacks ~/.local/bin and friends
-        self.settings.enabled_flag.write_text(str(int(time.time())))
+        self.settings.enabled_flag.write_text(str(int(time.time())), encoding="utf-8")
         self.log(f"supervisor starting (state dir {self.settings.state_dir})")
         try:
             hooks_installer.install_all(self.log)
@@ -742,7 +747,7 @@ class Supervisor:
             time.sleep(1)
             now = time.time()
             if now - last_hb >= HEARTBEAT_EVERY:
-                self.settings.enabled_flag.write_text(str(int(now)))
+                self.settings.enabled_flag.write_text(str(int(now)), encoding="utf-8")
                 self.heartbeat()
                 last_hb = now
             if now - last_wd >= WATCHDOG_EVERY:

@@ -110,7 +110,7 @@ def test_local_log_lifecycle(tmp_path):
     assert len(log.read()) == 2
     log.init()  # a fresh session truncates
     assert log.read() == []
-    log.path.write_text("not json\n" + json.dumps({"id": "3", "type": "message", "ts": 3}) + "\n")
+    log.path.write_text("not json\n" + json.dumps({"id": "3", "type": "message", "ts": 3}) + "\n", encoding="utf-8")
     assert [e["id"] for e in log.read()] == ["3"]  # bad lines are skipped
     log.delete()
     assert not log.exists()

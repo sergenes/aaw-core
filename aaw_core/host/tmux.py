@@ -16,6 +16,7 @@ import sys
 import time
 from pathlib import Path
 
+from aaw_core import compat
 from aaw_core.host.detect import (
     SESSION_ENDED_SENTINEL,
     blocking_view_key,
@@ -27,7 +28,19 @@ from aaw_core.host.detect import (
     strip_ansi,
 )
 
-_TMUX_BIN = shutil.which("tmux") or "tmux"
+
+def _aaw_term_bin() -> str:
+    """Windows has no tmux. aaw-term (host/winterm) takes the same arguments and answers the
+    same way. The copy next to this Python first: another Python's on PATH may be older."""
+    here = Path(sys.executable).parent
+    for path in (here / "aaw-term.exe", here / "Scripts" / "aaw-term.exe", shutil.which("aaw-term")):
+        if path and Path(path).is_file():
+            return str(path)
+    return "aaw-term"
+
+
+_TMUX_BIN = _aaw_term_bin() if compat.WINDOWS else (shutil.which("tmux") or "tmux")
+TERMINAL = "aaw-term" if compat.WINDOWS else "tmux"  # the command a person runs to attach
 SEND_ATTEMPTS = 5
 
 
@@ -45,6 +58,9 @@ def tmux_run(args: list, **kwargs) -> subprocess.CompletedProcess:
     for i, a in enumerate(args[:-1]):
         if a == "-t" and not str(args[i + 1]).startswith("="):
             args[i + 1] = "=" + str(args[i + 1]) + ":"
+    if compat.WINDOWS and kwargs.get("text"):  # aaw-term prints UTF-8; the default is the code page
+        kwargs.setdefault("encoding", "utf-8")
+        kwargs.setdefault("errors", "replace")
     return subprocess.run([_TMUX_BIN, *args], check=kwargs.pop("check", False), **kwargs)
 
 
@@ -74,7 +90,15 @@ def session_confirmed_gone(session: str) -> bool:
 
 def _pane_has_child(session: str) -> bool | None:
     """Whether the pane's shell has a child process, or None when that cannot be told.
-    `ps`, not `pgrep -P`: on macOS pgrep leaves out its own ancestors."""
+    `ps`, not `pgrep -P`: on macOS pgrep leaves out its own ancestors.
+    Windows has no `ps`, and aaw-term's host knows whether its agent still runs."""
+    if compat.WINDOWS:
+        try:
+            r = tmux_run(["display-message", "-p", "-t", session, "#{aaw_agent_running}"],
+                         capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return {"1": True, "0": False}.get(r.stdout.strip()) if r.returncode == 0 else None
     try:
         pane_pid = tmux_run(["list-panes", "-t", session, "-F", "#{pane_pid}"],
                             capture_output=True, text=True, timeout=5).stdout.split()
@@ -201,6 +225,58 @@ def _paste(text: str, session: str) -> tuple[bool, str]:
 
 
 TMUX_BACK_S = 30.0  # how long to wait for a tmux server that stopped answering
+# How long typed text may take to show in the agent's input. An agent draws it at once; on
+# a computer that is very busy it can take seconds (2026-12-09: over 1.8 s, the old wait,
+# with a load average over 150).
+LANDING_WAIT_S = 20.0
+# Text that never showed in that time is looked for a while longer (late_text): it may
+# still be drawn, and text left in the input is sent along with the next prompt.
+LATE_TEXT_S = 180.0
+SLOW_LANDING_S = 3.0  # typed text that took this long to show: the computer is busy
+BUSY_FOR_S = 120.0
+_unconfirmed: dict[str, tuple[str, float, str]] = {}  # session -> (probe, when it was typed, its end)
+_slow_at = 0.0  # the last time this computer was seen to be slow
+
+
+def computer_is_busy() -> bool:
+    """True when the computer was slow a moment ago (typed text drawn late, or tmux not
+    answering in time), or its load is far over what its processors can do."""
+    if time.monotonic() - _slow_at < BUSY_FOR_S and _slow_at:
+        return True
+    try:
+        return os.getloadavg()[0] > 4 * (os.cpu_count() or 1)
+    except (AttributeError, OSError):  # Windows has no load average
+        return False
+
+
+def _saw_slow() -> None:
+    global _slow_at
+    _slow_at = time.monotonic()
+
+
+def late_text(session: str, before_enter=None) -> bool:
+    """Text that send_text gave up on has shown in the agent's input after all: press
+    Enter, once. True when it did. Only text that can be read in the input counts (its
+    start, in the bottom rows): an input that merely holds something may be the user's.
+    ``before_enter`` runs when the text is found, before the key."""
+    probe, since, end = _unconfirmed.get(session, ("", 0.0, ""))
+    if not probe:
+        return False
+    if time.monotonic() - since > LATE_TEXT_S:
+        _unconfirmed.pop(session, None)
+        return False
+    if not _probe_in_input(session, probe, end):
+        return False
+    _unconfirmed.pop(session, None)
+    if before_enter:
+        before_enter()
+    try:
+        ok = tmux_run(["send-keys", "-t", session, "Enter"], capture_output=True, timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    print(f"[daemon] the text showed in the agent's input {int(time.monotonic() - since)} s late; "
+          + ("sent it" if ok else "Enter failed"), flush=True)
+    return ok
 
 
 def _timed_out(err: str) -> bool:
@@ -238,14 +314,38 @@ def _text_landed(before: tuple[int, bool | None], after: tuple[int, bool | None]
     return after[0] > before[0] or (before[1] is True and after[1] is False)
 
 
-def _probe_in_input(session: str, probe: str) -> bool:
-    """The text shows in the bottom rows of the pane, where every agent draws its input.
-    The count in _text_landed misses it when the pane is full and the typed text pushed an
-    older copy of the same words off the top."""
+INPUT_ROWS = 10  # the bottom rows of a pane, where every agent draws its input
+END_CHARS = 40   # how much of a text's end is looked for, without its spaces
+
+
+def _end_of(text: str) -> str:
+    """The end of a long text without its white space, to find it across the rows it wraps
+    over. A text too short to fill a terminal has none: its start is in view."""
+    squeezed = "".join(text.split())
+    return squeezed[-END_CHARS:] if len(squeezed) >= 3 * END_CHARS else ""
+
+
+def _end_shows(pane_now: str, end: str) -> bool:
+    """The end of a text is in the bottom rows. A long prompt in a small terminal (a
+    tiled window of 80 by 8) fills it: the agent keeps the end of its input in view, and
+    the start, with the "❯" in front, scrolls away (seen 2026-12-09: a prompt of 600
+    characters sat in Claude Code's input, reported as not delivered)."""
+    if not end:
+        return False
+    rows = [ln for ln in pane_now.splitlines() if ln.strip()]
+    return end in "".join("".join(rows[-INPUT_ROWS:]).split())
+
+
+def _probe_in_input(session: str, probe: str, end: str = "") -> bool:
+    """The text shows in the bottom rows of the pane, where every agent draws its input:
+    its start, or the end of a long one whose start is out of view. The count in
+    _text_landed misses the start when the pane is full and the typed text pushed an older
+    copy of the same words off the top."""
     if not probe:
         return False
-    rows = [ln for ln in visible_pane(session).splitlines() if ln.strip()]
-    return any(probe in ln for ln in rows[-10:])
+    pane_now = visible_pane(session)
+    rows = [ln for ln in pane_now.splitlines() if ln.strip()]
+    return any(probe in ln for ln in rows[-INPUT_ROWS:]) or _end_shows(pane_now, end)
 
 
 def _landing_is_checkable(agent: str, probe: str, use_paste: bool, before: tuple[int, bool | None]) -> bool:
@@ -296,6 +396,10 @@ def send_text(text: str, session: str, agent: str = "claude") -> bool:
     # The start of the text as the pane would show it; too short to tell apart is no probe.
     probe = next((ln.strip()[:40] for ln in text.split("\n") if ln.strip()), "")
     probe = probe if len(probe) >= 4 else ""
+    # The end of a long text, unless the pane shows those words already (the same prompt
+    # sent twice): then only the start can say that this one arrived.
+    end = _end_of(text) if probe else ""
+    end = "" if _end_shows(visible_pane(session), end) else end
     before = _input_state(session, agent, probe)
     typed = False
     for attempt in range(1, SEND_ATTEMPTS + 1):
@@ -303,6 +407,7 @@ def send_text(text: str, session: str, agent: str = "claude") -> bool:
         if not ok and _timed_out(err):
             print(f"[daemon] tmux send timed out ({attempt}/{SEND_ATTEMPTS}): {err[:160]}; "
                   "waiting for tmux before typing again", file=sys.stderr, flush=True)
+            _saw_slow()
             if not _wait_for_tmux():
                 continue
             time.sleep(0.5)  # the agent draws what it was handed
@@ -321,16 +426,26 @@ def send_text(text: str, session: str, agent: str = "claude") -> bool:
     time.sleep(min(2.0, 0.2 + len(text) / 1000.0))  # let the TUI absorb the text before Enter
     if _landing_is_checkable(agent, probe, use_paste, before):
         landed = False
-        for _ in range(6):
-            if _text_landed(before, _input_state(session, agent, probe)) or _probe_in_input(session, probe):
+        typed_at = time.monotonic()
+        while time.monotonic() - typed_at < LANDING_WAIT_S:
+            if _text_landed(before, _input_state(session, agent, probe)) or _probe_in_input(session, probe, end):
                 landed = True
                 break
             time.sleep(0.3)
+        took = time.monotonic() - typed_at
+        if landed and took >= SLOW_LANDING_S:  # text that never shows says nothing about speed
+            _saw_slow()
         if not landed:
             # The keys went somewhere that is not the input (a view, a menu, a pager): Enter
-            # there could pick something, and the prompt is not in the agent. Say so.
-            print("[daemon] the text never showed in the agent's input; not pressing Enter", file=sys.stderr, flush=True)
+            # there could pick something, and the prompt is not in the agent. Say so. Or the
+            # computer is too busy to draw it: late_text sends it when it shows.
+            print(f"[daemon] the text never showed in the agent's input in {int(took)} s; not pressing Enter",
+                  file=sys.stderr, flush=True)
+            if probe:
+                _unconfirmed[session] = (probe, typed_at, end)
             return False
+        if took >= SLOW_LANDING_S:
+            print(f"[daemon] the text took {took:.1f} s to show in the agent's input", flush=True)
     for attempt in range(1, SEND_ATTEMPTS + 1):
         unsent = visible_pane(session)
         ok, err = run(["send-keys", "-t", session, "Enter"])
@@ -367,7 +482,7 @@ def resumes_conversation(agent: str, project_dir) -> bool:
         return False
     if agent == "scoot":
         return has_scoot_history(Path(project_dir))
-    if agent in ("gemini", "grok", "cursor", "codex"):
+    if agent in ("gemini", "grok", "cursor", "codex", "copilot"):
         return False
     return has_claude_history(project_dir)
 
@@ -382,6 +497,8 @@ def agent_command(agent: str, project_dir) -> str:
         return "cursor-agent --trust"  # never bare "agent": Grok installs a binary by that name
     if agent == "codex":
         return "codex"
+    if agent == "copilot":
+        return "copilot"
     resume = " --continue" if resumes_conversation(agent, project_dir) else ""
     if agent == "scoot":
         return f"scoot --approval auto-read --scope anywhere{resume}"
@@ -408,6 +525,11 @@ def create_session(session: str, project_dir, agent: str, project_id: str,
     # bare carriage return that never ends the `read` (seen 2026-11-28).
     full_cmd = (f"{cmd}; stty sane 2>/dev/null; echo '{SESSION_ENDED_SENTINEL}'; "
                 f"printf 'Press Enter to close '; read -r _aaw_done")
+    if compat.WINDOWS:
+        # aaw-term's host writes the ended line and waits for Enter itself. It starts the
+        # program with no shell, so the shell builtin in front of Gemini's command would
+        # be taken for the program's name.
+        full_cmd = cmd.removeprefix("command ")
     env = {"AAW_PROJECT": project_id, "AAW_AGENT": agent, "PATH": os.environ.get("PATH", "")}
     env.update(extra_env or {})
     # A detached session is 80x24 unless told otherwise, and nobody attaches a terminal
@@ -452,5 +574,6 @@ def restart_agent(session: str, project_dir, agent: str, project_id: str) -> boo
         except (OSError, subprocess.SubprocessError):
             pass
     else:
-        print(f"[daemon] /restart: attach with: tmux attach -t {sh_quote('=' + session)}", flush=True)
+        target = f"={session}" if compat.WINDOWS else sh_quote("=" + session)
+        print(f"[daemon] /restart: attach with: {TERMINAL} attach -t {target}", flush=True)
     return True

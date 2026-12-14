@@ -40,7 +40,7 @@ def _send_all(dest, data: bytes, suffix: str, order=None, upload_id: str = UPLOA
 # ── fs: staging, assembly, and the rules ───────────────────────────────────────
 
 
-def test_a_file_in_parts_is_joined_in_order(tmp_path):
+def test_a_file_in_parts_is_joined_in_order(tmp_path, assert_mode):
     dest = str(tmp_path / "attach")
     data = os.urandom(fs.RAW_CHUNK * 3 + 1234)  # four parts, the last one short
     replies = _send_all(dest, data, "pdf", order=[2, 0, 3, 1])  # arrival order does not matter
@@ -51,7 +51,7 @@ def test_a_file_in_parts_is_joined_in_order(tmp_path):
     assert path.endswith(".pdf") and replies[-1]["size"] == len(data)
     with open(path, "rb") as f:
         assert f.read() == data
-    assert oct(os.stat(path).st_mode & 0o777) == "0o600"
+    assert_mode(path, 0o600)
     assert not os.listdir(os.path.join(dest, fs.ATTACH_PARTS_DIR))  # staging cleaned up
 
 
@@ -144,7 +144,7 @@ KEY = generate_key_b64()
 def sup(tmp_path):
     settings = Settings(state_dir=tmp_path / "state", relay_url="ws://x", computer_name="box", keep_awake=False)
     settings.state_dir.mkdir()
-    settings.session_key_file.write_text(KEY)
+    settings.session_key_file.write_text(KEY, encoding="utf-8")
     return Supervisor(settings)
 
 
@@ -200,7 +200,7 @@ def test_a_three_megabyte_pdf_reaches_the_computer_through_the_relay(tmp_path, c
     monkeypatch.setenv("AAW_RELAY_URL", capped_relay)
     settings = Settings(state_dir=tmp_path / "state", relay_url=capped_relay, computer_name="box", keep_awake=False)
     settings.state_dir.mkdir()
-    settings.session_key_file.write_text(KEY)
+    settings.session_key_file.write_text(KEY, encoding="utf-8")
     ident = load_or_create_identity(settings)
     transport = RelayTransport(relay_url=capped_relay, token=ident.token, computer_id=ident.computer_id,
                                project_id="_supervisor", sessions_dir=settings.sessions_dir, enc_key=KEY,

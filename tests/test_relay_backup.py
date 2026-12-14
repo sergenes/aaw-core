@@ -3,7 +3,7 @@ import sqlite3
 from aaw_core.relay.backup import backup
 
 
-def test_backup_is_a_consistent_copy_and_prunes_to_keep(tmp_path):
+def test_backup_is_a_consistent_copy_and_prunes_to_keep(tmp_path, assert_mode):
     db = tmp_path / "relay.sqlite"
     conn = sqlite3.connect(db)
     conn.execute("PRAGMA journal_mode=WAL")
@@ -22,4 +22,4 @@ def test_backup_is_a_consistent_copy_and_prunes_to_keep(tmp_path):
     assert sorted(p.name for p in out.iterdir()) == [second.name, third.name]
     copy = sqlite3.connect(third)
     assert [r[0] for r in copy.execute("SELECT token FROM devices ORDER BY token")] == ["t1", "t2"]
-    assert oct(third.stat().st_mode & 0o777) == "0o600"
+    assert_mode(third, 0o600)

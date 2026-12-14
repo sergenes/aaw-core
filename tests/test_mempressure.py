@@ -27,7 +27,7 @@ def test_linux_psi_thresholds(tmp_path, monkeypatch):
     def psi(avg10):
         p = tmp_path / "pressure_memory"
         p.write_text(f"some avg10={avg10} avg60=0.0 avg300=0.0 total=1\n"
-                     f"full avg10=0.0 avg60=0.0 avg300=0.0 total=0\n")
+                     f"full avg10=0.0 avg60=0.0 avg300=0.0 total=0\n", encoding="utf-8")
         import builtins
         real_open = builtins.open
         monkeypatch.setattr(mempressure, "open", lambda *a, **k: real_open(p), raising=False)

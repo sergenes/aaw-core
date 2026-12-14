@@ -10,7 +10,7 @@
   aaw scheduled ID [...]            list, edit or delete scheduled prompts
   aaw mobile-mode on|off|status     route permission prompts to the phone
   aaw supervisor                    run the always-on part in the foreground
-  aaw service install               ... or as a login service (systemd --user / launchd)
+  aaw service install               ... or as a login service (systemd --user / launchd / Task Scheduler)
   aaw quit | uninstall              turn the host off / remove it from this machine
 """
 
@@ -29,14 +29,15 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from aaw_core import __version__
+from aaw_core import __version__, compat
 from aaw_core.config import HOSTED_RELAY_URL, Settings, load_settings, make_private, save_config
 from aaw_core.encryption import load_or_create_key
 from aaw_core.hooks.common import NO_KEY_MESSAGE, read_key
-from aaw_core.host import hooks_installer, service, sessions, state
+from aaw_core.hooks.on_subagent import subagents_file
+from aaw_core.host import appsessions, hooks_installer, service, sessions, state
 from aaw_core.host.identity import load_identity, load_or_create_identity
 from aaw_core.host.session_id import resolve
-from aaw_core.transport.relay import RelayTransport
+from aaw_core.transport.relay import NotDelivered, RelayTransport
 
 SCRIPTS_DIR = Path(__file__).resolve().parent / "scripts"
 QR_VERSION = 1
@@ -232,6 +233,8 @@ def _attach(project: str, a) -> None:
     if a.no_attach or not sys.stdout.isatty():
         print(f"Attach with: {cmd}")
         return
+    if compat.WINDOWS:  # exec on Windows starts the program and returns at once
+        sys.exit(subprocess.call(cmd.split()))
     os.execvp("tmux", cmd.split())
 
 
@@ -301,6 +304,37 @@ def cmd_stop(a, settings: Settings) -> None:
     _write_stopped(settings, a.id)
 
 
+def cmd_remove(a, settings: Settings) -> None:
+    """Forget an ended session (0.1.37): its conversation and its record on this computer,
+    and on the relay, so the phones drop it too. What the phone's "remove" does, from here.
+    A running session is refused: a remove never ends an agent."""
+    if sessions.session_alive(a.id) or sessions.daemon_pid(settings, a.id):
+        die(f"session {a.id} is running. Stop it first: aaw stop {a.id}")
+    mirror = state.mirror_dir(settings.state_dir)
+    log = settings.sessions_dir / f"{a.id}.jsonl"
+    if a.id not in state.read_projects(mirror) and not log.exists() and appsessions.read(settings, a.id) is None:
+        die(f"no session {a.id}")
+    if settings.relay_url and load_identity(settings) is not None:
+        # The relay first: were it to keep the session, the next read of the relay would
+        # bring the session back into the list here.
+        t = _transport(settings, a.id, wait=5)
+        try:
+            t.delete_project()
+            if not t.flush(5):
+                die(f"could not reach the relay at {settings.relay_url}; {a.id} was not removed")
+            t.delete_local_log()
+            t.delete_local_mirror()
+        finally:
+            t.stop(flush_timeout=0)
+    else:
+        for path in (log, log.with_suffix(".typed")):
+            path.unlink(missing_ok=True)
+        state.remove_project(mirror, a.id)
+    appsessions.remove(settings, a.id)
+    subagents_file(settings, a.id).unlink(missing_ok=True)
+    print(f"Removed {a.id}.")
+
+
 def _write_stopped(settings: Settings, project: str) -> None:
     """Tell the phone right away. The daemon writes the same when it sees its tmux session
     go, but a stop kills the daemon a moment later and may win that race."""
@@ -326,9 +360,9 @@ def status_snapshot(settings: Settings) -> dict:
     """Everything a local GUI shows, in one read: live sessions, the mirrored project
     documents, and the host's state. Cheap: tmux, pid files, small files."""
     ident = load_identity(settings)
-    mm = settings.mobile_mode_file.read_text().strip() if settings.mobile_mode_file.exists() else ""
+    mm = settings.mobile_mode_file.read_text(encoding="utf-8").strip() if settings.mobile_mode_file.exists() else ""
     try:
-        enabled_at = int(settings.enabled_flag.read_text().strip() or 0)
+        enabled_at = int(settings.enabled_flag.read_text(encoding="utf-8").strip() or 0)
     except (OSError, ValueError):
         enabled_at = 0
     live = []
@@ -391,7 +425,7 @@ def cmd_status(a, settings: Settings) -> None:
         kind = "  (app session)" if s.app else ""
         print(f"  {s.project:24s} {sessions.session_agent(s.project) or '?':8s} daemon={daemon:12s} {s.path}{kind}")
     ident = load_identity(settings)
-    mm = settings.mobile_mode_file.read_text().strip() if settings.mobile_mode_file.exists() else ""
+    mm = settings.mobile_mode_file.read_text(encoding="utf-8").strip() if settings.mobile_mode_file.exists() else ""
     print(f"Supervisor: {'running (enabled flag present)' if settings.enabled_flag.exists() else 'not running'}")
     print(f"Mobile mode: {'on (manual)' if mm == 'manual' else ('on (recent phone activity)' if mm else 'off')}")
     print(f"Relay: {settings.relay_url or 'not configured (AAW_RELAY_URL)'}")
@@ -503,7 +537,7 @@ def cmd_feed(a, settings: Settings) -> None:
         except ValueError:
             return None
 
-    with path.open() as f:
+    with path.open(encoding="utf-8") as f:
         entries = [e for e in (parse(line) for line in f) if e is not None]
         if not a.follow:
             _page(render_feed(entries, width, tty), tty)
@@ -573,6 +607,17 @@ def fmt_when(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000, tz=UTC).astimezone().strftime("%Y-%m-%d %H:%M")
 
 
+def _confirmed(t, command_id: str, done: str) -> None:
+    """End with an error unless the relay holds the prompt just written (0.1.37). "Sent"
+    used to mean "written to the socket": a prompt the relay refused, or one written to
+    a connection that was already gone, was reported as sent and was nowhere."""
+    t.flush()
+    try:
+        t.confirm_command(command_id)
+    except NotDelivered as e:
+        die(f"not {done}: {e}. The prompt is not with the session; send it again.")
+
+
 def cmd_send(a, settings: Settings) -> None:
     if not sessions.session_alive(a.id):
         print(f"note: no running session '{a.id}': it will only deliver once that session runs", file=sys.stderr)
@@ -580,8 +625,7 @@ def cmd_send(a, settings: Settings) -> None:
     try:
         # --desktop (0.1.30): typed at this computer, in an app. The daemon does not take
         # it for phone activity, so it does not turn mobile mode on.
-        t.write_command(a.text, source="desktop" if a.desktop else "cli")
-        t.flush()
+        _confirmed(t, t.write_command(a.text, source="desktop" if a.desktop else "cli"), "sent")
     finally:
         t.stop()
     print(f"Sent to {a.id}.")
@@ -612,8 +656,7 @@ def cmd_schedule(a, settings: Settings) -> None:
         die(str(e))
     t = _transport(settings, a.id)
     try:
-        t.write_command(a.text, deliver_at=ms)
-        t.flush()
+        _confirmed(t, t.write_command(a.text, deliver_at=ms), "scheduled")
     finally:
         t.stop()
     print(f"Scheduled for {fmt_when(ms)} (this computer's time): {a.text}")
@@ -674,7 +717,7 @@ def cmd_scheduled(a, settings: Settings) -> None:
 def cmd_mobile_mode(a, settings: Settings) -> None:
     if a.state == "on":
         settings.state_dir.mkdir(parents=True, exist_ok=True)
-        settings.mobile_mode_file.write_text("manual")
+        settings.mobile_mode_file.write_text("manual", encoding="utf-8")
     elif a.state == "off":
         settings.mobile_mode_file.unlink(missing_ok=True)
     print("mobile mode:", "on" if settings.mobile_mode_file.exists() else "off")
@@ -900,10 +943,13 @@ def cmd_install_hooks(a, settings: Settings) -> None:
 
 def cmd_shell_integration(a, settings: Settings) -> None:
     rc = hooks_installer.shell_rc()
+    if compat.WINDOWS:
+        _shell_integration_windows(a.state)
+        return
     if a.state == "on":
         added = hooks_installer.add_shell_integration()
-        print(f"{'added to' if added else 'already in'} {rc}: typing claude, codex, gemini, grok, cursor-agent "
-              "or scoot in a folder starts a bridged session.")
+        print(f"{'added to' if added else 'already in'} {rc}: typing claude, codex, gemini, grok, cursor-agent, "
+              "scoot or copilot in a folder starts a bridged session.")
         if added:
             print(f"Takes effect in new terminals, or now with: source {rc}")
     elif a.state == "off":
@@ -913,13 +959,35 @@ def cmd_shell_integration(a, settings: Settings) -> None:
         print(f"shell integration: {'on' if hooks_installer.shell_integration_status() else 'off'} ({rc})")
 
 
+def _shell_integration_windows(state: str | None) -> None:
+    """The same three answers for PowerShell. "on" is refused, with the way out, when
+    PowerShell would not load a profile on this PC."""
+    profiles = ", ".join(str(p) for p in hooks_installer.powershell_profiles())
+    if state == "on":
+        refusal = hooks_installer.powershell_refusal(hooks_installer.powershell_policy())
+        if refusal and not hooks_installer.shell_integration_status():
+            die(refusal)
+        added = hooks_installer.add_shell_integration()
+        print(f"{'added to' if added else 'already in'} {profiles}: typing claude, codex, gemini, grok, copilot or scoot "
+              "in a folder starts a bridged session.")
+        if added:
+            print("Takes effect in new PowerShell windows.")
+    elif state == "off":
+        removed = hooks_installer.remove_shell_integration()
+        print(f"{'removed from' if removed else 'not in'} {profiles}.")
+    else:
+        print(f"shell integration: {'on' if hooks_installer.shell_integration_status() else 'off'} ({profiles})")
+
+
 def cmd_shell_init(a, settings: Settings) -> None:
-    """The shell functions, for `eval "$(aaw shell-init)"` in a shell rc."""
-    sys.stdout.write((SCRIPTS_DIR / "shell_integration.sh").read_text())
+    """The shell functions: for `eval "$(aaw shell-init)"` in a shell rc, and on Windows for
+    `aaw shell-init | Out-String | Invoke-Expression` in the PowerShell profile."""
+    name = "shell_integration.ps1" if compat.WINDOWS else "shell_integration.sh"
+    sys.stdout.write((SCRIPTS_DIR / name).read_text(encoding="utf-8"))
 
 
 def cmd_service(a, settings: Settings) -> None:
-    """The supervisor as a login service: systemd --user on Linux, launchd on macOS."""
+    """The supervisor as a login service: systemd --user on Linux, launchd on macOS, Task Scheduler on Windows."""
     if a.action == "install":
         lines = service.install(settings)
         print("\n".join(lines))
@@ -1017,7 +1085,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=textwrap.dedent("""\
             examples:
               aaw link                               show the QR code that pairs a phone
-              aaw service install                    run the supervisor at every login (systemd --user / launchd)
+              aaw service install                    run the supervisor at every login (systemd --user / launchd / Task Scheduler)
               aaw start ~/proj                      start the only installed agent (Claude when several)
               aaw start ~/proj --agent codex         a second agent on the same folder runs alongside as proj-codex
               aaw start ~/proj --agent scoot --model ollama/qwen2.5:latest
@@ -1070,6 +1138,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("id", nargs="?")
     s.add_argument("--all", action="store_true", help="stop every session")
     s.set_defaults(fn=cmd_stop)
+    s = sp.add_parser("remove", help="forget an ended session: its conversation here, and on the phones")
+    s.add_argument("id")
+    s.set_defaults(fn=cmd_remove)
     s = sp.add_parser("status", help="sessions, daemons, supervisor, pairing")
     s.add_argument("--json", action="store_true", help="machine-readable, with the mirrored project documents")
     s.add_argument("--agents", action="store_true", help="with --json: also probe the installed agents and models")
@@ -1152,7 +1223,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_parser("shell-init", help="print the shell functions (for eval in a shell rc)").set_defaults(
         fn=cmd_shell_init)
     sp.add_parser("supervisor", help="run the supervisor in the foreground").set_defaults(fn=cmd_supervisor)
-    s = sp.add_parser("service", help="the supervisor as a login service (systemd --user / launchd)")
+    s = sp.add_parser("service", help="the supervisor as a login service (systemd --user / launchd / Task Scheduler)")
     s.add_argument("action", choices=["install", "uninstall", "start", "stop", "status"])
     s.set_defaults(fn=cmd_service)
     sp.add_parser("quit", help="turn the host off (stop the supervisor and every session); stays installed"

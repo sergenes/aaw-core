@@ -36,7 +36,7 @@ def record_file(settings: Settings, project: str) -> Path:
 def read(settings: Settings, project: str) -> dict | None:
     """The session's record, or None when there is no app session by this id."""
     try:
-        data = json.loads(record_file(settings, project).read_text())
+        data = json.loads(record_file(settings, project).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
@@ -62,7 +62,7 @@ def write(settings: Settings, project: str, **fields) -> dict:
     data = {**(read(settings, project) or {}), **fields}
     path = record_file(settings, project)
     tmp = path.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, sort_keys=True))
+    tmp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
     os.replace(tmp, path)
     return data
 

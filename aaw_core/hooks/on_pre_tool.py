@@ -67,6 +67,8 @@ def approve_output(agent: str) -> tuple[str, int]:
         return json.dumps({"permission": "allow"}), 0
     if agent == "scoot":
         return json.dumps({"permissionDecision": "allow"}), 0
+    if agent == "copilot":  # its PermissionRequest hook: the answer to Copilot's own question
+        return json.dumps({"behavior": "allow"}), 0
     return json.dumps({"decision": "approve"}), 0  # Claude Code: "approve", not "allow"
 
 
@@ -85,7 +87,15 @@ def block_output(agent: str, reason: str = "Denied from mobile app.") -> tuple[s
         return json.dumps({"permission": "deny", "user_message": reason}), 0
     if agent == "scoot":
         return json.dumps({"permissionDecision": "deny", "reason": reason}), 0
+    if agent == "copilot":
+        return json.dumps({"behavior": "deny", "message": reason}), 0
     return json.dumps({"decision": "block", "reason": reason}), 0  # Claude Code: "block"
+
+
+# Copilot's tool names in a permission request (seen with 1.0.123: a shell command is
+# "bash", a file it writes or changes "edit"), as the names the card's wording knows.
+COPILOT_TOOLS = {"bash": "Bash", "powershell": "Bash", "edit": "Edit", "str_replace_editor": "Edit",
+                 "apply_patch": "Edit", "create": "Write", "web_fetch": "WebFetch"}
 
 
 # ── payload normalization + the question text ───────────────────────────────
@@ -98,6 +108,14 @@ def normalize_payload(agent: str, payload: dict) -> dict:
             payload["tool_name"] = payload["toolName"]
         if "toolInput" in payload and "tool_input" not in payload:
             payload["tool_input"] = payload["toolInput"]
+    elif agent == "copilot":
+        # PermissionRequest fires only when Copilot itself would ask, with its own tool
+        # names and camelCase fields whatever the event is called in the hooks file.
+        name = str(payload.get("tool_name") or payload.get("toolName") or "")
+        payload["tool_name"] = COPILOT_TOOLS.get(name, name)
+        if "tool_input" not in payload:
+            raw = payload.get("toolInput")
+            payload["tool_input"] = raw if isinstance(raw, dict) else {}
     elif agent == "cursor" and payload.get("hook_event_name") == "beforeShellExecution":
         # A separate hook event with a bare top-level "command"; without it Cursor's own
         # "Not in allowlist" prompt still appears for shell commands.
@@ -133,6 +151,8 @@ def build_question(tool_name: str, tool_input: dict) -> str:
         return f"Run: {cmd[:140]}"
     if tool_name == "open_editor":  # scoot: opens the file in the user's editor
         return f"Open in the editor: {file_path or 'a file'}"
+    if tool_name == "WebFetch" and tool_input.get("url"):
+        return f"Fetch: {str(tool_input['url'])[:140]}"
     if tool_name == "web_search":
         query = " ".join(str(tool_input.get("query") or "").split())
         return f"Search the web: {query[:140]}" if query else "Search the web?"

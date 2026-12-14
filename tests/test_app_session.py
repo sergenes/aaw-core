@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from pathlib import Path
 
 import pytest
 from test_relay import _phone_connect, _poll_until, _recv_until, live_relay  # noqa: F401 (fixture)
@@ -60,6 +61,7 @@ for line in sys.stdin:
         continue
     text = msg["message"]["content"][0]["text"]
     note({{"prompt": text}})
+    out({{"type": "system", "subtype": "init", "session_id": conversation}})  # as Claude Code does, per turn
     if text.startswith("write"):
         ask("Write", {{"file_path": "/tmp/notes.txt", "content": "x"}})
     elif text.startswith("ask"):
@@ -68,6 +70,12 @@ for line in sys.stdin:
             {{"question": "Which size?", "header": "Size", "options": [{{"label": "S"}}, {{"label": "L"}}]}}]}})
     elif text == "die":
         sys.exit(3)
+    elif text.startswith("slow"):  # a long turn: it ends when the test says so
+        import time
+        gate = os.environ["FAKE_CLAUDE_LOG"] + ".go"
+        while not os.path.exists(gate):
+            time.sleep(0.05)
+        os.remove(gate)
     out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "done: " + text}}]}}}})
     out({{"type": "result", "subtype": "success"}})
 '''
@@ -119,8 +127,21 @@ def test_an_app_session_is_a_live_session_without_tmux(settings, monkeypatch):
     assert not sessions.session_alive("site")
 
 
+def test_the_record_of_another_agent_does_not_make_an_app_session(settings, tmp_path, monkeypatch):
+    """A folder that ran Claude Code with no terminal, then another agent with no kind named."""
+    appsessions.write(settings, "lab", agent="claude", path=str(tmp_path), stopped=True)
+    assert sessions.was_app_session(settings, "lab", "claude")
+    assert not sessions.was_app_session(settings, "lab", "codex")
+    assert not sessions.was_app_session(settings, "other", "claude")
+    # It goes on as a terminal session (which fails here on the host being off, not on the kind).
+    monkeypatch.setattr(sessions.shutil, "which", lambda name: "/usr/bin/" + name)
+    with pytest.raises(sessions.SessionError, match="the host is off"):
+        sessions.start_session(settings, tmp_path, "lab", "codex")
+    assert appsessions.read(settings, "lab") is None  # a terminal session from here on
+
+
 def test_only_claude_runs_as_an_app_session(settings, tmp_path):
-    settings.enabled_flag.write_text("1")
+    settings.enabled_flag.write_text("1", encoding="utf-8")
     with pytest.raises(sessions.SessionError, match="app session runs claude"):
         sessions.start_session(settings, tmp_path, "site", "codex", app=True)
     assert appsessions.read(settings, "site") is None
@@ -147,8 +168,8 @@ def test_the_pre_tool_hook_stays_out_of_an_app_session(settings, monkeypatch):
     monkeypatch.setenv("AAW_PROJECT", "site")
     monkeypatch.setenv("AAW_AGENT", "claude")
     monkeypatch.setenv("AAW_APP_SESSION", "1")
-    settings.enabled_flag.write_text("1")
-    settings.mobile_mode_file.write_text("manual")
+    settings.enabled_flag.write_text("1", encoding="utf-8")
+    settings.mobile_mode_file.write_text("manual", encoding="utf-8")
     monkeypatch.setattr(on_pre_tool, "decide", lambda *a: pytest.fail("the hook asked"))
     assert on_pre_tool.main() == 0
 
@@ -168,8 +189,11 @@ def host(tmp_path, monkeypatch, live_relay):  # noqa: F811 - the imported fixtur
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     fake = bin_dir / "claude"
-    fake.write_text(FAKE_CLAUDE.format(python=sys.executable))
+    fake.write_text(FAKE_CLAUDE.format(python=sys.executable), encoding="utf-8")
     fake.chmod(0o755)
+    if os.name == "nt":  # no "#!" there: a .cmd next to it runs the script
+        (bin_dir / "claude.cmd").write_text(f'@"{sys.executable}" "%~dp0claude" %*\r\n', encoding="utf-8")
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
     agent_log = tmp_path / "claude.log"
     monkeypatch.setenv("FAKE_CLAUDE_LOG", str(agent_log))
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
@@ -184,12 +208,12 @@ def host(tmp_path, monkeypatch, live_relay):  # noqa: F811 - the imported fixtur
     settings.state_dir.mkdir()
     ident = load_or_create_identity(settings)
     key = load_or_create_key(settings.session_key_file)
-    settings.enabled_flag.write_text("1")
+    settings.enabled_flag.write_text("1", encoding="utf-8")
     project = tmp_path / "proj"
     project.mkdir()
 
     def notes() -> list[dict]:
-        return [json.loads(ln) for ln in agent_log.read_text().splitlines()] if agent_log.exists() else []
+        return [json.loads(ln) for ln in agent_log.read_text(encoding="utf-8").splitlines()] if agent_log.exists() else []
 
     try:
         yield settings, ident, key, project, live_relay, notes
@@ -296,8 +320,63 @@ def test_app_session_end_to_end(host):
         assert _poll_until(lambda: status() == "stopped", timeout=45)
         assert _poll_until(lambda: sessions.daemon_pid(settings, SESSION_ID) is None, timeout=30)
         assert not appsessions.exists(settings, SESSION_ID)
-        local = (settings.sessions_dir / f"{SESSION_ID}.jsonl").read_text()
+        local = (settings.sessions_dir / f"{SESSION_ID}.jsonl").read_text(encoding="utf-8")
         assert "Claude Code ended (exit 3)" in local
+        phone.close()
+    finally:
+        reader.stop(flush_timeout=0)
+
+
+def test_restart_says_what_it_did_and_an_ended_session_can_be_removed(host, capsys):
+    """`/restart` in an app session shows nothing by itself (no terminal redraws), so the
+    feed says it; and `aaw remove` forgets an ended session here and on the relay, which
+    tells the phone."""
+    from aaw_core.host import cli, state
+    settings, ident, key, project, relay_url, notes = host
+    sessions.start_session(settings, project, SESSION_ID, "claude", app=True)
+    reader = RelayTransport(relay_url=relay_url, token=ident.token, computer_id=ident.computer_id,
+                            project_id=SESSION_ID, sessions_dir=settings.sessions_dir / "reader", enc_key=key).start()
+    log = settings.sessions_dir / f"{SESSION_ID}.jsonl"
+    mirror = state.mirror_dir(settings.state_dir)
+    try:
+        assert reader.wait_connected(10)
+
+        def status():
+            return (reader.list_projects().get(SESSION_ID) or {}).get("status")
+
+        assert _poll_until(lambda: status() == "idle", timeout=30)
+        conversation = _poll_until(lambda: (appsessions.read(settings, SESSION_ID) or {}).get("conversation"),
+                                   timeout=15)
+        phone = _phone_connect(relay_url, reader.register_phone_token())
+        phone.send(json.dumps({"type": "subscribe", "project_id": SESSION_ID}))
+        phone.send(json.dumps({"type": "command", "project_id": SESSION_ID,
+                               "command": make_command("/restart", key, source="phone")}))
+        again = _poll_until(lambda: [n for n in notes() if "argv" in n][1:2], timeout=30)[0]
+        assert again["argv"][again["argv"].index("--resume") + 1] == conversation
+        assert _poll_until(lambda: "Claude Code was started again" in log.read_text(encoding="utf-8"), timeout=15)
+        assert {"prompt": "/restart"} not in notes()
+
+        # a running session is not removed
+        with pytest.raises(SystemExit):
+            cli.main(["remove", SESSION_ID])
+        assert "is running" in capsys.readouterr().err
+        assert log.exists()
+
+        sessions.stop_session(settings, SESSION_ID)
+        assert _poll_until(lambda: status() == "stopped", timeout=30)
+        assert _poll_until(lambda: sessions.daemon_pid(settings, SESSION_ID) is None, timeout=30)
+        reader.mirror_projects(reader.list_projects())
+        assert SESSION_ID in state.read_projects(mirror)
+
+        assert cli.main(["remove", SESSION_ID]) == 0
+        assert capsys.readouterr().out.strip() == f"Removed {SESSION_ID}."
+        _recv_until(phone, lambda f: f == {"type": "project_delete", "project_id": SESSION_ID}, timeout=15)
+        assert SESSION_ID not in reader.list_projects()
+        assert not log.exists() and SESSION_ID not in state.read_projects(mirror)
+        assert appsessions.read(settings, SESSION_ID) is None
+        with pytest.raises(SystemExit):  # nothing left by that name
+            cli.main(["remove", SESSION_ID])
+        assert "no session" in capsys.readouterr().err
         phone.close()
     finally:
         reader.stop(flush_timeout=0)
@@ -312,6 +391,113 @@ def test_a_conversation_that_cannot_be_opened_starts_fresh(host):
     fresh = _poll_until(lambda: (appsessions.read(settings, SESSION_ID) or {}).get("conversation") or None, timeout=15)
     assert fresh.startswith("conv-") and fresh != "conv-gone"
     assert sessions.daemon_pid(settings, SESSION_ID)
+
+
+def test_an_engine_update_waits_for_the_turn_and_a_forced_restart_says_what_it_cost(host):
+    """Seen 2026-12-09: three engine updates in a morning each ended an app session's agent
+    in the middle of its work, and nothing in the feed said so."""
+    settings, ident, key, project, relay_url, notes = host
+    sessions.start_session(settings, project, SESSION_ID, "claude", app=True)
+    _poll_until(lambda: (appsessions.read(settings, SESSION_ID) or {}).get("conversation"), timeout=30)
+    first = sessions.daemon_pid(settings, SESSION_ID)
+    sender = RelayTransport(relay_url=relay_url, token=ident.token, computer_id=ident.computer_id,
+                            project_id=SESSION_ID, sessions_dir=settings.sessions_dir / "sender", enc_key=key).start()
+    try:
+        assert sender.wait_connected(10)
+        _update_and_restart(settings, project, notes, first, sender)
+    finally:
+        sender.stop(flush_timeout=0)
+
+
+def _update_and_restart(settings, project, notes, first, sender):
+    gate = Path(os.environ["FAKE_CLAUDE_LOG"] + ".go")
+    feed = settings.sessions_dir / f"{SESSION_ID}.jsonl"
+
+    def record() -> dict:
+        return appsessions.read(settings, SESSION_ID) or {}
+
+    def starts() -> int:
+        return len([n for n in notes() if "argv" in n])
+
+    def done(text: str) -> bool:
+        return feed.exists() and f"done: {text}" in feed.read_text(encoding="utf-8")
+
+    # The fake agent does not run the Stop hook that writes an answer: the feed's status says the turn is over.
+    def idle() -> bool:
+        return not record().get("working")
+
+    sender.write_command("slow one", source="cli")
+    assert _poll_until(lambda: {"prompt": "slow one"} in notes(), timeout=30)
+    assert _poll_until(lambda: record().get("working"), timeout=15)
+
+    # The supervisor's start after an update: the daemon stays, with a wish in the record.
+    lines = sessions.refresh_daemon(settings, project, SESSION_ID, "claude")
+    assert "is working" in lines[0], lines
+    assert record().get("restart") is True
+    assert sessions.daemon_pid(settings, SESSION_ID) == first and starts() == 1
+
+    # The turn ends: the daemon goes, and its successor continues the conversation.
+    gate.write_text("", encoding="utf-8")
+    assert _poll_until(lambda: starts() == 2, timeout=30)
+    resumed = [n for n in notes() if "argv" in n][1]
+    assert "--resume" in resumed["argv"]
+    second = _poll_until(lambda: (pid := sessions.daemon_pid(settings, SESSION_ID)) and pid != first and pid, timeout=15)
+    assert _poll_until(lambda: record().get("restart") is False and idle(), timeout=15)
+    assert appdaemon.CUT_OFF not in feed.read_text(encoding="utf-8")
+
+    # An idle session's daemon is replaced at once.
+    assert any("daemon started" in ln for ln in sessions.refresh_daemon(settings, project, SESSION_ID, "claude"))
+    assert _poll_until(lambda: starts() == 3, timeout=30)
+    assert appdaemon.CUT_OFF not in feed.read_text(encoding="utf-8")
+    assert second != sessions.daemon_pid(settings, SESSION_ID)
+
+    # A restart that does not wait (a wedged daemon, `aaw start`): the feed says the turn was cut off.
+    _poll_until(lambda: (appsessions.read(settings, SESSION_ID) or {}).get("conversation"), timeout=30)
+    sender.write_command("slow two", source="cli")
+    assert _poll_until(lambda: record().get("working"), timeout=30)
+    sessions.start_daemon(settings, project, SESSION_ID, "claude")
+    assert _poll_until(lambda: appdaemon.CUT_OFF in feed.read_text(encoding="utf-8"), timeout=30)
+    assert _poll_until(lambda: starts() == 4 and idle(), timeout=30)
+
+    # A daemon that died in a turn without a word: the next one says it.
+    sessions.stop_session(settings, SESSION_ID)
+    assert _poll_until(lambda: sessions.daemon_pid(settings, SESSION_ID) is None, timeout=30)
+    before = feed.read_text(encoding="utf-8").count(appdaemon.CUT_OFF)
+    appsessions.write(settings, SESSION_ID, working=123)
+    sessions.start_session(settings, project, SESSION_ID, "claude")
+    assert _poll_until(lambda: feed.read_text(encoding="utf-8").count(appdaemon.CUT_OFF) == before + 1, timeout=30)
+    assert _poll_until(idle, timeout=15)
+
+
+class _Quiet:
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+
+def test_working_means_a_turn_a_waiting_prompt_or_an_open_card(settings, monkeypatch):
+    s = appdaemon.AppSession(settings, _Quiet(), Path("/p"), "claude", "site")
+    s.agent_proc = _Quiet()
+    appsessions.write(settings, "site", agent="claude", path="/p")
+    assert not s.busy
+    s.prompts_waiting, s.last_turn_event = 1, appdaemon.time.time()
+    assert s.busy  # handed over, not taken up yet
+    s.on_message({"type": "system", "subtype": "init"})
+    assert s.in_turn and s.prompts_waiting == 0 and s.busy
+    s.mark_working()
+    assert appsessions.read(settings, "site")["working"] > 0
+    s.on_message({"type": "result", "result": ""})
+    assert not s.busy
+    s.mark_working()
+    assert appsessions.read(settings, "site")["working"] == 0
+    # The agent's init when it starts is no turn.
+    s.on_message({"type": "system", "subtype": "init"})
+    assert not s.busy
+    # A prompt the agent folded into the turn it was in is not waited for forever.
+    s.prompts_waiting, s.last_turn_event = 1, appdaemon.time.time() - appdaemon.UNANNOUNCED_PROMPT_S - 1
+    assert not s.busy
+    # An open card is work in progress, whatever else.
+    s.current = object()
+    assert s.busy
 
 
 # ── /model (0.1.30) ──────────────────────────────────────────────────────────
@@ -362,6 +548,7 @@ def _model_session():
     s.transport, s.agent_proc = _ModelTransport(), _ModelAgent()
     s.requests, s.current, s.finished = deque(), None, False
     s.models, s.model_card, s.model_asked = [], None, {}
+    s.prompts_waiting, s.in_turn, s.last_turn_event, s.marked_working = 0, False, 0.0, False
     return s
 
 
@@ -454,7 +641,7 @@ def test_an_empty_answer_or_one_already_written_is_not_written_again(tmp_path):
     s = _command_session(tmp_path)
     s.local_command = "/clear"
     s.on_message({"type": "result", "subtype": "success", "result": ""})
-    (tmp_path / "proj.jsonl").write_text('{"type": "message", "role": "assistant", "content": "Usage: 4%"}\n')
+    (tmp_path / "proj.jsonl").write_text('{"type": "message", "role": "assistant", "content": "Usage: 4%"}\n', encoding="utf-8")
     s.local_command = "/usage"
     s.on_message({"type": "result", "subtype": "success", "result": "Usage: 4%"})
     assert s.transport.messages == []
