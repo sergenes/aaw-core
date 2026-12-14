@@ -6,19 +6,22 @@ clear, a seal moved to another id, a command sent twice, a switch flipped in the
 
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
 import time
 import uuid
 
 import pytest
-from test_relay import _phone_connect, _poll_until, _recv_until, live_relay  # noqa: F401 (fixture)
+import uvicorn
+from test_relay import _free_port, _phone_connect, _poll_until, _recv_until, live_relay  # noqa: F401 (fixture)
 
 from aaw_core import sealed
 from aaw_core.config import Settings
 from aaw_core.encryption import encrypt, generate_key_b64
 from aaw_core.host.identity import load_or_create_identity
 from aaw_core.host.supervisor import Supervisor
+from aaw_core.relay.server import create_app
 from aaw_core.sealed import Place
 from aaw_core.transport.level2 import Guests, Level2, Trust
 from aaw_core.transport.relay import RelayTransport
@@ -485,3 +488,59 @@ def test_a_session_is_deleted_on_the_owners_sealed_word_only(world):
     # must not go back to a key a removed guest holds
     assert Guests(settings.sessions_dir, PID).epoch() == 1
     assert _poll_until(lambda: not phone.project().get("agent"), timeout=10)
+
+
+def test_a_relay_that_lost_auto_approve_gets_it_back_from_the_computer(world, tmp_path):
+    """The computer acts on its own record of auto-approve, the phone shows the relay's
+    sealed copy. Moved to an empty relay (seen 2026-12-14 on the canary), the phone showed
+    it off while the computer approved every tool: the computer puts its value back."""
+    phone, settings = world["phone"], world["settings"]
+    world["sup"].refresh_cache()
+    frame = phone.request("set_auto_approve", {"project_id": PID, "value": True})
+    assert phone.response(frame["req"], "set_auto_approve") == {"result": "ok", "auto_approve": True}
+
+    fresh_dir = tmp_path / "fresh"
+    fresh_dir.mkdir()
+    ident = load_or_create_identity(settings)
+    moved = []
+    with _another_relay(fresh_dir) as url:
+        try:
+            def transport(project_id: str) -> RelayTransport:
+                t = RelayTransport(relay_url=url, token=ident.token, computer_id=ident.computer_id,
+                                   project_id=project_id, sessions_dir=settings.sessions_dir, enc_key=KEY, level=2,
+                                   computer_name=ident.computer_name).start()
+                moved.append(t)
+                assert t.wait_connected(10)
+                return t
+
+            host, session = transport("_supervisor"), transport(PID)
+            session.update_project(status="running", agent="claude")
+            session.flush()
+            there = Phone(_phone_connect(url, host.register_phone_token()), ident.computer_id)
+            doc = _poll_until(lambda: (d := there.project()).get("status") == "running" and d, timeout=10)
+            assert "auto_approve_s" not in doc  # what the empty relay holds: the phone would show "off"
+
+            assert session.get_project()["auto_approve"] is True  # what the computer acts on
+            session.flush()
+            assert _poll_until(lambda: Level2(KEY, there.cid).open_project(PID, there.project()).get("auto_approve"),
+                               timeout=10)
+            there.ws.close()
+        finally:
+            for t in moved:
+                t.stop(flush_timeout=0)
+
+
+@contextlib.contextmanager
+def _another_relay(folder):
+    """A second relay with an empty store, like the one a computer moves to."""
+    port = _free_port()
+    server = uvicorn.Server(uvicorn.Config(create_app(str(folder / "relay.sqlite")), host="127.0.0.1", port=port,
+                                           log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    _poll_until(lambda: server.started, timeout=10)
+    try:
+        yield f"ws://127.0.0.1:{port}/v1/ws"
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)

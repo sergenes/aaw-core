@@ -113,6 +113,7 @@ class RelayTransport:
         self._l2 = Level2(enc_key, computer_id, sessions_dir) if level == 2 and enc_key else None
         self._sessions_dir = sessions_dir
         self._trust = Trust(sessions_dir, project_id) if self._l2 else None
+        self._republished: object = None  # the auto-approve last written back this connection
         self._log = LocalLog(sessions_dir, project_id)
         self._mirror_dir = state.mirror_dir(sessions_dir.parent)  # <state dir>/projects, for a local GUI
         self._question_id: str | None = None
@@ -204,6 +205,7 @@ class RelayTransport:
                     welcome = json.loads(await asyncio.wait_for(ws.recv(), _REQUEST_TIMEOUT))
                     if welcome.get("type") != "welcome":
                         raise ConnectionError(welcome.get("message", "relay refused the hello"))
+                    self._republished = None
                     self.connected.set()
                     backoff = _RECONNECT_MIN
                     await self._session(ws)
@@ -510,11 +512,25 @@ class RelayTransport:
         fields = reply.get("fields") or {}
         if self._l2 is not None:
             fields = self._l2.open_project(self.project_id, fields)
+            self._republish_auto_approve(fields.get("auto_approve"))
             fields = {k: v for k, v in fields.items() if k not in TRUSTED_PROJECT_FIELDS}
             fields.update(self._trust.fields())
         if fields:
             state.merge_project(self._mirror_dir, self.project_id, fields, self.decrypt_field)
         return fields
+
+    def _republish_auto_approve(self, at_relay: object) -> None:
+        """At level 2 auto-approve is the computer's own record, and the phone shows the
+        relay's sealed copy of it. That copy is written only when the value changes, so a
+        relay that lost it (a move to another relay, a store restored from a backup) showed
+        the phone "off" while this computer approved every tool. Put it back, sealed."""
+        mine = bool(self._trust.fields().get("auto_approve"))
+        if at_relay is None and not mine:
+            return  # nothing to show: a phone reads a missing field as off
+        if at_relay == mine or self._republished == mine:
+            return
+        self._republished = mine
+        self.set_project_fields(self.project_id, {"auto_approve": mine})
 
     def mirror_projects(self, docs: dict[str, dict]) -> None:
         """Rewrite the local mirror from a full read (``list_projects``)."""
