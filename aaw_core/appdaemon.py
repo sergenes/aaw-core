@@ -53,7 +53,7 @@ from aaw_core.hooks.common import set_mobile_mode
 from aaw_core.hooks.on_pre_tool import OPTIONS as PERMISSION_OPTIONS
 from aaw_core.hooks.on_pre_tool import asks_for_itself, build_question
 from aaw_core.hooks.on_subagent import update_subagents
-from aaw_core.host import appsessions, tmux
+from aaw_core.host import appsessions, tmux, usage
 from aaw_core.transport.base import typed_for
 from aaw_core.transport.relay import RelayTransport
 
@@ -280,7 +280,8 @@ def run_app_session(settings: Settings, project_dir: Path, agent: str, project_i
         transport.init_local_log(is_reconnect)
         # What the session is goes before "idle": a reader that saw idle found no agent
         # yet (CI, Ubuntu with Python 3.13, 2026-12-06).
-        transport.update_project(project_path=transport.encrypt_field(str(project_dir)), agent=agent, app=True)
+        transport.update_project(project_path=transport.encrypt_field(str(project_dir)), agent=agent, app=True,
+                                 agent_variant=usage.agent_variant(agent))
         transport.set_project_status("idle", pending_question_id="")
         transport.update_computer(status="running", daemon_version=__version__)
     except Exception as e:  # noqa: BLE001

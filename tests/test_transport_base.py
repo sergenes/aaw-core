@@ -192,3 +192,13 @@ def test_answer_echo_then_identical_prompt_keeps_both(tmp_path):
     assert log.append_user_message_once(_user("Yes", 3000), via="daemon")
     assert not log.append_user_message_once(_user("Yes", 3300), via="hook")
     assert _users(log) == ["Yes", "Yes"]
+
+
+def test_an_expired_scheduled_prompt_is_neither_run_nor_consumed():
+    """It stays on the phones, marked, until the user deletes it (2026-12-07)."""
+    from aaw_core.transport.base import select_deliverable
+    docs = [{"id": "e", "type": "command", "deliver_at": 1, "status": "expired", "payload": {"args": "hi"}},
+            {"id": "c", "type": "command", "status": "canceled", "payload": {"args": "x"}},
+            {"id": "d", "type": "command", "ts": 5, "payload": {"args": "go"}}]
+    deliverable, canceled, scheduled, _ = select_deliverable(docs, None, at_ms=10)
+    assert [d["id"] for d in deliverable] == ["d"] and [d["id"] for d in canceled] == ["c"] and scheduled == 0
