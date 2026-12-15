@@ -835,6 +835,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
     perm_menu = False  # the prompt on screen is a menu the user opened, not a tool approval
     perm_arrows = False  # another agent's menu: answered by walking the cursor
     perm_answer_text = ""  # a list answered by typing a command ("/model {}", scoot)
+    perm_option_keys: list = []  # the keys for each option, when the screen names them (scoot)
     scoot_model_seen = ""  # the model scoot's status bar showed last
     # The agent's "trust this folder" dialog (first open of a folder: Claude, Gemini, Grok)
     trust_question_id: str | None = None
@@ -1064,6 +1065,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                     perm_menu = bool(perm.get("menu"))
                     perm_arrows = bool(perm.get("arrows"))
                     perm_answer_text = perm.get("answer_text") or ""
+                    perm_option_keys = perm.get("option_keys") or []
                     replaced = perm_question_id  # a card for the menu this one replaced
                     if may_auto_approve(perm):
                         tmux.send_keys(session, "1")  # first option: Yes
@@ -1319,7 +1321,10 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                         turn_watch["slash_since"] = time.monotonic()
                         key = [typed]
                     else:
-                        key = answer_keys(index, perm_cursor, arrows=perm_arrows)
+                        if perm_option_keys and index < len(perm_option_keys):
+                            key = list(perm_option_keys[index])
+                        else:
+                            key = answer_keys(index, perm_cursor, arrows=perm_arrows)
                         for k in key:  # one call per key: a TUI can drop keys bundled in one call
                             tmux.send_keys(session, k)
                             if len(key) > 1:
@@ -1436,6 +1441,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                             perm_hash, perm_options, perm_cursor = stuck["hash"], stuck["options"], stuck.get("cursor")
                             perm_menu, perm_arrows = bool(stuck.get("menu")), bool(stuck.get("arrows"))
                             perm_answer_text = stuck.get("answer_text") or ""
+                            perm_option_keys = stuck.get("option_keys") or []
                             log(f"phone active: forwarded the stuck prompt ({perm_question_id[:8]})")
                 backoff_until = 0.0
             except Exception as e:  # noqa: BLE001
