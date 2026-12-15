@@ -133,6 +133,59 @@ def test_a_guests_answer_is_attributed_in_the_feed(tmp_path):
     assert decrypt(sent["from_label"], KEY) == "Anna"
 
 
+def test_a_hook_long_after_the_daemon_still_makes_one_entry(tmp_path, monkeypatch):
+    """The experiments session, 2026-12-15: the Mac woke from sleep slowly and Claude
+    started the prompt 50 s after the daemon handed it over; a second prompt waited behind
+    the first turn. The hook's report came well past the 15 s echo window and the phone
+    showed both prompts twice."""
+    from aaw_core.transport import base
+    clock = [1_000_000]
+    monkeypatch.setattr(base, "now_ms", lambda: clock[0])
+    t = transport(tmp_path)
+    for text, cmd in (("Tezting communication", "c1"), ("Hey", "c2")):
+        echo = {"role": "user", "content": text, "agent": "claude", "command_id": cmd}
+        t.expect_typed(text, echo)
+        t.write_event("message", echo, via="daemon", typed=text)
+        clock[0] += 20_000
+    clock[0] += 50_000
+    for text in ("Tezting communication", "Hey"):
+        assert t.write_event("message", {"role": "user", "content": text, "agent": "claude"}, via="hook") == ""
+        clock[0] += 12_000
+    assert [m["command_id"] for m in sent_messages(t)] == ["c1", "c2"]
+    assert not t._log.typed_path.read_text(encoding="utf-8").strip()  # both notes are done
+
+
+def test_a_note_the_hook_never_reported_does_not_swallow_a_keyboard_prompt(tmp_path, monkeypatch):
+    """A prompt the agent never started leaves its note behind. Once the hook reports a
+    later prompt, the old note goes, so the same words typed at the keyboard still show."""
+    from aaw_core.transport import base
+    clock = [1_000_000]
+    monkeypatch.setattr(base, "now_ms", lambda: clock[0])
+    t = transport(tmp_path)
+    for text, cmd in (("yes", "c1"), ("go on", "c2")):
+        echo = {"role": "user", "content": text, "agent": "claude", "command_id": cmd}
+        t.expect_typed(text, echo)
+        t.write_event("message", echo, via="daemon", typed=text)
+    clock[0] += 60_000
+    assert t.write_event("message", {"role": "user", "content": "go on", "agent": "claude"}, via="hook") == ""
+    clock[0] += 60_000
+    assert t.write_event("message", {"role": "user", "content": "yes", "agent": "claude"}, via="hook")
+    assert [m.get("command_id") for m in sent_messages(t)] == ["c1", "c2", None]
+
+
+def test_a_note_older_than_an_hour_is_forgotten(tmp_path, monkeypatch):
+    from aaw_core.transport import base
+    clock = [1_000_000]
+    monkeypatch.setattr(base, "now_ms", lambda: clock[0])
+    t = transport(tmp_path)
+    echo = {"role": "user", "content": "yes", "agent": "claude", "command_id": "c1"}
+    t.expect_typed("yes", echo)
+    t.write_event("message", echo, via="daemon", typed="yes")
+    clock[0] += base.TYPED_NOTE_MS + 1
+    assert t.write_event("message", {"role": "user", "content": "yes", "agent": "claude"}, via="hook")
+    assert len(sent_messages(t)) == 2
+
+
 def test_deleting_the_feed_deletes_the_notes(tmp_path):
     t = transport(tmp_path)
     t.expect_typed(TYPED, GUEST_ECHO)
