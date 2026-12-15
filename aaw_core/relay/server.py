@@ -341,6 +341,15 @@ def _now_s() -> int:
     return int(time.time())
 
 
+LOOPBACK = ("127.0.0.1", "::1")
+
+
+def _local_request(request) -> bool:
+    """A request made on the relay's own machine, not passed on by a proxy."""
+    host = request.client.host if request.client else ""
+    return host in LOOPBACK and "x-forwarded-for" not in request.headers
+
+
 def _sees(conn: Conn, frame: dict) -> bool:
     """Whether a frame may reach this socket: everything for a full peer; for a guest, its
     own session's frames and the computer document. A `response` to another phone's
@@ -378,6 +387,29 @@ class Relay:
         self._stored_bytes: dict[str, int] = {}            # computer_id -> cached SUM(payload)
 
     # ── lifecycle ─────────────────────────────────────────────────────────────
+
+    def stats(self) -> dict:
+        """The live connections, counted (``GET /stats`` on the relay's own machine).
+        ``computers`` have a socket open (``supervisor`` sockets: one per running engine;
+        the rest are session daemons and hooks). ``phones`` counts phone links: a phone
+        linked to two computers holds two tokens and counts twice; ``guests`` the same for
+        shared-session guests."""
+        computers, phones, guests = set(), set(), set()
+        sockets = {"computer": 0, "supervisor": 0, "phone": 0, "guest": 0}
+        for computer_id, conns in self.live.items():
+            for conn in conns.values():
+                if conn.role == "computer":
+                    computers.add(computer_id)
+                    sockets["computer"] += 1
+                    sockets["supervisor"] += 1 if conn.serves else 0
+                elif conn.scope:
+                    guests.add(conn.token)
+                    sockets["guest"] += 1
+                else:
+                    phones.add(conn.token)
+                    sockets["phone"] += 1
+        return {"computers": len(computers), "phones": len(phones), "guests": len(guests), "sockets": sockets,
+                "at": _now_s()}
 
     async def startup(self) -> None:
         self.db = await aiosqlite.connect(self.db_path)
@@ -1432,6 +1464,14 @@ def create_app(db_path: str, push: PushSender | None = None) -> Starlette:
     async def healthz(request):
         return JSONResponse({"ok": True})
 
+    async def stats(request):
+        # Who is connected right now, for the operator on the relay's own machine. The
+        # public site proxies only /v1/ws and /healthz; a request that came through a proxy
+        # (it names the client in X-Forwarded-For) or from another machine gets a 404.
+        if not _local_request(request):
+            return JSONResponse({"error": "not found"}, status_code=404)
+        return JSONResponse(relay.stats())
+
     @asynccontextmanager
     async def lifespan(app: Starlette):
         await relay.startup()
@@ -1441,7 +1481,7 @@ def create_app(db_path: str, push: PushSender | None = None) -> Starlette:
             await relay.shutdown()
 
     app = Starlette(
-        routes=[Route("/healthz", healthz), WebSocketRoute("/v1/ws", relay.handle)],
+        routes=[Route("/healthz", healthz), Route("/stats", stats), WebSocketRoute("/v1/ws", relay.handle)],
         lifespan=lifespan,
     )
     app.state.relay = relay
