@@ -39,7 +39,7 @@ from aaw_core.hooks.on_stop_cursor import response_from_transcript as cursor_res
 from aaw_core.hooks.on_stop_cursor import session_id_of as cursor_session_id_of
 from aaw_core.hooks.on_stop_cursor import session_model as cursor_session_model
 from aaw_core.hooks.on_subagent import reconcile_subagents, update_subagents
-from aaw_core.host import detect, tmux, usage
+from aaw_core.host import claude_history, detect, tmux, usage
 from aaw_core.host.identity import load_identity
 from aaw_core.transport.base import typed_for
 from aaw_core.transport.relay import RelayTransport
@@ -186,7 +186,8 @@ def forward_text(transport: RelayTransport, session: str, agent: str, text: str,
     deliver_late(transport, session)  # an earlier prompt still in the input goes first, alone
     # The agent's prompt hook reports the same prompt and may be first: it writes this entry.
     transport.expect_typed(typed, payload)
-    if tmux.send_text(typed, session, agent):
+    typed_at_ms = int(time.time() * 1000)
+    if tmux.send_text(typed, session, agent) and claude_took(agent, typed, typed_at_ms):
         transport.write_event("message", payload, via="daemon", typed=typed)
         if turn_watch is not None:
             # Watched by the main loop: a prompt the agent refuses without starting a
@@ -195,11 +196,50 @@ def forward_text(transport: RelayTransport, session: str, agent: str, text: str,
         return True
     transport.expect_typed(typed, None)
     _late[session] = (typed, payload)  # tmux.late_text looks for it a while longer
-    log(f"message NOT delivered after {tmux.SEND_ATTEMPTS} attempts: {text[:60]!r}", err=True)
+    log(f"message NOT delivered: {text[:60]!r}", err=True)
     return False
 
 
 _late: dict[str, tuple[str, dict]] = {}  # session -> the prompt reported as not delivered
+
+# How long Claude may take to record a typed prompt in its history (it does at once; a
+# computer that is asleep with its lid closed or very busy is given longer).
+TAKEN_WAIT_S = 10.0
+TAKEN_WAIT_BUSY_S = 45.0
+_history_works = False  # Claude's history confirmed a prompt of this daemon at least once
+
+
+def claude_took(agent: str, typed: str, typed_at_ms: int) -> bool:
+    """After the input emptied on Enter: did Claude take the prompt? An empty input is not
+    proof (2026-12-14, the articles session: an idle Claude showed an empty input and the
+    prompt was in neither its transcript nor its history). Claude records every prompt it
+    accepts in its history at once, so the history is waited for.
+
+    True for the other agents, and whenever the history cannot tell: no history file, or
+    no prompt of this daemon confirmed by it yet (a Claude that keeps none must not make
+    every prompt look lost)."""
+    global _history_works
+    if agent != "claude":
+        return True
+    wait = TAKEN_WAIT_BUSY_S if tmux.computer_is_busy() else TAKEN_WAIT_S
+    deadline = time.monotonic() + wait
+    while True:
+        seen = claude_history.prompt_recorded(typed, typed_at_ms)
+        if seen is None:
+            return True
+        if seen:
+            _history_works = True
+            return True
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.3)
+    if not _history_works:
+        log(f"Claude's history does not show the prompt after {int(wait)} s; it has confirmed none "
+            "of this session's prompts yet, so the prompt counts as delivered")
+        return True
+    log(f"Claude did not take the prompt: the input emptied, but its history does not show it after "
+        f"{int(wait)} s: {typed[:60]!r}", err=True)
+    return False
 
 
 def deliver_late(transport: RelayTransport, session: str) -> bool:

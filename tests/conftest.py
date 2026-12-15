@@ -52,3 +52,11 @@ def _never_the_real_state_dir(tmp_path_factory, monkeypatch):
     `aaw link` re-reads the settings after saving the relay, and printed this machine's real
     pairing payload). A test that sets AAW_STATE_DIR itself overrides this one."""
     monkeypatch.setenv("AAW_STATE_DIR", str(tmp_path_factory.mktemp("aaw-state")))
+
+
+@pytest.fixture(autouse=True)
+def _never_the_real_claude_history(tmp_path_factory, monkeypatch):
+    """No test reads the developer's own Claude history (the daemon checks it to confirm
+    that Claude took a prompt). An empty config folder has none, which reads as "cannot
+    tell", so a typed prompt counts as delivered as before."""
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path_factory.mktemp("claude-config")))
