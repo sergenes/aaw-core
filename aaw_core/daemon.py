@@ -25,7 +25,7 @@ import sys
 import time
 from pathlib import Path
 
-from aaw_core import __version__
+from aaw_core import __version__, answer_backstop
 from aaw_core.config import Settings, load_settings
 from aaw_core.hooks import on_stop_claude
 from aaw_core.hooks.common import (
@@ -183,6 +183,8 @@ def forward_text(transport: RelayTransport, session: str, agent: str, text: str,
     payload = {"role": "user", "content": text, "agent": agent, **(sender or {})}
     if command_id:
         payload["command_id"] = command_id
+    # The last turn's answer is settled before a new prompt makes it the older one.
+    _answer_watch.check(transport, agent, log, now=True)
     deliver_late(transport, session)  # an earlier prompt still in the input goes first, alone
     # The agent's prompt hook reports the same prompt and may be first: it writes this entry.
     transport.expect_typed(typed, payload)
@@ -200,6 +202,9 @@ def forward_text(transport: RelayTransport, session: str, agent: str, text: str,
 
 
 _late: dict[str, tuple[str, dict]] = {}  # session -> the prompt reported as not delivered
+# Claude's answers reach the phones through its Stop hook; one the hook could not deliver
+# (cancelled on a sleeping Mac, 2026-12-15) is written by the daemon (answer_backstop).
+_answer_watch = answer_backstop.TurnWatch()
 
 
 def deliver_late(transport: RelayTransport, session: str) -> bool:
@@ -1193,8 +1198,14 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                                 log("agent at the idle prompt; wrote idle")
                             except Exception as e:  # noqa: BLE001
                                 log(f"idle status write failed: {e}", err=True)
+                            if agent == "claude":
+                                _answer_watch.turn_ended(answer_backstop.HOOK_GRACE_S,
+                                                         answer_backstop.claude_answer_reader(settings, project_id),
+                                                         settings)
                     else:
                         idle_since, idle_written = None, False
+                if agent == "claude":
+                    _answer_watch.check(transport, agent, log)
 
                 # ── Claude API retry loop: no Stop hook fires while retrying ─
                 if agent == "claude":
