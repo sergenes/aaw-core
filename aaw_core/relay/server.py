@@ -84,8 +84,9 @@ somebody else started (``notify_pause``, kept per phone token and session). A tu
 belongs to whoever sent the prompt that started it: a guest (its share id), else the
 owner, whether the prompt came from an unscoped phone, was typed at the computer or
 was sent by the computer's own tools (0.1.19: the owner at the keyboard is the owner;
-0.1.18 counted that as nobody's turn and rang a paused guest for it). Only a scheduled
-prompt is nobody's: it notifies everyone. The relay reads the turn from the feed: the
+0.1.18 counted that as nobody's turn and rang a paused guest for it). A scheduled prompt
+is the turn of whoever scheduled it (0.1.35; before, it was nobody's and notified
+everyone). The relay reads the turn from the feed: the
 last user message that is not an answer, by its ``from`` and its ``command_id``. A
 paused phone is not pushed an event of somebody else's turn, and its live sockets
 receive that event with ``quiet: true`` so the app posts no banner of its own. The
@@ -211,7 +212,7 @@ RELAY_COMMAND_FIELDS = (*SENDER_FIELDS, "via")
 
 # Whose turn it is (0.1.18), for a phone that paused a shared session's notifications:
 # a guest's share id, OWNER_TURN for the owner (a phone of theirs, or the computer's
-# keyboard and tools), EVERYONES_TURN for a scheduled prompt and an empty feed.
+# keyboard and tools), EVERYONES_TURN for an empty feed.
 OWNER_TURN = "owner"
 EVERYONES_TURN = ""
 
@@ -917,8 +918,8 @@ class Relay:
             found = await self._fetchone("SELECT doc FROM commands WHERE id=? AND computer_id=?",
                                          (command_id, computer_id))
             command = json.loads(found["doc"]) if found else None
-        if command is not None and command.get("deliver_at"):
-            return EVERYONES_TURN  # a scheduled prompt: nobody is holding a phone for it
+        # A scheduled prompt is the turn of whoever scheduled it, like any prompt (0.1.35:
+        # until then it was nobody's and rang every phone, paused or not).
         sender = prompt.get("from") or (command or {}).get("from")
         if isinstance(sender, str) and sender:
             return sender
@@ -929,7 +930,7 @@ class Relay:
     async def _quiet_tokens(self, computer_id: str, project_id: str, before_seq: int | None = None) -> set[str]:
         """The phone tokens that are not to be notified of this session's current turn:
         those that paused it, minus whoever started the turn. Empty for a turn that is
-        nobody's (a scheduled prompt)."""
+        nobody's (an empty feed)."""
         rows = await self._fetchall(
             "SELECT p.token, d.scope FROM pauses p JOIN devices d ON d.token=p.token"
             " WHERE p.computer_id=? AND p.project_id=?", (computer_id, project_id))

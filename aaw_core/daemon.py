@@ -25,7 +25,7 @@ import sys
 import time
 from pathlib import Path
 
-from aaw_core import __version__
+from aaw_core import __version__, answer_backstop
 from aaw_core.config import Settings, load_settings
 from aaw_core.hooks import on_stop_claude
 from aaw_core.hooks.common import (
@@ -39,7 +39,7 @@ from aaw_core.hooks.on_stop_cursor import response_from_transcript as cursor_res
 from aaw_core.hooks.on_stop_cursor import session_id_of as cursor_session_id_of
 from aaw_core.hooks.on_stop_cursor import session_model as cursor_session_model
 from aaw_core.hooks.on_subagent import reconcile_subagents, update_subagents
-from aaw_core.host import detect, tmux, usage
+from aaw_core.host import claude_history, detect, tmux, usage
 from aaw_core.host.identity import load_identity
 from aaw_core.transport.base import typed_for
 from aaw_core.transport.relay import RelayTransport
@@ -183,10 +183,13 @@ def forward_text(transport: RelayTransport, session: str, agent: str, text: str,
     payload = {"role": "user", "content": text, "agent": agent, **(sender or {})}
     if command_id:
         payload["command_id"] = command_id
+    # The last turn's answer is settled before a new prompt makes it the older one.
+    _answer_watch.check(transport, agent, log, now=True)
     deliver_late(transport, session)  # an earlier prompt still in the input goes first, alone
     # The agent's prompt hook reports the same prompt and may be first: it writes this entry.
     transport.expect_typed(typed, payload)
-    if tmux.send_text(typed, session, agent):
+    typed_at_ms = int(time.time() * 1000)
+    if tmux.send_text(typed, session, agent) and claude_took(agent, typed, typed_at_ms):
         transport.write_event("message", payload, via="daemon", typed=typed)
         if turn_watch is not None:
             # Watched by the main loop: a prompt the agent refuses without starting a
@@ -195,11 +198,53 @@ def forward_text(transport: RelayTransport, session: str, agent: str, text: str,
         return True
     transport.expect_typed(typed, None)
     _late[session] = (typed, payload)  # tmux.late_text looks for it a while longer
-    log(f"message NOT delivered after {tmux.SEND_ATTEMPTS} attempts: {text[:60]!r}", err=True)
+    log(f"message NOT delivered: {text[:60]!r}", err=True)
     return False
 
 
 _late: dict[str, tuple[str, dict]] = {}  # session -> the prompt reported as not delivered
+# Claude's answers reach the phones through its Stop hook; one the hook could not deliver
+# (cancelled on a sleeping Mac, 2026-12-15) is written by the daemon (answer_backstop).
+_answer_watch = answer_backstop.TurnWatch()
+
+# How long Claude may take to record a typed prompt in its history (it does at once; a
+# computer that is asleep with its lid closed or very busy is given longer).
+TAKEN_WAIT_S = 10.0
+TAKEN_WAIT_BUSY_S = 45.0
+_history_works = False  # Claude's history confirmed a prompt of this daemon at least once
+
+
+def claude_took(agent: str, typed: str, typed_at_ms: int) -> bool:
+    """After the input emptied on Enter: did Claude take the prompt? An empty input is not
+    proof (2026-12-14, the articles session: an idle Claude showed an empty input and the
+    prompt was in neither its transcript nor its history). Claude records every prompt it
+    accepts in its history at once, so the history is waited for.
+
+    True for the other agents, and whenever the history cannot tell: no history file, or
+    no prompt of this daemon confirmed by it yet (a Claude that keeps none must not make
+    every prompt look lost)."""
+    global _history_works
+    if agent != "claude":
+        return True
+    wait = TAKEN_WAIT_BUSY_S if tmux.computer_is_busy() else TAKEN_WAIT_S
+    deadline = time.monotonic() + wait
+    while True:
+        seen = claude_history.prompt_recorded(typed, typed_at_ms)
+        if seen is None:
+            return True
+        if seen:
+            _history_works = True
+            return True
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.3)
+    if not _history_works:
+        log(f"Claude's history does not show the prompt after {int(wait)} s; it has confirmed none "
+            "of this session's prompts yet, so the prompt counts as delivered")
+        return True
+    log(f"Claude did not take the prompt: the input emptied, but its history does not show it after "
+        f"{int(wait)} s: {typed[:60]!r}", err=True)
+    return False
 
 
 def deliver_late(transport: RelayTransport, session: str) -> bool:
@@ -817,7 +862,8 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
         status = start_status(new_agent or not is_reconnect, stored.get("status"))
         transport.set_project_status(status, pending_question_id="" if not is_reconnect else None)
         transport.update_computer(status="running", daemon_version=__version__)
-        transport.update_project(project_path=transport.encrypt_field(str(project_dir)), agent=agent)
+        transport.update_project(project_path=transport.encrypt_field(str(project_dir)), agent=agent,
+                                 agent_variant=usage.agent_variant(agent))
     except Exception as e:  # noqa: BLE001
         log(f"init failed: {e}", err=True)
 
@@ -835,6 +881,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
     perm_menu = False  # the prompt on screen is a menu the user opened, not a tool approval
     perm_arrows = False  # another agent's menu: answered by walking the cursor
     perm_answer_text = ""  # a list answered by typing a command ("/model {}", scoot)
+    perm_option_keys: list = []  # the keys for each option, when the screen names them (scoot)
     scoot_model_seen = ""  # the model scoot's status bar showed last
     # The agent's "trust this folder" dialog (first open of a folder: Claude, Gemini, Grok)
     trust_question_id: str | None = None
@@ -1064,6 +1111,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                     perm_menu = bool(perm.get("menu"))
                     perm_arrows = bool(perm.get("arrows"))
                     perm_answer_text = perm.get("answer_text") or ""
+                    perm_option_keys = perm.get("option_keys") or []
                     replaced = perm_question_id  # a card for the menu this one replaced
                     if may_auto_approve(perm):
                         tmux.send_keys(session, "1")  # first option: Yes
@@ -1193,8 +1241,14 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                                 log("agent at the idle prompt; wrote idle")
                             except Exception as e:  # noqa: BLE001
                                 log(f"idle status write failed: {e}", err=True)
+                            if agent == "claude":
+                                _answer_watch.turn_ended(answer_backstop.HOOK_GRACE_S,
+                                                         answer_backstop.claude_answer_reader(settings, project_id),
+                                                         settings)
                     else:
                         idle_since, idle_written = None, False
+                if agent == "claude":
+                    _answer_watch.check(transport, agent, log)
 
                 # ── Claude API retry loop: no Stop hook fires while retrying ─
                 if agent == "claude":
@@ -1319,7 +1373,10 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                         turn_watch["slash_since"] = time.monotonic()
                         key = [typed]
                     else:
-                        key = answer_keys(index, perm_cursor, arrows=perm_arrows)
+                        if perm_option_keys and index < len(perm_option_keys):
+                            key = list(perm_option_keys[index])
+                        else:
+                            key = answer_keys(index, perm_cursor, arrows=perm_arrows)
                         for k in key:  # one call per key: a TUI can drop keys bundled in one call
                             tmux.send_keys(session, k)
                             if len(key) > 1:
@@ -1436,6 +1493,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                             perm_hash, perm_options, perm_cursor = stuck["hash"], stuck["options"], stuck.get("cursor")
                             perm_menu, perm_arrows = bool(stuck.get("menu")), bool(stuck.get("arrows"))
                             perm_answer_text = stuck.get("answer_text") or ""
+                            perm_option_keys = stuck.get("option_keys") or []
                             log(f"phone active: forwarded the stuck prompt ({perm_question_id[:8]})")
                 backoff_until = 0.0
             except Exception as e:  # noqa: BLE001

@@ -149,19 +149,29 @@ def test_a_prompt_typed_at_the_computer_is_the_owners_turn(relay):
     comp.__exit__(None, None, None)
 
 
-def test_a_scheduled_prompt_and_an_empty_feed_notify_everyone(relay):
+def test_an_empty_feed_notifies_everyone_and_a_scheduled_prompt_its_scheduler(relay):
+    """The user's decision, 2026-12-07: a scheduled prompt notifies only the phone that
+    scheduled it, among the phones that paused the session (0.1.18 to 0.1.34 rang all)."""
     comp = offline_turns(relay, owner_paused=True, guest_paused=True)
     comp.send_json({"type": "event", "project_id": "proj", "event": alert("n0")})  # no prompt in the feed yet
     barrier(comp)
     assert sorted(pushed(relay)) == sorted([(OWNER_PUSH, "n0"), (GUEST_PUSH, "n0")])
     relay.push.calls.clear()
-    # scheduled from a phone: nobody is holding a phone for it when it runs
+    # scheduled by the guest: the guest's turn, so the owner who paused is spared
     with relay.websocket_connect("/v1/ws") as guest:
         hello_phone(guest, "gtok")
         turn(comp, guest, "g1", deliver_at=5, status="scheduled")
     comp.send_json({"type": "event", "project_id": "proj", "event": alert("n3")})
     barrier(comp)
-    assert sorted(pushed(relay)) == sorted([(OWNER_PUSH, "n3"), (GUEST_PUSH, "n3")])
+    assert pushed(relay) == [(GUEST_PUSH, "n3")]
+    relay.push.calls.clear()
+    # scheduled by the owner: the owner's turn, so the guest who paused is spared
+    with relay.websocket_connect("/v1/ws") as owner:
+        hello_phone(owner, "ptok")
+        turn(comp, owner, "o1", deliver_at=5, status="scheduled")
+    comp.send_json({"type": "event", "project_id": "proj", "event": alert("n4")})
+    barrier(comp)
+    assert pushed(relay) == [(OWNER_PUSH, "n4")]
     comp.__exit__(None, None, None)
 
 
