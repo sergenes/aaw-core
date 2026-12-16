@@ -549,6 +549,7 @@ def _model_session():
     s.requests, s.current, s.finished = deque(), None, False
     s.models, s.model_card, s.model_asked = [], None, {}
     s.prompts_waiting, s.in_turn, s.last_turn_event, s.marked_working = 0, False, 0.0, False
+    s.answer_watch = appdaemon.answer_backstop.TurnWatch()
     return s
 
 

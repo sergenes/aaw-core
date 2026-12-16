@@ -39,6 +39,16 @@ from aaw_core.transport.relay import RelayTransport
 HEARTBEAT_EVERY = 60
 WATCHDOG_EVERY = 30
 STOPPED_STREAK = 4  # ~2 min at the watchdog cadence before a missing session is written stopped
+# A scheduled prompt whose time came while its session was stopped is marked expired once
+# a restart could no longer deliver it (the daemon delivers one up to this late, see
+# daemon.STALE_COMMAND_S), so the phones stop showing it as waiting (2026-12-07).
+SCHEDULED_EXPIRE_AFTER_S = 30 * 60
+EXPIRE_CHECK_EVERY = 300
+# The check holds the session lock, which a phone's "start session" waits for: one round
+# asks the relay about stopped sessions for at most this long, each request with a short
+# timeout, and the next round goes on where this one stopped.
+EXPIRE_BUDGET_S = 5.0
+EXPIRE_REQUEST_TIMEOUT_S = 5.0
 STUCK_COMMAND_AGE = 90
 SLOW_DUTY_S = 2.0  # a watchdog duty slower than this is logged, so a slow relay or tmux shows up
 # Requests that start or stop a daemon share the session lock with the watchdog's duties;
@@ -76,6 +86,8 @@ class Supervisor:
         self.enc_key = read_key(settings)
         self.cache: dict[str, dict] = {}  # project id -> {status, agent, path, pending_question_id}
         self.missing_streak: dict[str, int] = {}
+        self.expire_checked_at = 0.0
+        self.expire_queue: list[str] = []  # stopped sessions this cycle has yet to check
         self.pending_since: dict[str, float] = {}
         self.alerted_questions: set[str] = set()
         self.computer_name = settings.computer_name
@@ -218,6 +230,43 @@ class Supervisor:
                 pid, {"status": "stopped", "last_event_ts": int(time.time()), "pending_question_id": ""})
             data["status"] = "stopped"
         self.missing_streak = {k: v for k, v in self.missing_streak.items() if k in tracked}
+
+    def expire_scheduled(self, now: float | None = None) -> None:
+        """Mark the scheduled prompts of stopped sessions expired once their time is past
+        what a restart could still deliver: ``status: "expired"``, through the command
+        update every phone already follows. It is not consumed, so a phone that reloads
+        still lists it, marked, until the user deletes it; the daemon skips it.
+
+        One round spends at most EXPIRE_BUDGET_S on the relay (it runs under the session
+        lock); the sessions it did not reach are checked first in the next round."""
+        now = time.time() if now is None else now
+        if now - self.expire_checked_at < EXPIRE_CHECK_EVERY:
+            return
+        self.expire_checked_at = now
+        live = {s.project for s in sessions.list_sessions()}
+        stopped = sorted(pid for pid, data in self.cache.items()
+                         if pid not in live and data.get("status") == "stopped")
+        queue = [pid for pid in self.expire_queue if pid in stopped] or stopped
+        started = time.monotonic()
+        while queue:
+            pid = queue.pop(0)
+            try:
+                docs = self.transport.list_commands(pid, timeout=EXPIRE_REQUEST_TIMEOUT_S)
+            except Exception as e:  # noqa: BLE001 - the relay may be away; try again next round
+                self.log(f"expire check stopped at {pid}: {e}")
+                queue.insert(0, pid)
+                break
+            for d in docs:
+                due = (d.get("deliver_at") or 0) / 1000
+                if (d.get("type") != "command" or not due or d.get("consumed")
+                        or d.get("status") in ("canceled", "expired")):
+                    continue
+                if now - due >= SCHEDULED_EXPIRE_AFTER_S:
+                    self.transport.update_command_fields(pid, d["id"], {"status": "expired"})
+                    self.log(f"scheduled prompt {d['id'][:8]} of {pid} expired: the session was stopped at its time")
+            if time.monotonic() - started >= EXPIRE_BUDGET_S:
+                break
+        self.expire_queue = queue
 
     def restart_stuck(self) -> None:
         """A live session whose oldest unconsumed command is old has a wedged daemon."""
@@ -645,7 +694,7 @@ class Supervisor:
                 self.refresh_cache()
                 # Pressure first, so memory_critical is current before restart_stuck reads it.
                 for duty in (self.check_memory_pressure, self.restart_orphans, self.reconcile_stopped,
-                             self.restart_stuck, self.check_waiting_alerts):
+                             self.restart_stuck, self.check_waiting_alerts, self.expire_scheduled):
                     # A clock that stops while the computer sleeps: with the lid closed a
                     # duty that began before the nap was logged as taking two hours.
                     started = time.monotonic()

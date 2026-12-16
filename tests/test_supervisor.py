@@ -23,6 +23,9 @@ class FakeTransport:
         self.computer_updates: list[dict] = []
         self.project_writes: list[tuple[str, dict]] = []
         self.commands: dict[str, list] = {}
+        self.command_updates: list[tuple[str, str, dict]] = []
+        self.commands_asked: list[str] = []
+        self.commands_failing: set[str] = set()
         self.notifications: list[tuple[str, str]] = []
         self.requests = None  # a queue.Queue when a test feeds phone requests
         self.responses: list[tuple[str, dict]] = []
@@ -39,11 +42,17 @@ class FakeTransport:
     def list_projects(self):
         return self.projects
 
-    def list_commands(self, project_id):
+    def list_commands(self, project_id, timeout=None):
+        if project_id in self.commands_failing:
+            raise TimeoutError("relay away")
+        self.commands_asked.append(project_id)
         return self.commands.get(project_id, [])
 
     def set_project_fields(self, project_id, fields):
         self.project_writes.append((project_id, fields))
+
+    def update_command_fields(self, project_id, command_id, fields):
+        self.command_updates.append((project_id, command_id, fields))
 
     def mirror_projects(self, docs):
         self.mirrored = docs
@@ -558,3 +567,50 @@ def test_platform_name_per_os(monkeypatch):
         monkeypatch.setattr(supervisor.sys, "platform", plat)
         monkeypatch.setattr(compat, "WINDOWS", windows)
         assert supervisor.platform_name() == want
+
+
+def test_a_scheduled_prompt_of_a_stopped_session_expires_after_its_time(sup, monkeypatch):
+    """2026-12-07: a prompt scheduled for a session that was then stopped sat on the phones
+    as waiting forever. Once a restart could no longer deliver it, it is marked expired."""
+    from aaw_core.host import supervisor as sv
+    now = 1_000_000.0
+    due = lambda s: int((now - s) * 1000)  # due s seconds ago
+    sup.cache = {"stopped": {"status": "stopped"}, "live": {"status": "idle"}, "idle": {"status": "idle"}}
+    sup.transport.commands = {
+        "stopped": [{"id": "late", "type": "command", "deliver_at": due(sv.SCHEDULED_EXPIRE_AFTER_S + 1)},
+                    {"id": "recent", "type": "command", "deliver_at": due(60)},  # a restart still delivers it
+                    {"id": "future", "type": "command", "deliver_at": due(-3600)},
+                    {"id": "plain", "type": "command", "ts": due(9999)},  # not scheduled
+                    {"id": "gone", "type": "command", "deliver_at": due(9999), "status": "canceled"},
+                    {"id": "done", "type": "command", "deliver_at": due(9999), "status": "expired"}],
+        "live": [{"id": "running", "type": "command", "deliver_at": due(9999)}]}
+    monkeypatch.setattr(sessions, "list_sessions", lambda: [sessions.Session("aaw-live", "live", "/tmp", False)])
+    sup.expire_scheduled(now)
+    assert sup.transport.command_updates == [("stopped", "late", {"status": "expired"})]
+    sup.expire_scheduled(now + 10)  # not again before EXPIRE_CHECK_EVERY
+    assert len(sup.transport.command_updates) == 1
+
+
+def test_the_expire_check_keeps_to_its_time_budget_and_goes_on_next_round(sup, monkeypatch):
+    """It runs under the session lock that a phone's "start session" waits for: a round with
+    many stopped sessions stops at its budget, and the next round starts where it stopped."""
+    from aaw_core.host import supervisor as sv
+    monkeypatch.setattr(sv, "EXPIRE_BUDGET_S", 0.0)  # one relay request per round
+    monkeypatch.setattr(sessions, "list_sessions", list)
+    sup.cache = {p: {"status": "stopped"} for p in ("a", "b", "c")}
+    now = 1_000_000.0
+    for i in range(4):
+        sup.expire_scheduled(now + i * sv.EXPIRE_CHECK_EVERY)
+    assert sup.transport.commands_asked == ["a", "b", "c", "a"]
+
+
+def test_the_expire_check_stops_its_round_when_the_relay_is_away(sup, monkeypatch):
+    from aaw_core.host import supervisor as sv
+    monkeypatch.setattr(sessions, "list_sessions", list)
+    sup.cache = {p: {"status": "stopped"} for p in ("a", "b", "c")}
+    sup.transport.commands_failing = {"b"}
+    sup.expire_scheduled(1_000_000.0)
+    assert sup.transport.commands_asked == ["a"]  # c waits; b is asked first next round
+    sup.transport.commands_failing = set()
+    sup.expire_scheduled(1_000_000.0 + sv.EXPIRE_CHECK_EVERY)
+    assert sup.transport.commands_asked == ["a", "b", "c"]

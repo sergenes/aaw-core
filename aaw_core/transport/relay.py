@@ -433,6 +433,12 @@ class RelayTransport:
         reply = self._request({"type": "projects"})
         return reply.get("projects") or {}
 
+    def update_command_fields(self, project_id: str, command_id: str, fields: dict) -> None:
+        """Merge fields into any project's command (the supervisor's writes, such as an
+        expired scheduled prompt); the phones get them as a ``command_update``."""
+        self._send({"type": "command_update", "project_id": project_id, "command_id": command_id,
+                    "fields": fields})
+
     def list_commands(self, project_id: str, timeout: float = _REQUEST_TIMEOUT) -> list:
         """The unconsumed command documents of any project on this computer (raw, undecrypted)."""
         reply = self._request({"type": "commands", "project_id": project_id}, timeout)
@@ -450,7 +456,7 @@ class RelayTransport:
                     source: str | None = None) -> str:
         """Record an event in the local log and send it to the relay. ``via`` names the
         writer of a user message (``daemon`` or ``hook``) so a prompt both report lands in
-        the feed once; see ``LocalLog.append_user_message_once``. ``typed`` is the text
+        the feed once; see ``LocalLog.claim_typed`` and ``append_user_message_once``. ``typed`` is the text
         that went into the pane when it is not the content (a guest's prompt goes in
         behind a note of who wrote it); a writer that does not pass it, the hook, gets
         the entry the daemon noted for that text (``expect_typed``), so the feed entry is
@@ -460,17 +466,23 @@ class RelayTransport:
             print(f"[relay] rate limit: notification dropped (level={payload.get('level')})", flush=True)
             return ""
         echo = bool(via) and event_type == "message" and payload.get("role") == "user"
-        if echo and typed is None:
-            noted = self._log.expected(payload.get("content", ""), via)
-            if noted:
-                typed, payload = payload.get("content", ""), noted
+        claim = None
+        if echo:
+            claim = self._log.claim_typed(typed if typed is not None else payload.get("content", ""), via)
+            if claim is not None and typed is None and claim[0]:
+                typed, payload = payload.get("content", ""), claim[0]
         stored, entry = make_event(event_type, payload, self._enc_key)
         if event_type == "question":
             self._remember_question(stored["id"], payload.get("question", ""))
         if echo:
             if typed and typed != entry.get("content"):
                 entry["typed"] = typed  # local only: what the two writers are matched on
-            if not self._log.append_user_message_once(entry, via):
+            if claim is not None:
+                # A prompt the daemon typed: its note says which writer reported it first.
+                if not claim[1]:
+                    return ""  # the other writer already recorded this prompt
+                self._log.append({**entry, "via": via})
+            elif not self._log.append_user_message_once(entry, via):
                 return ""  # the other writer already recorded this prompt
         else:
             if source:

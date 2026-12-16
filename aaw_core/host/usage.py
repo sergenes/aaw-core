@@ -419,6 +419,18 @@ def fetch_usage_grok_any(transport, project_dir: Path) -> bool:
     return fetch_usage_grok(transport, project_dir) or fetch_usage_transcripts(transport, project_dir, "grok")
 
 
+GROK_BUILD = "grok-build"
+
+
+def agent_variant(agent: str) -> str:
+    """What a session's agent really is when its name says less: "grok-build" when `grok`
+    or `cursor-agent` is Grok Build (xAI's CLI that replaces both), else "". Published
+    as the session's ``agent_variant`` so the phones and the Mac app show Grok Build's
+    own badge (2026-12-07)."""
+    binary = {"grok": "grok", "cursor": "cursor-agent"}.get(agent)
+    return GROK_BUILD if binary and _is_grok_build(binary) else ""
+
+
 def _is_grok_build(command: str) -> bool:
     """`grok` or `cursor-agent` on the PATH is Grok Build's agent-host, which its installer
     links there (the file is agent-host-<version>-<platform>)."""

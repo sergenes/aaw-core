@@ -46,14 +46,14 @@ import uuid
 from collections import deque
 from pathlib import Path
 
-from aaw_core import __version__
+from aaw_core import __version__, answer_backstop
 from aaw_core.config import Settings
 from aaw_core.hooks import on_stop_claude
 from aaw_core.hooks.common import set_mobile_mode
 from aaw_core.hooks.on_pre_tool import OPTIONS as PERMISSION_OPTIONS
 from aaw_core.hooks.on_pre_tool import asks_for_itself, build_question
 from aaw_core.hooks.on_subagent import update_subagents
-from aaw_core.host import appsessions, tmux
+from aaw_core.host import appsessions, tmux, usage
 from aaw_core.transport.base import typed_for
 from aaw_core.transport.relay import RelayTransport
 
@@ -280,7 +280,8 @@ def run_app_session(settings: Settings, project_dir: Path, agent: str, project_i
         transport.init_local_log(is_reconnect)
         # What the session is goes before "idle": a reader that saw idle found no agent
         # yet (CI, Ubuntu with Python 3.13, 2026-12-06).
-        transport.update_project(project_path=transport.encrypt_field(str(project_dir)), agent=agent, app=True)
+        transport.update_project(project_path=transport.encrypt_field(str(project_dir)), agent=agent, app=True,
+                                 agent_variant=usage.agent_variant(agent))
         transport.set_project_status("idle", pending_question_id="")
         transport.update_computer(status="running", daemon_version=__version__)
     except Exception as e:  # noqa: BLE001
@@ -424,6 +425,9 @@ class AppSession:
         self.in_turn = False
         self.last_turn_event = 0.0  # the last prompt handed over or turn finished
         self.marked_working = False
+        # The turn's answer reaches the phones through the Stop hook; if the hook could not
+        # (cancelled on a sleeping Mac, 2026-12-15), the daemon writes it from `result`.
+        self.answer_watch = answer_backstop.TurnWatch()
 
     # ── is the agent working ───────────────────────────────────────────────
 
@@ -497,6 +501,7 @@ class AppSession:
             self.on_message(msg)
             if self.finished:
                 return
+        self.answer_watch.check(self.transport, self.agent, log, settings=self.settings)
         if self.current is None and self.requests:
             self.current = self.requests.popleft()
             self.ask(self.current)
@@ -539,7 +544,10 @@ class AppSession:
             if self.current is None and not self.requests:
                 # The turn is over. The Stop hook has written the answer and its summary;
                 # the status is written here too, for a turn whose hook did not run.
+                was_local = self.local_command is not None
                 self.command_answered(str(msg.get("result") or ""))
+                if not was_local and not msg.get("is_error") and msg.get("subtype", "success") == "success":
+                    self.answer_watch.turn_ended(answer_backstop.APP_HOOK_GRACE_S, str(msg.get("result") or ""))
                 self.transport.set_project_status("idle")
 
     def on_agent_exit(self) -> None:
@@ -728,6 +736,7 @@ class AppSession:
         log(f"{command}: its answer written ({len(result)} chars)")
 
     def deliver(self, text: str, cmd: dict) -> None:
+        self.answer_watch.check(self.transport, self.agent, log, now=True, settings=self.settings)  # the last turn first
         sender = self.transport.sender_of(cmd)
         typed = typed_for(text, sender)
         payload = {"role": "user", "content": text, "agent": self.agent, **(sender or {})}
