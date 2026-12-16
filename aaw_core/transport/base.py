@@ -200,6 +200,9 @@ def select_deliverable(commands: list[dict], key_b64: str | None, at_ms: int | N
     - ``deliverable``: commands due now, oldest first, with ``payload.args`` decrypted;
       answers are excluded (they are consumed by the question flow, not the daemon).
     - ``canceled``: commands with ``status == "canceled"`` that should be consumed without running.
+    - a scheduled prompt marked ``status == "expired"`` (its time came while the session
+      was stopped) is neither run nor consumed: it stays on the phones, marked, until the
+      user deletes it.
     - a future-dated ``deliver_at`` leaves the command queued until its time, on this
       computer's clock, so an agent can be prompted overnight when its quota resets.
     """
@@ -213,6 +216,8 @@ def select_deliverable(commands: list[dict], key_b64: str | None, at_ms: int | N
             continue
         if doc.get("status") == "canceled":
             canceled.append(doc)
+            continue
+        if doc.get("status") == "expired":
             continue
         deliver_at = doc.get("deliver_at")
         if deliver_at and deliver_at > at_ms:

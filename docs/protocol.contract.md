@@ -41,7 +41,7 @@ The plaintext copy of every event is appended to `<state dir>/sessions/<session 
 
 ```
 {"id": "<hex>", "type": "command" | "answer", "ts": <epoch ms>, "consumed": false,
- "payload": {...}, "deliver_at"?: <epoch ms>, "status"?: "scheduled" | "canceled" | "done" | "failed"}
+ "payload": {...}, "deliver_at"?: <epoch ms>, "status"?: "scheduled" | "canceled" | "done" | "failed" | "expired"}
 ```
 
 - A prompt: `payload = {"command": "text", "args": "", "args_enc": <encrypted>, "source": "phone" | "cli"}`.
@@ -52,6 +52,7 @@ The plaintext copy of every event is appended to `<state dir>/sessions/<session 
   Since 0.1.17 a phone may add `question_enc`, the question's text as it showed it, encrypted like the answer: the computer quotes it in the answer's echo when it no longer holds the question itself (the daemon restarted in between). The relay stores it untouched.
 - A scheduled prompt carries `deliver_at`; the daemon leaves it queued until then and reports `scheduled_count` and `next_scheduled_at` on the project document.
   `status: "canceled"` withdraws it.
+  `status: "expired"` (0.1.35) is written by the supervisor when the prompt's time passed while its session was stopped, once a restart could no longer deliver it (30 minutes after `deliver_at`). The command stays unconsumed, so the phones still list it, marked as expired, until the user deletes it; the daemon neither runs nor consumes it.
 - Consuming a command sets `consumed: true` and `status: done | failed` through a `command_update`; the relay stops replaying it.
 - Who sent it, since 0.1.16: the relay stores and forwards a guest's command with `from` (the share id, the `id` of its row in `shares`), `from_label_enc` (the label its owner set with `share`, still encrypted; absent when there is none) and `from_platform`.
   The relay writes these and a phone cannot: whatever a phone puts in them is dropped, and the owner's commands carry none.
@@ -80,6 +81,7 @@ Merged field by field (`state` frames); the phone renders the session card from 
 | `pending_question_id` | the event id of the open question, or `""` |
 | `auto_approve` | phone-set: yes/no permission prompts are answered "yes" by the daemon |
 | `app` | `true` for an app session: the agent runs with no terminal, driven by `aaw_core.appdaemon` through its machine interface (Claude Code only, for now). Absent for a terminal session. A phone need not read it: the feed, the cards and the commands are the same. |
+| `agent_variant` | 0.1.35: what the session's agent really is when `agent` says less. `"grok-build"` when a session started as `grok` or `cursor` runs Grok Build (xAI's CLI that replaces both; the command resolves to its `agent-host` program); `""` otherwise. Plaintext metadata, written as the daemon starts. The phones and the Mac app show Grok Build's own badge for it; an older phone ignores it and keeps the badge of `agent`. |
 | `pending_message` | a prompt queued while a dialog was open (encrypted by the writer; the daemon wrote its own in the clear until 0.1.16) |
 | `pending_command_id` | since 0.1.18, the id of the command that carried `pending_message`, so its echo names its command like any other prompt's |
 | `pending_from`, `pending_from_label_enc`, `pending_from_platform` | since 0.1.16, who queued `pending_message`: the relay stamps them when a guest sets it through `state` and empties them when the owner's phone does; the daemon writes them itself when it queues a command, and clears them once the message is typed |
@@ -115,6 +117,7 @@ Each `aaw link` mints a new token; earlier ones keep working.
 A guest QR (session sharing, phones 2.13 with a 0.1.13 relay) is the same payload with one more field, `"scope": "<project_id>"`, shown by the owner's phone, which holds the key and the relay URL already.
 The owner's phone generates the token and registers it with `share` before showing the QR.
 The guest app treats the computer as a shared session: that one session, no folder browsing, no new sessions.
+Since phones 2.20 the guest QR also carries `"owner_plan"`: `"free"`, `"personal"` or `"pro"`, the owner's plan when the QR was shown. The guest's phone applies that plan's attachment limit to the shared session instead of its own; a guest QR without it (an older owner phone) leaves the guest's own plan in force. The relay never sees it.
 
 ## 7. Relay frames
 
@@ -138,7 +141,8 @@ A relay before 0.1.18 answers `error {message: "unknown frame type 'notify_pause
 While paused, the phone is notified only of the turns it started itself.
 A turn belongs to whoever sent the prompt that started it, and the relay reads that from the feed: the last `message` with `role: user` and no `question_id` (an answer starts no turn).
 With a `from` it is that guest's turn; otherwise it is the owner's, whether the prompt came from an unscoped phone (every unscoped phone is the owner), was typed at the computer or was sent by the computer's own tools.
-Only a scheduled prompt (`deliver_at`) and a feed with no prompt yet are nobody's, and everyone is notified whatever they paused.
+A feed with no prompt yet is nobody's, and everyone is notified whatever they paused.
+A scheduled prompt (`deliver_at`) is the turn of whoever scheduled it, like any prompt (0.1.35; from 0.1.18 to 0.1.34 it was nobody's and notified everyone).
 0.1.18 also counted a prompt typed at the computer as nobody's, so a guest who paused was still rung for everything the owner typed at the keyboard; fixed in 0.1.19.
 Without `project_id` (and without `paused`), since 0.1.19, `notify_pause {req}` is answered with `notify_pause {req, paused_projects: [project ids]}`, the sessions this phone has paused, for the marks in its list of sessions; 0.1.18 answers `error {message: "invalid pause", req}`.
 For an event of somebody else's turn that would wake a phone (a `question`, a `notification` at `success`, `error` or `warning`), a paused phone gets no push, and its live sockets receive the `event` frame with `quiet: true`: the app shows it in the feed and posts no banner.

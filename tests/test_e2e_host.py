@@ -485,7 +485,9 @@ def test_a_killed_agent_is_reported_stopped_and_a_prompt_is_refused_at_once(host
 
         assert _poll_until(lambda: status() == "stopped", timeout=20), status()
         local = settings.sessions_dir / f"{SESSION_ID}.jsonl"
-        assert _poll_until(lambda: "is no longer running" in local.read_text(encoding="utf-8"), timeout=10)
+        # The status is written before the feed's first line: the file may not be there yet.
+        assert _poll_until(lambda: local.exists() and "is no longer running" in local.read_text(encoding="utf-8"),
+                           timeout=10)
         time.sleep(4)  # it stays stopped: the stale ❯ is not read as the idle prompt again
         assert status() == "stopped"
         assert local.read_text(encoding="utf-8").count("is no longer running") == 1

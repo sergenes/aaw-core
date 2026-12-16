@@ -862,7 +862,8 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
         status = start_status(new_agent or not is_reconnect, stored.get("status"))
         transport.set_project_status(status, pending_question_id="" if not is_reconnect else None)
         transport.update_computer(status="running", daemon_version=__version__)
-        transport.update_project(project_path=transport.encrypt_field(str(project_dir)), agent=agent)
+        transport.update_project(project_path=transport.encrypt_field(str(project_dir)), agent=agent,
+                                 agent_variant=usage.agent_variant(agent))
     except Exception as e:  # noqa: BLE001
         log(f"init failed: {e}", err=True)
 

@@ -433,6 +433,12 @@ class RelayTransport:
         reply = self._request({"type": "projects"})
         return reply.get("projects") or {}
 
+    def update_command_fields(self, project_id: str, command_id: str, fields: dict) -> None:
+        """Merge fields into any project's command (the supervisor's writes, such as an
+        expired scheduled prompt); the phones get them as a ``command_update``."""
+        self._send({"type": "command_update", "project_id": project_id, "command_id": command_id,
+                    "fields": fields})
+
     def list_commands(self, project_id: str, timeout: float = _REQUEST_TIMEOUT) -> list:
         """The unconsumed command documents of any project on this computer (raw, undecrypted)."""
         reply = self._request({"type": "commands", "project_id": project_id}, timeout)

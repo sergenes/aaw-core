@@ -101,3 +101,16 @@ def test_counts_dated_by_session_say_so(home):
     (state / "a.json").write_text(json.dumps(old), encoding="utf-8")
     report = _report("scoot", Path("/w/proj"))
     assert "In sessions used today: 30 messages" in report and "Today:" not in report
+
+
+def test_grok_build_is_named_as_the_sessions_variant(home, monkeypatch):
+    """The phones and the Mac app show Grok Build's own badge for a session started as
+    grok or cursor when that command is Grok Build (2026-12-07)."""
+    agent_host = home / "agent-host-2.0.13-macos-aarch64"
+    agent_host.write_text("")
+    monkeypatch.setattr(usage.shutil, "which", lambda command: str(agent_host) if command in ("grok", "cursor-agent")
+                        else None)
+    assert usage.agent_variant("grok") == "grok-build" and usage.agent_variant("cursor") == "grok-build"
+    assert usage.agent_variant("claude") == ""
+    monkeypatch.setattr(usage.shutil, "which", lambda command: "/usr/local/bin/grok")
+    assert usage.agent_variant("grok") == ""  # the old Grok CLI
