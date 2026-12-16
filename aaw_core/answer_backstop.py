@@ -120,6 +120,8 @@ class TurnWatch:
             return False
         response, self.due, self.response = self.response, None, None
         try:
+            if answer_written(transport):
+                return False  # the hook delivered, as nearly always: nothing is read
             got = response() if callable(response) else response
             text, at_ms = got if isinstance(got, tuple) else (got, None)
             return post_if_missing(transport, agent, text or "", log, settings or self.settings, at_ms)
@@ -133,7 +135,7 @@ def claude_answer_reader(settings, project_id: str):
     wrote it, from the Claude transcript a hook of this session last named
     (hooks/on_subagent.remember_transcript). ("", None) when there is none."""
     def read() -> tuple[str, int | None]:
-        from aaw_core.hooks.on_stop_claude import _latest_real_entry, response_from_transcript
+        from aaw_core.hooks.on_stop_claude import _latest_real_entry, entry_text
         from aaw_core.hooks.on_subagent import transcript_file
         try:
             path = transcript_file(settings, project_id).read_text(encoding="utf-8").strip()
@@ -141,8 +143,8 @@ def claude_answer_reader(settings, project_id: str):
             return "", None
         if not path:
             return "", None
-        entry = _latest_real_entry(path) or {}
-        return response_from_transcript(path), _iso_ms(str(entry.get("timestamp") or ""))
+        entry = _latest_real_entry(path)  # one read, of the transcript's end
+        return entry_text(entry), _iso_ms(str((entry or {}).get("timestamp") or ""))
     return read
 
 
