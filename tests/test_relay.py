@@ -1081,3 +1081,24 @@ def test_a_socket_another_task_found_closed_ends_its_handler_quietly(tmp_path, m
         rt.stop(flush_timeout=0)
         server.should_exit = True
         thread.join(timeout=5)
+
+
+def test_stats_count_who_is_connected_and_only_answer_on_the_relays_machine(tmp_path):
+    """2026-12-15: "how many phones are connected right now" could only be bounded from
+    socket counts. GET /stats counts them; through the proxy, or from elsewhere, it is a 404."""
+    app = create_app(str(tmp_path / "relay.sqlite"))
+    with TestClient(app, client=("127.0.0.1", 50000)) as local:
+        assert local.get("/stats").json()["computers"] == 0
+        with local.websocket_connect("/v1/ws") as comp:
+            hello_computer(comp)
+            register_phone(comp, "ptok")
+            with local.websocket_connect("/v1/ws") as daemon, local.websocket_connect("/v1/ws") as phone:
+                hello_computer(daemon)
+                hello_phone(phone, "ptok")
+                got = local.get("/stats").json()
+                assert (got["computers"], got["phones"], got["guests"]) == (1, 1, 0)
+                assert got["sockets"]["computer"] == 2 and got["sockets"]["phone"] == 1
+        assert local.get("/stats", headers={"X-Forwarded-For": "203.0.113.9"}).status_code == 404
+    with TestClient(app, client=("203.0.113.9", 50000)) as remote:
+        assert remote.get("/stats").status_code == 404
+        assert remote.get("/healthz").json() == {"ok": True}
