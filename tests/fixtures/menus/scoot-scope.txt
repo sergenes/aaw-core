@@ -1,0 +1,45 @@
+       ╭───╮      scoot 0.18.0 · openai/gpt-5.4-mini · root: /home/me/notes
+       │o o│      type a prompt · /help · esc to interrupt · ctrl-c to quit
+    T──┤───┤      ⌃S or /c copies the last reply to your clipboard
+    │  ╰┬─┬╯
+  (o)═══╧═╧═(o)
+Tue Dec 15 · 09:25
+❯ Read the file /etc/hosts and then list the files in /etc/ssh, one tool call at a time, then summarize
+🛴 scoot
+I’ll read `/etc/hosts` first, then list `/etc/ssh`, one step at a time.
+● run_shell {"command": "cat /etc/hosts", "cwd": "/home/me/notes
+Done reading `/etc/hosts`. Next I’ll list the files in `/etc/ssh`.
+  ⌂ list_dir wants /private/etc/ssh  (outside the workspace)
+  allow this path [a]  allow /private/etc/ssh this session [d]  allow anywhere this session [A]  skip [s]  quit [q] ›
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ ╭> >╮  │  ⏻ openai  │  ⌂ notes·cb9d  │  ⚙ openai/gpt-5.4-mini·m  │  ◈ yolo  │  ▤ ctx 1.8k (1%) · Σ 2.1k tok  │  ✉ 3  │  ⚒ 1

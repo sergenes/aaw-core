@@ -283,6 +283,51 @@ def _scoot_model_list(lines: list[str]) -> dict | None:
             "cursor": cursor, "menu": True, "answer_text": "/model {}"}
 
 
+_SCOOT_BAR = re.compile(r"│\s+(?:⏻|⌂|⚙|◈|▤)\s")  # scoot's pinned status bar under its prompt
+_SCOOT_STEPS = re.compile(r"^reached step limit \((?P<n>\d+)\)\. continue for another (?P<m>\d+) steps\? \[y/N\]$")
+_SCOOT_SCOPE_MENU = re.compile(r"^allow this path \[a\]\s+allow (?P<where>.+?) this session \[d\]\s+"
+                               r"allow anywhere this session \[A\]\s+skip \[s\]\s+quit \[q\] ›$")
+_SCOOT_SCOPE_ASK = re.compile(r"^⌂ (?P<tool>\S+) wants (?P<path>.+?)\s+\(outside the workspace\)$")
+
+
+def _scoot_question(lines: list[str]) -> dict | None:
+    """scoot's own questions on its screen, which no hook answers (captured from scoot 0.18.0
+    on 2026-12-15): the step limit, asked every SCOOT_MAX_STEPS steps (100 by default) and
+    answered with a line, and the first use of a path outside the session's folder, answered
+    with one key. A long turn started from the phone used to wait on the computer's screen.
+    The question is the last thing above the status bar, and is gone once answered (the
+    answer is echoed after the "›" or the "[y/N]")."""
+    rows = [ln.strip() for ln in lines if ln.strip()]
+    while rows and _SCOOT_BAR.search(rows[-1]):
+        rows.pop()
+    if not rows:
+        return None
+    # A narrow pane wraps the scope menu: try the last line alone, then joined with those above.
+    for take in (1, 2, 3):
+        tail = rows[-take:]
+        joined = " ".join(tail)
+        steps = _SCOOT_STEPS.match(joined)
+        if steps:
+            n = steps.group("m")
+            return {"question": f"scoot reached its step limit ({steps.group('n')} steps). Continue for another {n} steps?",
+                    "options": [f"Continue for {n} more steps", "Stop here"],
+                    "option_keys": [["y", "Enter"], ["n", "Enter"]],
+                    "hash": _md5("scoot-steps\n" + joined), "structure": "scoot-step-limit;opts=2",
+                    "menu": True, "screen": True, "kind": "choice"}
+        menu = _SCOOT_SCOPE_MENU.match(joined)
+        if menu:
+            ask = _SCOOT_SCOPE_ASK.match(rows[-take - 1]) if len(rows) > take else None
+            what = (f"{ask.group('tool')} wants {ask.group('path')}" if ask else "scoot wants a path")
+            where = menu.group("where")
+            return {"question": f"{what}, outside the session's folder. Allow it?",
+                    "options": ["Allow this path", f"Allow {where} this session", "Allow anywhere this session",
+                                "Skip", "Stop the turn"],
+                    "option_keys": [["a"], ["d"], ["A"], ["s"], ["q"]],
+                    "hash": _md5("scoot-scope\n" + what + "\n" + joined), "structure": "scoot-scope;opts=5",
+                    "menu": True, "screen": True, "kind": "choice"}
+    return None
+
+
 _COPILOT_PICKER_ROW = re.compile(r"^ (?P<cursor>❯| ) (?P<text>\S.*?)\s*$")
 # The edge of Copilot's input field and of a picker's search field: a rule on a dark
 # terminal, a shaded band ("╻▄▄▄", "╹▀▀▀") on a light one. Copilot asks the terminal for
@@ -440,7 +485,7 @@ def detect_agent_menu(content: str, agent: str) -> dict | None:
     elif agent in ("grok", "cursor"):
         found = _grok_build_menu(lines)
     elif agent == "scoot":
-        return _scoot_model_list(lines)
+        return _scoot_model_list(lines) or _scoot_question(lines)
     elif agent == "copilot":
         found = _copilot_model_menu(lines) or _copilot_question(lines)
     else:

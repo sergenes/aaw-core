@@ -927,3 +927,42 @@ def test_a_boxed_question_with_a_dot_cursor_is_found():
     q = detect.detect_screen_question(pane, "gemini")
     assert q["question"] == "Allow execution of: 'rm -rf build'?" and q["options"][2] == "No, suggest changes"
     assert q["kind"] == "choice" and q["cursor"] == 0
+
+
+# ── scoot's own questions (captured from scoot 0.18.0, 2026-12-15) ───────────
+
+
+def test_scoots_scope_question_is_a_card_answered_with_one_key():
+    """The first use of a path outside the session's folder: scoot asks on its screen, and
+    a turn started from the phone waited there."""
+    found = detect.detect_agent_menu(_menu_screen("scoot-scope"), "scoot")
+    assert found["question"] == "list_dir wants /private/etc/ssh, outside the session's folder. Allow it?"
+    assert found["options"] == ["Allow this path", "Allow /private/etc/ssh this session",
+                                "Allow anywhere this session", "Skip", "Stop the turn"]
+    assert found["option_keys"] == [["a"], ["d"], ["A"], ["s"], ["q"]]
+    assert found["menu"] and found["kind"] == "choice"  # never auto-approved
+
+
+def test_scoots_step_limit_is_a_card_answered_with_a_line():
+    found = detect.detect_agent_menu(_menu_screen("scoot-steps"), "scoot")
+    assert found["question"] == "scoot reached its step limit (2 steps). Continue for another 2 steps?"
+    assert found["options"] == ["Continue for 2 more steps", "Stop here"]
+    assert found["option_keys"] == [["y", "Enter"], ["n", "Enter"]]
+
+
+def test_an_answered_scoot_question_is_no_card():
+    screen = _menu_screen("scoot-scope").replace("quit [q] ›", "quit [q] › a")
+    assert detect.detect_agent_menu(screen, "scoot") is None
+    steps = _menu_screen("scoot-steps").replace("steps? [y/N]", "steps? [y/N] y")
+    assert detect.detect_agent_menu(steps, "scoot") is None
+
+
+def test_a_wrapped_scope_menu_is_still_read():
+    """A narrow pane wraps the menu line in two."""
+    screen = _menu_screen("scoot-scope").replace(
+        "allow anywhere this session [A]", "allow anywhere\nthis session [A]")
+    assert detect.detect_agent_menu(screen, "scoot")["options"][2] == "Allow anywhere this session"
+
+
+def test_scoots_questions_are_only_read_for_scoot():
+    assert detect.detect_agent_menu(_menu_screen("scoot-steps"), "claude") is None
