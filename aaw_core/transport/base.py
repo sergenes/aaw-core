@@ -234,7 +234,12 @@ def select_deliverable(commands: list[dict], key_b64: str | None, at_ms: int | N
 
 # How far apart the daemon's echo and the agent's prompt hook may report the same
 # prompt: seconds in practice (the daemon waits for Enter to land, up to a few retries).
+# For a prompt the daemon typed, its note says it (see claim_typed), however late the hook.
 USER_ECHO_WINDOW_MS = 15_000
+# How long a note of a typed prompt waits for the agent's prompt hook. The hook reports a
+# prompt when the agent starts it, which can be long after it was typed: one queued behind
+# a long turn, or a Mac that was asleep with its lid closed (50 s, 2026-12-15).
+TYPED_NOTE_MS = 3_600_000
 
 
 def echo_key(entry: dict) -> str:
@@ -291,46 +296,55 @@ class LocalLog:
                 out.append(e)
         return out
 
-    def expect_typed(self, typed: str, payload: dict | None, window_ms: int = USER_ECHO_WINDOW_MS) -> None:
+    def expect_typed(self, typed: str, payload: dict | None, window_ms: int = TYPED_NOTE_MS) -> None:
         """Note the feed entry for a prompt about to be typed as ``typed``. With
         ``payload`` None, withdraw the newest note for that text (it was not delivered)."""
+        def change(notes: list[dict]) -> None:
+            if payload is None:
+                for i in range(len(notes) - 1, -1, -1):
+                    if notes[i].get("typed") == typed:
+                        del notes[i]
+                        break
+            else:
+                notes.append({"ts": now_ms(), "typed": typed, "payload": payload, "by": []})
+        self._change_notes(change, window_ms)
+
+    def claim_typed(self, typed: str, via: str, window_ms: int = TYPED_NOTE_MS) -> tuple[dict | None, bool] | None:
+        """A writer (``via``) reports the prompt ``typed``: it takes the oldest note for that
+        text it has not reported yet. Returns None when there is none (a prompt typed at the
+        keyboard, or an answer the daemon echoes without a note), else the noted feed entry
+        and whether this writer is the first of the two to report it. Notes older than the
+        one taken that this writer never reported are dropped: the agent starts prompts in
+        the order they were typed, so those never reached it. A note both writers reported
+        is done and goes."""
+        out: list = [None]
+
+        def change(notes: list[dict]) -> None:
+            for i, n in enumerate(notes):
+                by = n.get("by") or []
+                if n.get("typed") == typed and via not in by:
+                    payload = n.get("payload")
+                    out[0] = (payload if isinstance(payload, dict) else None, not by)
+                    n["by"] = [*by, via]
+                    notes[:] = [m for m in notes[:i] if via in (m.get("by") or [])] + notes[i:]
+                    break
+            notes[:] = [m for m in notes if len(m.get("by") or []) < 2]
+        self._change_notes(change, window_ms)
+        return out[0]
+
+    def _change_notes(self, change, window_ms: int) -> None:
+        """Apply ``change`` to the notes younger than the window, under the file lock."""
         try:
             self.typed_path.parent.mkdir(parents=True, exist_ok=True)
             with self.typed_path.open("a+", encoding="utf-8") as f, locked(f):
                 f.seek(0)
-                now = now_ms()
-                notes = self._typed_lines(f, now - window_ms)
-                if payload is None:
-                    for i in range(len(notes) - 1, -1, -1):
-                        if notes[i].get("typed") == typed:
-                            del notes[i]
-                            break
-                else:
-                    notes.append({"ts": now, "typed": typed, "payload": payload})
+                notes = self._typed_lines(f, now_ms() - window_ms)
+                change(notes)
                 f.seek(0)
                 f.truncate()
                 f.write("".join(json.dumps(n, ensure_ascii=False) + "\n" for n in notes))
         except OSError as e:
             print(f"[transport] typed note failed: {e}", file=sys.stderr, flush=True)
-
-    def expected(self, typed: str, via: str, window_ms: int = USER_ECHO_WINDOW_MS) -> dict | None:
-        """The noted feed entry for a prompt this writer saw as ``typed``, or None when the
-        daemon typed no such thing lately (the user typed it at the keyboard). The same
-        text sent twice is two notes, taken in order: this writer's n-th report of the
-        text gets the n-th note."""
-        since = now_ms() - window_ms
-        try:
-            with self.typed_path.open(encoding="utf-8") as f:
-                notes = [n for n in self._typed_lines(f, since) if n.get("typed") == typed]
-        except OSError:
-            return None
-        if not notes:
-            return None
-        seen = sum(1 for e in self.read()[-200:]
-                   if e.get("type") == "message" and e.get("role") == "user" and e.get("via") == via
-                   and echo_key(e) == typed and int(e.get("ts", 0)) >= since)
-        payload = notes[seen].get("payload") if seen < len(notes) else None
-        return payload if isinstance(payload, dict) else None
 
     def append(self, entry: dict) -> None:
         try:
