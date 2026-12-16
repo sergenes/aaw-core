@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import sys
 
+from aaw_core import answer_backstop
 from aaw_core.hooks import on_stop_claude, on_stop_copilot, on_stop_cursor, on_stop_gemini, on_stop_grok
 from aaw_core.hooks.common import hook_log, notify, open_transport, preamble, read_payload, tmux_session
 from aaw_core.hooks.on_subagent import reconcile_subagents, remember_transcript
@@ -75,6 +76,7 @@ def main() -> int:
 
     response_text = user_prompt = api_error_text = ""
     is_final_stop = True
+    late = False  # the daemon's backstop wrote this turn's answer before this hook could
     transport = open_transport(settings, project)
     try:
         if not is_error:
@@ -104,6 +106,11 @@ def main() -> int:
                 if response_text and agent == "gemini" and screen_copy_posted(transport):
                     # The daemon posted this answer from the screen while the hook was late.
                     hook_log(settings, "on_stop", "gemini answer already in the feed from the screen; not posted twice")
+                elif response_text and answer_backstop.backstop_posted(transport):
+                    # The daemon wrote this turn's answer, its push and its peer reply while
+                    # this hook was held up.
+                    late = True
+                    hook_log(settings, "on_stop", "answer already in the feed from the daemon's backstop; not posted twice")
                 elif response_text:
                     transport.write_event("message", {"role": "assistant", "content": clean_box_tables(response_text),
                                                       "agent": agent}, source="hook")
@@ -143,7 +150,7 @@ def main() -> int:
                 transport.set_project_status("stopped", pending_question_id="")
                 hook_log(settings, "on_stop", f"error forwarded: {api_error_text[:80]}")
 
-        if not is_error and (settings.state_dir / "peer" / "awaiting" / f"{project}.json").exists():
+        if not is_error and not late and (settings.state_dir / "peer" / "awaiting" / f"{project}.json").exists():
             # This turn may have answered another agent's message: the answer goes back to it.
             from aaw_core.host import peers
             done = peers.return_answer(settings, project, agent, response_text, open_transport)
@@ -152,7 +159,7 @@ def main() -> int:
 
         message, level = status_message(reason=reason, stop_type=stop_type, api_error_text=api_error_text,
                                         response_text=response_text, is_final_stop=is_final_stop, agent=agent)
-        if message:
+        if message and not late:
             notify(transport, message, level)
     finally:
         if transport is not None:
