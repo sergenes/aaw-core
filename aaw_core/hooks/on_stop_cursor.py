@@ -11,6 +11,8 @@ import json
 import sqlite3
 from pathlib import Path
 
+from aaw_core.tail import lines_from_end
+
 # Cursor's own name for "let Cursor pick": its store says "default", its screen says "Auto".
 MODEL_NAMES = {"default": "Auto", "auto": "Auto"}
 
@@ -70,25 +72,21 @@ def response_from_transcript(transcript_path: str) -> str:
     path = Path(transcript_path)
     if not path.exists():
         return ""
-    last_text = ""
     try:
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if not line:
-                continue
+        for raw in lines_from_end(path):  # newest first: the first answer met is the last one
             try:
-                entry = json.loads(line)
+                entry = json.loads(raw.decode("utf-8", errors="replace"))
             except ValueError:
                 continue
-            if entry.get("role") != "assistant":
+            if not isinstance(entry, dict) or entry.get("role") != "assistant":
                 continue
-            content = entry.get("message", {}).get("content", [])
+            content = (entry.get("message") or {}).get("content", [])
             texts = [c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
             if texts:
-                last_text = "\n".join(texts)
+                return "\n".join(texts)
     except OSError:
         return ""
-    return last_text
+    return ""
 
 
 def run(payload: dict) -> tuple[str, str, bool, str]:

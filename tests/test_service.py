@@ -25,6 +25,7 @@ def test_launchd_plist_is_valid_and_keeps_alive(tmp_path):
     assert plist["Label"] == service.LAUNCHD_LABEL
     assert plist["ProgramArguments"] == ["/opt/venv/bin/aaw", "supervisor"]
     assert plist["KeepAlive"] is True and plist["RunAtLoad"] is True
+    assert plist["ProcessType"] == "Standard"  # the agents inherit it; "Background" is throttled
     assert plist["EnvironmentVariables"]["AAW_RELAY_URL"] == "wss://r"
     assert "PATH" in plist["EnvironmentVariables"]
     assert plist["StandardOutPath"] == str(tmp_path / "supervisor.launchd.log")

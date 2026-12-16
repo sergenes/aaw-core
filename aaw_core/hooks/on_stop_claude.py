@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 from aaw_core.config import Settings
 from aaw_core.hooks.common import hook_log, tmux_session
+from aaw_core.tail import lines_from_end
 
 LIMIT_KEYWORDS = ("out of extra usage", "usage limit", "rate limit", "out of usage")
 API_ERROR_KEYWORDS = ("api error:", "sso session", "aws sso login", "invalid credentials")
@@ -62,22 +63,24 @@ MODEL_SCAN_BYTES = 64 * 1024 * 1024  # how far back a transcript is searched for
 
 
 def _latest_real_entry(path_str: str):
-    """The transcript's most recent entry with a role, skipping metadata-only lines."""
+    """The transcript's most recent entry with a role, skipping metadata-only lines. Read
+    from the end of the file (aaw_core.tail): the entry is among the last few lines."""
     path = Path(path_str)
     if not path_str or not path.exists():
         return None
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").strip().split("\n")
+        for raw in lines_from_end(path):
+            try:
+                entry = json.loads(raw.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            msg = entry.get("message", entry)
+            if isinstance(msg, dict) and msg.get("role") in ("assistant", "user"):
+                return entry
     except OSError:
         return None
-    for line in reversed(lines):
-        try:
-            entry = json.loads(line)
-        except ValueError:
-            continue
-        msg = entry.get("message", entry)
-        if msg.get("role") in ("assistant", "user"):
-            return entry
     return None
 
 
@@ -123,30 +126,17 @@ def model_from_transcript(path_str: str, agent: str = "claude") -> str:
         return ""
     needle = b'"model"'
     try:
-        with path.open("rb") as f:
-            pos = f.seek(0, 2)
-            floor = max(0, pos - MODEL_SCAN_BYTES)
-            carry = b""  # the start of a line whose beginning is in an earlier block
-            while pos > floor:
-                size = min(MODEL_BLOCK_BYTES, pos - floor)
-                pos -= size
-                f.seek(pos)
-                chunk = f.read(size) + carry
-                lines = chunk.split(b"\n")
-                # The first piece may be cut: keep it for the next (earlier) block, which
-                # ends with its beginning. At the file's start (or the window's) it stays.
-                carry = lines.pop(0) if pos > floor else b""
-                for raw in reversed(lines):
-                    if needle not in raw:
-                        continue
-                    try:
-                        entry = json.loads(raw.decode("utf-8", errors="replace"))
-                    except ValueError:
-                        continue  # a line still being written
-                    if isinstance(entry, dict):
-                        model = _model_in_entry(entry, agent)
-                        if model:
-                            return model
+        for raw in lines_from_end(path, MODEL_SCAN_BYTES, MODEL_BLOCK_BYTES):
+            if needle not in raw:
+                continue
+            try:
+                entry = json.loads(raw.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue  # a line still being written
+            if isinstance(entry, dict):
+                model = _model_in_entry(entry, agent)
+                if model:
+                    return model
     except OSError:
         return ""
     return ""
@@ -176,7 +166,12 @@ def response_from_transcript(path_str: str) -> str:
     landed, or the latest assistant entry is tool_use-only) the turn is not finished,
     so this returns "" rather than a stale earlier sentence.
     """
-    entry = _latest_real_entry(path_str)
+    return entry_text(_latest_real_entry(path_str))
+
+
+def entry_text(entry: dict | None) -> str:
+    """The answer in a transcript entry: its last text block, "" for a user entry, an
+    entry with tool calls only, or none."""
     if entry is None:
         return ""
     msg = entry.get("message", entry)
@@ -373,8 +368,11 @@ def run(payload: dict, settings: Settings, project: str, agent: str) -> tuple[st
 
     limit_text = limit_response_from_tmux(session)
     api_error = api_error_from_tmux(session) if not limit_text else ""
-    response = ""
-    if transcript_path:
+    # Claude Code hands the Stop hook the turn's answer (``last_assistant_message``, seen
+    # in 2.1.347): with it the transcript is not waited for. An older Claude names only
+    # the transcript.
+    response = str(payload.get("last_assistant_message") or "").strip()
+    if not response and transcript_path:
         # The transcript's final text can lag the Stop event on tool-heavy turns:
         # three checkpoints (now, +3s, +5s) instead of tight polling.
         start = time.monotonic()

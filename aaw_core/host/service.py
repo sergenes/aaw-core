@@ -78,7 +78,11 @@ def render_launchd_plist(exe: str, env: dict[str, str], logs_dir: Path) -> bytes
         "ProgramArguments": [exe, "supervisor"],
         "RunAtLoad": True,
         "KeepAlive": True,
-        "ProcessType": "Background",
+        # Every app session's agent, its hooks and the builds it starts inherit this. As
+        # "Background" they ran at macOS's lowest priority, three times slower: hooks passed
+        # Claude's time limits and builds crawled (2026-12-15). "Standard" runs at full
+        # speed, still behind the app in front when the Mac is busy.
+        "ProcessType": "Standard",
         "EnvironmentVariables": environment,
         "StandardOutPath": str(logs_dir / "supervisor.launchd.log"),
         "StandardErrorPath": str(logs_dir / "supervisor.launchd.log"),
