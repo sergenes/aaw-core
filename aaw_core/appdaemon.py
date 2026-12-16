@@ -46,7 +46,7 @@ import uuid
 from collections import deque
 from pathlib import Path
 
-from aaw_core import __version__
+from aaw_core import __version__, answer_backstop
 from aaw_core.config import Settings
 from aaw_core.hooks import on_stop_claude
 from aaw_core.hooks.common import set_mobile_mode
@@ -424,6 +424,9 @@ class AppSession:
         self.in_turn = False
         self.last_turn_event = 0.0  # the last prompt handed over or turn finished
         self.marked_working = False
+        # The turn's answer reaches the phones through the Stop hook; if the hook could not
+        # (cancelled on a sleeping Mac, 2026-12-15), the daemon writes it from `result`.
+        self.answer_watch = answer_backstop.TurnWatch()
 
     # ── is the agent working ───────────────────────────────────────────────
 
@@ -497,6 +500,7 @@ class AppSession:
             self.on_message(msg)
             if self.finished:
                 return
+        self.answer_watch.check(self.transport, self.agent, log, settings=self.settings)
         if self.current is None and self.requests:
             self.current = self.requests.popleft()
             self.ask(self.current)
@@ -539,7 +543,10 @@ class AppSession:
             if self.current is None and not self.requests:
                 # The turn is over. The Stop hook has written the answer and its summary;
                 # the status is written here too, for a turn whose hook did not run.
+                was_local = self.local_command is not None
                 self.command_answered(str(msg.get("result") or ""))
+                if not was_local and not msg.get("is_error") and msg.get("subtype", "success") == "success":
+                    self.answer_watch.turn_ended(answer_backstop.APP_HOOK_GRACE_S, str(msg.get("result") or ""))
                 self.transport.set_project_status("idle")
 
     def on_agent_exit(self) -> None:
@@ -728,6 +735,7 @@ class AppSession:
         log(f"{command}: its answer written ({len(result)} chars)")
 
     def deliver(self, text: str, cmd: dict) -> None:
+        self.answer_watch.check(self.transport, self.agent, log, now=True, settings=self.settings)  # the last turn first
         sender = self.transport.sender_of(cmd)
         typed = typed_for(text, sender)
         payload = {"role": "user", "content": text, "agent": self.agent, **(sender or {})}

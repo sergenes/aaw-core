@@ -30,6 +30,7 @@ from pathlib import Path
 
 from aaw_core.config import Settings
 from aaw_core.hooks.common import hook_log, tmux_session
+from aaw_core.tail import lines_from_end
 
 # Block Elements U+2580..U+259F: Grok's streaming cursor characters.
 # Deliberately excludes the step indicator (U+25C6).
@@ -276,10 +277,9 @@ def response_from_chat_history(payload: dict, settings: Settings) -> str:
     if not chat_path.exists():
         hook_log(settings, "on_stop", f"grok chat_history not found: {chat_path}")
         return ""
-    last_text = ""
     try:
-        for line in chat_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = line.strip()
+        for raw in lines_from_end(chat_path):  # newest first: the first answer met is the last one
+            line = raw.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
             msg = json.loads(line)
@@ -293,11 +293,11 @@ def response_from_chat_history(payload: dict, settings: Settings) -> str:
             else:
                 text = ""
             if text:
-                last_text = text
+                return text
     except (OSError, ValueError) as e:
         hook_log(settings, "on_stop", f"grok chat_history read error: {e}")
         return ""
-    return last_text
+    return ""
 
 
 def capture_response(session: str) -> str:
