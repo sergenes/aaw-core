@@ -23,6 +23,7 @@ def fast(monkeypatch):
     monkeypatch.setattr(peers, "ASK_TIMEOUT_S", 0.05)
     monkeypatch.setattr(peers, "SETTLE_S", 0)
     monkeypatch.setattr(peers, "CARD_CHECK_S", 0.01)
+    monkeypatch.setattr(sessions, "list_sessions", list)  # never this computer's real sessions
 
 
 class FakeTransport:
@@ -147,8 +148,87 @@ def test_an_approved_message_is_typed_into_the_receiver_behind_its_sender(settin
     assert card["context"] == TELL["text"] and card["options"] == ["Send", "Don't send"]
     assert b.commands == ["[from Claude in bridge, approved by the user] " + TELL["text"]]
     assert a.commands == []  # the sender hears nothing until the answer comes
-    owed = json.loads((settings.state_dir / "peer" / "awaiting" / "scootcli.json").read_text(encoding="utf-8"))
+    (owed,) = json.loads((settings.state_dir / "peer" / "awaiting" / "scootcli.json").read_text(encoding="utf-8"))
     assert owed["to"] == "bridge" and owed["mark"] == "[from Claude in bridge, approved by the user]"
+
+
+# ── a message with no card (`aaw peers --cards off`) ─────────────────────────
+
+
+def _free(settings):
+    from dataclasses import replace
+    return replace(settings, peers_unattended=True)
+
+
+def _log_prompt(settings, project, content, ts):
+    log = settings.sessions_dir / f"{project}.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(_prompt(content, ts)) + "\n")
+
+
+def test_with_cards_off_a_message_goes_out_at_once_and_the_user_sees_it(settings, monkeypatch):
+    monkeypatch.setattr(sessions, "session_alive", lambda project: True)
+    settings = _free(settings)
+    a, b = FakeTransport("bridge", status="running"), FakeTransport("scootcli")
+    assert peers.run_request(settings, TELL, _opener(bridge=a, scootcli=b)) == "sent with no card"
+    assert a.questions == [] and a.statuses == []  # no card, and the sender's turn is not called over
+    assert b.commands == ["[from Claude in bridge, not reviewed by the user] " + TELL["text"]]
+    assert a.notes == ["Claude in bridge asked Scoot in scootcli with no card: " + TELL["text"]]
+    (owed,) = json.loads((settings.state_dir / "peer" / "awaiting" / "scootcli.json").read_text(encoding="utf-8"))
+    assert owed["unreviewed"] is True and owed["to"] == "bridge"
+    assert peers.unreviewed_turn(settings, "scootcli")  # the receiver is held to asking
+    assert not peers.unreviewed_turn(settings, "bridge")
+
+
+def test_an_approved_message_does_not_hold_the_receiver_to_asking(settings, monkeypatch):
+    monkeypatch.setattr(sessions, "session_alive", lambda project: True)
+    a, b = FakeTransport("bridge", answers=[peers.SEND]), FakeTransport("scootcli")
+    assert peers.run_request(settings, TELL, _opener(bridge=a, scootcli=b)) == "sent"
+    assert not peers.unreviewed_turn(settings, "scootcli")
+
+
+@pytest.mark.parametrize("to_agent, app, why", [
+    ("copilot", False, "copilot cannot be held to asking before it acts"),
+    ("cursor", False, "cursor cannot be held to asking before it acts"),
+    ("claude", True, "a session without a terminal cannot be held to asking before it acts"),
+])
+def test_a_receiver_that_cannot_be_held_keeps_the_card(settings, monkeypatch, to_agent, app, why):
+    monkeypatch.setattr(sessions, "session_alive", lambda project: True)
+    monkeypatch.setattr(sessions, "was_app_session", lambda s, project, agent: app)
+    settings = _free(settings)
+    request = {**TELL, "to_agent": to_agent}
+    assert peers.card_needed(settings, request) == why
+    a, b = FakeTransport("bridge", answers=[peers.SEND]), FakeTransport("scootcli")
+    assert peers.run_request(settings, request, _opener(bridge=a, scootcli=b)) == "sent"
+    assert len(a.questions) == 1 and "approved by the user" in b.commands[0]
+
+
+def test_the_card_comes_back_after_a_few_messages_until_the_user_speaks(settings, monkeypatch):
+    """Two agents cannot talk in a loop: an answer is a prompt, and it does not reset the count."""
+    monkeypatch.setattr(sessions, "session_alive", lambda project: True)
+    settings = _free(settings)
+    for _ in range(peers.MAX_UNREVIEWED):
+        assert peers.card_needed(settings, TELL) == ""
+        a, b = FakeTransport("bridge"), FakeTransport("scootcli")
+        assert peers.run_request(settings, TELL, _opener(bridge=a, scootcli=b)) == "sent with no card"
+        _log_prompt(settings, "bridge", "[answer from Scoot in scootcli] done", int(time.time() * 1000) + 5)
+    assert peers.card_needed(settings, TELL) == f"{peers.MAX_UNREVIEWED} messages went out since the user last spoke here"
+    _log_prompt(settings, "bridge", "carry on", int(time.time() * 1000) + 50)  # the user's own prompt
+    assert peers.card_needed(settings, TELL) == ""
+
+
+def test_the_users_own_prompt_ends_the_held_turn(settings, monkeypatch):
+    monkeypatch.setattr(sessions, "session_alive", lambda project: True)
+    settings = _free(settings)
+    peers.run_request(settings, TELL, _opener(bridge=FakeTransport("bridge"), scootcli=FakeTransport("scootcli")))
+    now = int(time.time() * 1000)
+    _log_prompt(settings, "scootcli", "an earlier prompt", now - 60_000)
+    assert peers.unreviewed_turn(settings, "scootcli")  # the message waits behind a running turn
+    _log_prompt(settings, "scootcli", "[from Claude in bridge, not reviewed by the user] " + TELL["text"], now + 5)
+    assert peers.unreviewed_turn(settings, "scootcli")
+    _log_prompt(settings, "scootcli", "now fix it", now + 50)
+    assert not peers.unreviewed_turn(settings, "scootcli")
 
 
 @pytest.mark.parametrize("answers, why", [
@@ -354,10 +434,13 @@ def test_peers_is_off_until_the_user_turns_it_on(home, monkeypatch, capsys):
     _in_session(monkeypatch)
     assert "are off on this computer" in _fails(["tell", "scootcli", "hi"], capsys)
     assert "are off on this computer" in _fails(["know", "add", "a", "--text", "x"], capsys)
+    for switch in (["peers", "on"], ["peers", "--cards", "off"], ["peers", "log", "--clear"]):
+        assert "only the user changes this" in _fails(switch, capsys)  # not an agent inside a session
+    monkeypatch.delenv("AAW_PROJECT")
     assert cli.main(["peers", "on"]) == 0
     assert json.loads((home / "config.json").read_text(encoding="utf-8"))["peers"] is True
     assert cli.main(["peers", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {"enabled": True, "sessions": []}
+    assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {"enabled": True, "unattended": False, "sessions": []}
     assert cli.main(["peers", "off"]) == 0
     assert json.loads((home / "config.json").read_text(encoding="utf-8"))["peers"] is False
 
@@ -616,3 +699,149 @@ def test_a_waiting_worker_keeps_its_request_fresh(settings, monkeypatch):
     monkeypatch.setattr(peers, "my_turn", my_turn)
     peers.wait_my_turn(settings, mine, "bridge")
     assert len(looks) == 3 and mine.stat().st_mtime > aged + 900
+
+
+def test_what_the_sessions_said_is_recorded_whole_and_the_user_empties_it(home, settings, monkeypatch, capsys):
+    """With no card the record is where the user reads what crossed between sessions:
+    a message sent after a card, one sent with none, one refused, and the answer."""
+    from aaw_core.host import cli
+    monkeypatch.setattr(sessions, "session_alive", lambda project: True)
+    monkeypatch.setattr(sessions, "list_sessions", list)
+    long = "why " * 300  # the line in the conversation is cut; the record is not
+    peers.run_request(settings, {**TELL, "text": long}, _opener(bridge=FakeTransport("bridge", answers=[peers.SEND]),
+                                                             scootcli=FakeTransport("scootcli")))
+    peers.run_request(settings, TELL, _opener(bridge=FakeTransport("bridge", answers=[peers.DONT_SEND]),
+                                              scootcli=FakeTransport("scootcli")))
+    peers.run_request(_free(settings), TELL, _opener(bridge=FakeTransport("bridge"), scootcli=FakeTransport("scootcli")))
+    _log_prompt(settings, "scootcli", "[from Claude in bridge, not reviewed by the user] " + TELL["text"],
+                int(time.time() * 1000) + 5)
+    assert peers.return_answer(settings, "scootcli", "scoot", "The tests pass.",
+                               _opener(bridge=FakeTransport("bridge"))) == "answer returned to bridge"
+    got = [(e["kind"], e["from"], e["to"], e["reviewed"]) for e in peers.conversations(settings)]
+    assert got == [("message", "bridge", "scootcli", True), ("not_sent", "bridge", "scootcli", True),
+                   ("message", "bridge", "scootcli", False), ("answer", "scootcli", "bridge", False)]
+    entries = peers.conversations(settings)
+    assert entries[0]["text"] == long and entries[1]["why"] == "the user did not approve it"
+    assert entries[3]["text"] == "The tests pass." and entries[3]["from_agent"] == "scoot"
+    if os.name != "nt":
+        assert peers.conversations_path(settings).stat().st_mode & 0o777 == 0o600
+
+    monkeypatch.setattr(cli, "load_settings", lambda: settings, raising=False)
+    monkeypatch.setenv("AAW_STATE_DIR", str(settings.state_dir))
+    assert cli.main(["peers", "log"]) == 0
+    out = capsys.readouterr().out
+    assert "Claude in bridge → Scoot in scootcli (no card)" in out and "Scoot in scootcli → Claude in bridge (answer)" in out
+    assert "(not sent: the user did not approve it)" in out and "    The tests pass." in out
+    assert cli.main(["peers", "log", "--json"]) == 0
+    assert len(json.loads(capsys.readouterr().out)["entries"]) == 4
+    assert cli.main(["peers", "log", "--clear"]) == 0
+    assert "Removed 4" in capsys.readouterr().out and peers.conversations(settings) == []
+
+
+def test_the_record_drops_its_older_half_when_it_is_full(settings, monkeypatch):
+    monkeypatch.setattr(peers, "MAX_LOG_BYTES", 2000)
+    for i in range(40):
+        peers.record(settings, "message", ("a", "claude"), ("b", "codex"), f"message {i} " + "x" * 80, reviewed=True)
+    kept = peers.conversations(settings)
+    assert 5 < len(kept) < 40 and kept[-1]["text"].startswith("message 39 ")
+    assert peers.conversations_path(settings).stat().st_size <= 2000
+
+
+def test_an_agent_reads_the_list_and_the_record_but_the_switches_are_the_users():
+    for cmd, own in (("aaw peers", True), ("aaw peers --json", True), ("aaw peers log", True),
+                     ("aaw peers --cards off", False), ("aaw peers off", False), ("aaw peers log --clear", False),
+                     ("aaw tell web 'hi'", True)):
+        assert on_pre_tool.asks_for_itself(cmd) is own, cmd
+
+
+def test_only_the_end_of_a_long_session_log_is_read_and_what_is_missing_counts_as_careful(settings, monkeypatch):
+    """The checks run before a tool call; a session's log has no size limit."""
+    monkeypatch.setattr(sessions, "session_alive", lambda project: True)
+    monkeypatch.setattr(peers, "SESSION_TAIL_BYTES", 600)
+    settings = _free(settings)
+    now = int(time.time() * 1000)
+    _log_prompt(settings, "scootcli", "the user's old prompt", now - 5000)
+    for i in range(20):
+        _log_prompt(settings, "scootcli", f"[answer from Claude in web] filler {i} " + "x" * 60, now - 4000 + i)
+    assert [e["content"][:6] for e in peers._recent_prompts(settings, "scootcli")][:1] == ["[answe"]
+    assert len(peers._recent_prompts(settings, "scootcli")) < 20
+    peers.run_request(settings, TELL, _opener(bridge=FakeTransport("bridge"), scootcli=FakeTransport("scootcli")))
+    assert peers.unreviewed_turn(settings, "scootcli")
+    # The sender's own prompt scrolled out of the part that is read: its sends all count.
+    _log_prompt(settings, "bridge", "the user's prompt", int(time.time() * 1000) + 10)
+    assert peers._sent_since_the_user_spoke(settings, "bridge") == []
+    for i in range(20):
+        _log_prompt(settings, "bridge", f"[answer from Scoot in scootcli] filler {i} " + "x" * 60, int(time.time() * 1000) + 20 + i)
+    (settings.state_dir / "peer" / "unreviewed" / "bridge.json").write_text(json.dumps([1, 2, 3]), encoding="utf-8")
+    assert peers.card_needed(settings, TELL).startswith("3 messages went out")
+
+
+# ── several sessions, one receiver; several agents, one folder ───────────────
+
+
+def test_two_senders_to_one_session_both_get_their_answers(settings, monkeypatch):
+    """One file held one owed answer: the second message overwrote the first, and the
+    first sender's answer was never returned (0.1.39)."""
+    monkeypatch.setattr(sessions, "session_alive", lambda project: True)
+    b = FakeTransport("scootcli")
+    for sender in ("bridge", "web"):
+        request = {**TELL, "from": sender}
+        assert peers.run_request(settings, request, _opener(**{sender: FakeTransport(sender, answers=[peers.SEND])},
+                                                            scootcli=b)) == "sent"
+    owed = json.loads((settings.state_dir / "peer" / "awaiting" / "scootcli.json").read_text(encoding="utf-8"))
+    assert [o["to"] for o in owed] == ["bridge", "web"]
+    now = int(time.time() * 1000)
+    a, w = FakeTransport("bridge"), FakeTransport("web")
+    _log_prompt(settings, "scootcli", "[from Claude in bridge, approved by the user] " + TELL["text"], now + 10)
+    assert peers.return_answer(settings, "scootcli", "scoot", "for bridge", _opener(bridge=a, web=w)) == "answer returned to bridge"
+    _log_prompt(settings, "scootcli", "[from Claude in web, approved by the user] " + TELL["text"], now + 20)
+    assert peers.return_answer(settings, "scootcli", "scoot", "for web", _opener(bridge=a, web=w)) == "answer returned to web"
+    assert a.commands == ["[answer from Scoot in scootcli] for bridge"]
+    assert w.commands == ["[answer from Scoot in scootcli] for web"]
+    assert not (settings.state_dir / "peer" / "awaiting" / "scootcli.json").exists()
+
+
+def test_two_messages_from_one_sender_get_one_answer_each(settings, monkeypatch):
+    monkeypatch.setattr(sessions, "session_alive", lambda project: True)
+    b = FakeTransport("scootcli")
+    for _ in range(2):
+        peers.run_request(settings, TELL, _opener(bridge=FakeTransport("bridge", answers=[peers.SEND]), scootcli=b))
+    a = FakeTransport("bridge")
+    now = int(time.time() * 1000)
+    for i, text in enumerate(("first", "second")):
+        _log_prompt(settings, "scootcli", "[from Claude in bridge, approved by the user] " + TELL["text"], now + 10 + i)
+        assert peers.return_answer(settings, "scootcli", "scoot", text, _opener(bridge=a)) == "answer returned to bridge"
+    assert a.commands == ["[answer from Scoot in scootcli] first", "[answer from Scoot in scootcli] second"]
+    assert peers.return_answer(settings, "scootcli", "scoot", "third", _opener(bridge=a)) == ""
+
+
+def test_an_owed_answer_written_by_an_older_engine_is_still_returned(settings, monkeypatch):
+    monkeypatch.setattr(sessions, "session_alive", lambda project: True)
+    _owe(settings, ts_ms=int(time.time() * 1000) - 5000)  # one object, not a list
+    _log_prompt(settings, "scootcli", "[from Claude in bridge, approved by the user] q", int(time.time() * 1000))
+    a = FakeTransport("bridge")
+    assert peers.return_answer(settings, "scootcli", "scoot", "ok", _opener(bridge=a)) == "answer returned to bridge"
+
+
+def test_sessions_on_one_folder_are_named_to_each_other(settings, monkeypatch, capsys):
+    """A question about a project reaches the one session that is named; the asker has
+    to see there are two, and the one that answers is told whose files it shares."""
+    live = [sessions.Session("aaw-articles", "articles", "/w/articles", False),
+            sessions.Session("aaw-articles-codex", "articles-codex", "/w/articles", False),
+            sessions.Session("aaw-bridge", "bridge", "/w/bridge", False)]
+    monkeypatch.setattr(sessions, "list_sessions", lambda *a: live)
+    monkeypatch.setattr(sessions, "session_agent", lambda project: "codex" if project.endswith("codex") else "claude")
+    monkeypatch.setattr(sessions, "session_alive", lambda project: True)
+    rows = {r["id"]: r["shares_folder_with"] for r in peers.others(settings, "bridge")}
+    assert rows == {"articles": ["articles-codex"], "articles-codex": ["articles"], "bridge": []}
+    b = FakeTransport("articles")
+    request = {**TELL, "to": "articles", "to_agent": "claude"}
+    assert peers.run_request(settings, request, _opener(bridge=FakeTransport("bridge", answers=[peers.SEND]),
+                                                        articles=b)) == "sent"
+    assert b.commands == ["[from Claude in bridge, approved by the user] " + TELL["text"]
+                          + "\n[aaw] Another agent session works in this folder too: articles-codex. "
+                            "Say so if your answer covers work that may be theirs."]
+    # The line comes after the text: the prompt still starts with the mark the answer is owed by.
+    _log_prompt(settings, "articles", b.commands[0], int(time.time() * 1000) + 10)
+    a = FakeTransport("bridge")
+    assert peers.return_answer(settings, "articles", "claude", "done", _opener(bridge=a)) == "answer returned to bridge"

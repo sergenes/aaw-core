@@ -383,6 +383,8 @@ def status_snapshot(settings: Settings) -> dict:
         # 0.1.23: whether agents may propose notes and messages (`aaw peers on`), and
         # where the shared notes live.
         "peers": settings.peers,
+        # 0.1.40: messages between sessions go out with no approval card.
+        "peers_unattended": settings.peers_unattended,
         "knowledge_dir": str(settings.state_dir / "knowledge"),
     }
 
@@ -758,6 +760,35 @@ def _text_arg(words: list[str] | None) -> str:
 
 def cmd_peers(a, settings: Settings) -> None:
     from aaw_core.host import peers
+    me, _ = _caller()
+    if me and (a.cards or a.clear or a.switch in ("on", "off")):
+        die("only the user changes this, from a terminal or the app, not an agent inside a session")
+    if a.switch == "log":
+        if a.clear:
+            print(f"Removed {peers.clear_conversations(settings)} recorded messages and answers.")
+            return
+        entries = peers.conversations(settings)
+        if a.json:
+            print(json.dumps({"path": str(peers.conversations_path(settings)), "entries": entries}))
+            return
+        if not entries:
+            print("Nothing recorded yet. Messages between sessions and their answers are listed here.")
+        for e in entries:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(e.get("ts_ms", 0) / 1000))
+            how = {"message": "" if e.get("reviewed") else " (no card)", "answer": " (answer)",
+                   "not_sent": f" (not sent: {e.get('why', '')})"}.get(e.get("kind"), "")
+            print(f"{when}  {peers.label(e.get('from_agent', ''), e.get('from', ''))} → "
+                  f"{peers.label(e.get('to_agent', ''), e.get('to', ''))}{how}")
+            for line in str(e.get("text") or "").splitlines():
+                print(f"    {line}")
+        return
+    if a.cards:
+        save_config(settings.state_dir, peers_unattended=a.cards == "off")
+        print("A message between sessions now goes out with no card. You see it in the sender's conversation, "
+              "and the receiving session asks you before each action while it answers."
+              if a.cards == "off" else "A message between sessions waits for your approval on a card again.")
+        if not a.switch:
+            return
     if a.switch in ("on", "off"):
         save_config(settings.state_dir, peers=a.switch == "on")
         # Gemini, Grok and Cursor have no hook that can tell them: they read it as instructions.
@@ -765,15 +796,16 @@ def cmd_peers(a, settings: Settings) -> None:
         print("Agents may now propose notes and messages to other sessions; you approve each one on a card."
               if a.switch == "on" else "Agents can no longer propose notes or messages to other sessions.")
         return
-    me, _ = _caller()
     rows = peers.others(settings, me)
     if a.json:
-        print(json.dumps({"enabled": settings.peers, "sessions": rows}))
+        print(json.dumps({"enabled": settings.peers, "unattended": settings.peers_unattended, "sessions": rows}))
         return
     if not rows:
         print("No sessions are running.")
     for r in rows:
         mark = "  (this session)" if r["me"] else ""
+        if r.get("shares_folder_with"):
+            mark += f"  (same folder as {', '.join(r['shares_folder_with'])})"
         print(f"  {r['id']:24s} {r['agent'] or '?':8s} {r['status']:8s} {r['path']}{mark}")
     if not settings.peers:
         print(peers.OFF_HINT)
@@ -804,10 +836,12 @@ def cmd_tell(a, settings: Settings) -> None:
     if peers.pending_request(settings, me):
         die("one proposal from this session is already waiting for the user. Wait for its outcome.")
     to_agent = next((r["agent"] for r in running if r["id"] == a.id), "")
-    peers.submit(settings, {"kind": "tell", "from": me, "agent": agent, "to": a.id,
-                            "to_agent": to_agent, "text": text})
-    print(f"Asked the user to approve your message to {a.id}. It is sent only if they approve.\n"
-          "End your turn now: the answer, or word that it was not sent, arrives as a new prompt.")
+    request = {"kind": "tell", "from": me, "agent": agent, "to": a.id, "to_agent": to_agent, "text": text}
+    free = not peers.card_needed(settings, request)
+    peers.submit(settings, request)
+    print((f"Your message to {a.id} is going out; the user allowed messages with no approval card.\n" if free else
+           f"Asked the user to approve your message to {a.id}. It is sent only if they approve.\n")
+          + "End your turn now: the answer, or word that it was not sent, arrives as a new prompt.")
 
 
 def cmd_know(a, settings: Settings) -> None:
@@ -1180,8 +1214,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--question", help="the question's id (default: the one the session waits on)")
     s.set_defaults(fn=cmd_answer)
     s = sp.add_parser("peers", help="the other agent sessions on this computer; `on`/`off` lets agents reach them")
-    s.add_argument("switch", nargs="?", choices=["on", "off"],
-                   help="let agents propose notes and messages (each one needs your approval), or stop that")
+    s.add_argument("switch", nargs="?", choices=["on", "off", "log"],
+                   help="on/off: let agents propose notes and messages (each one needs your approval), or stop "
+                        "that; log: what the sessions said to each other")
+    s.add_argument("--clear", action="store_true", help="with `log`: empty the record")
+    s.add_argument("--cards", choices=["on", "off"],
+                   help="off: a message to another session goes out with no approval card, and the "
+                        "receiving session asks before each action while it answers; on: every message waits for a card")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_peers)
     s = sp.add_parser("tell", help="(for an agent) propose a message to another session; the user approves it")

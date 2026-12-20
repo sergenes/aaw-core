@@ -100,6 +100,9 @@ It is off until you turn it on with `aaw peers on`.
 - An agent proposes a note with `aaw know add`. You get a card with the whole note: Save or Don't save. A text that looks like a credential is refused.
 - `aaw peers` lists the running sessions. An agent proposes a message with `aaw tell <session> "<text>"`. You get one card with the sender, the receiver and the whole text: Send or Don't send.
 - An approved message arrives as a prompt that starts with `[from Claude in my-project, approved by the user]`. The answer returns to the sender on its own, as a prompt that starts with `[answer from ...]`. One card covers one message and its one answer.
+- `aaw peers --cards off` lets a message go out with no card (`--cards on` brings the card back). You then see a line in the sender's conversation, and the message's mark says `not reviewed by the user`. While the receiving session answers it, each of its commands, file changes and fetches asks you on a card, also with auto-approve on or with mobile mode off. After three such messages from one session the card returns until you give that session a prompt yourself. A receiver that cannot be held to asking (Copilot, Cursor, a session with no terminal) always keeps the card.
+- `aaw peers log` prints what the sessions said to each other: every message, sent after a card, sent with none or not sent, and every answer, whole. It is one file on this computer, `~/.aaw/peer/conversations.jsonl`, and `aaw peers log --clear` empties it. The switches (`on`, `off`, `--cards`, `--clear`) are yours: inside a session they are refused.
+- Several sessions can write to one session before it answers: each message is a prompt of its own, and each sender gets the answer of that prompt's turn. Two agents on one folder are two sessions (`my-app` and `my-app-codex`); `aaw peers` says which share a folder, and a message to one of them names the other, since the answer comes from one agent and the files hold the work of both.
 - Answer a card on the phone, or on the computer with `aaw answer <session> <option>`.
 - Turn a session's auto-approve on or off on the computer with `aaw auto-approve <session> on|off`.
 - `aaw send --desktop <session> <text>` sends a prompt typed at the computer: unlike a plain `aaw send`, it does not turn mobile mode on.
@@ -107,7 +110,7 @@ It is off until you turn it on with `aaw peers on`.
 - In an app session (Claude Code with no terminal), `/model` asks which model on a card, and `/model <name>` changes to it.
 
 Every agent learns the commands by itself. Claude Code, Codex, scoot and Copilot are told by a hook when a session starts.
-Gemini, Grok and Cursor have no hook that can, so `aaw peers on` writes the same words where each reads its global instructions, and `aaw peers off` removes them: a file of its own in `~/.grok/rules` and `~/.cursor/rules`, and a marked block in `~/.gemini/GEMINI.md` (the rest of that file is yours and is not touched).
+Gemini, Antigravity, Grok and Cursor have no hook that can, so `aaw peers on` writes the same words where each reads its global instructions, and `aaw peers off` removes them: a file of its own in `~/.grok/rules` and `~/.cursor/rules`, and a marked block in `~/.gemini/GEMINI.md`, which Gemini CLI and Antigravity CLI both read (the rest of that file is yours and is not touched).
 The card is not a security wall: an agent with a shell could type into another session's terminal. It is the agreed road for agents that follow instructions, and your view of what crosses between sessions.
 
 ## When the terminal window is gone

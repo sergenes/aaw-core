@@ -262,6 +262,18 @@ def test_gemini_grok_and_cursor_are_told_in_their_instructions(home, monkeypatch
     assert gemini.read_text(encoding="utf-8") == "# My rules\n\nAnswer in English.\n" and not grok.exists()
 
 
+def test_antigravity_alone_gets_the_block_in_the_file_it_shares_with_gemini(home, monkeypatch):
+    """Antigravity CLI reads ~/.gemini/GEMINI.md too: a computer with `agy` and no Gemini
+    CLI still has to be told (it was not, in 0.1.39)."""
+    monkeypatch.setattr(hi, "is_installed", lambda agent: agent == "antigravity")
+    gemini = hi.peer_instruction_files()["gemini"]
+    logged = []
+    assert hi.write_peer_instructions(True, log=logged.append) == [str(gemini)]
+    assert "aaw tell <session>" in gemini.read_text(encoding="utf-8")
+    assert logged == [f"instructions: {gemini} (antigravity, written)"]
+    assert hi.write_peer_instructions(False, log=lambda m: None) == [str(gemini)] and not gemini.exists()
+
+
 def test_the_instruction_files_we_own_come_and_go_whole(home, monkeypatch):
     monkeypatch.setattr(hi, "is_installed", lambda agent: True)
     gemini, grok, cursor = (hi.peer_instruction_files()[a] for a in ("gemini", "grok", "cursor"))

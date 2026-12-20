@@ -12,6 +12,13 @@ receiving agent's turn ends, its answer goes back to the sender behind an answer
 with no second card. That is the whole exchange one approval covers: an answer never
 earns another free answer, so two agents cannot talk in a loop without the user.
 
+With `aaw peers --cards off` a message goes out with no card. The user then sees a line
+in the sender's conversation, and the safety moves to the receiver: while it answers a
+message nobody reviewed, every tool of its that acts (a command, a file change, a fetch)
+asks the user on a card, also with auto-approve on or with mobile mode off. Only a session
+whose every tool call our hook can hold is reached this way, and only a few times between
+two prompts of the user's own: past that the card is back.
+
 The card is the agreed road for well-behaved agents and the user's view of what crosses
 between sessions. It is not a security wall: an agent with a shell could type into
 another session's terminal. The agent's own permission system is that wall."""
@@ -24,6 +31,7 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from aaw_core import compat
@@ -43,6 +51,12 @@ SEND, DONT_SEND = "Send", "Don't send"
 SAVE, DONT_SAVE = "Save", "Don't save"
 REMOVE, KEEP = "Remove", "Keep"
 
+# Agents whose hook fires before every tool that acts, in each of their modes, and can
+# refuse it. Copilot's fires only when Copilot itself would ask, Cursor's not for every
+# file change, and a session without a terminal has no hook at all: those keep the card.
+HELD_AGENTS = ("claude", "codex", "gemini", "grok", "scoot", "antigravity")
+MAX_UNREVIEWED = 3  # messages one session may send with no card since the user's own last prompt
+
 OFF_HINT = ("Messages between agents and note proposals are off on this computer. "
             "The user turns them on with `aaw peers on` or in the Mac app's menu.")
 
@@ -54,6 +68,13 @@ def label(agent: str, project: str) -> str:
 
 def message_mark(agent: str, project: str) -> str:
     return f"[from {label(agent, project)}, approved by the user]"
+
+
+def unreviewed_mark(agent: str, project: str) -> str:
+    return f"[from {label(agent, project)}, not reviewed by the user]"
+
+
+ENGINE_PROMPTS = ("[from ", "[answer from ", "[aaw] ")  # prompts no person typed
 
 
 def answer_mark(agent: str, project: str) -> str:
@@ -96,6 +117,10 @@ def others(settings: Settings, me: str = "") -> list[dict]:
                 "status": doc.get("status"), "last_event_ts": int(doc.get("last_event_ts") or 0),
                 "me": project == me,
             })
+    for r in rows:
+        # Two agents on one folder are two sessions (session_id.py): a question about the
+        # project reaches the one that is named, so each row says who else is there.
+        r["shares_folder_with"] = sorted(o["id"] for o in rows if o is not r and r["path"] and o["path"] == r["path"])
     return sorted(rows, key=lambda r: (-r["last_event_ts"], r["id"]))
 
 
@@ -354,6 +379,173 @@ def ask(transport, project: str, agent: str, question: str, context: str, option
     return None
 
 
+# ── what the sessions said to each other ─────────────────────────────────────
+# One file on this computer, never sent anywhere: every message an agent proposed (sent
+# after a card, sent with no card, or not sent) and every answer, whole. With the card
+# gone it is where the user reads what crossed between sessions (`aaw peers log`, the Mac
+# app's window), and they empty it when they like.
+
+MAX_LOG_BYTES = 2_000_000  # past it the older half goes
+
+
+def conversations_path(settings: Settings) -> Path:
+    return settings.state_dir / "peer" / "conversations.jsonl"
+
+
+def record(settings: Settings, kind: str, sender: tuple[str, str], receiver: tuple[str, str], text: str,
+           **more) -> None:
+    """Append one line: kind is "message", "answer" or "not_sent"; sender and receiver are
+    (session, agent). Never raises: the exchange matters more than its record."""
+    try:
+        path = conversations_path(settings)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps({"ts_ms": int(time.time() * 1000), "kind": kind, "from": sender[0],
+                           "from_agent": sender[1], "to": receiver[0], "to_agent": receiver[1],
+                           "text": text, **more}, ensure_ascii=False) + "\n"
+        if path.exists() and path.stat().st_size + len(line) > MAX_LOG_BYTES:
+            lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+            path.write_text("".join(lines[len(lines) // 2:]), encoding="utf-8")
+        new = not path.exists()
+        with path.open("a", encoding="utf-8") as f:
+            f.write(line)
+        if new and not compat.WINDOWS:
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def conversations(settings: Settings) -> list[dict]:
+    """Every recorded line, oldest first; a line that cannot be read is left out."""
+    try:
+        lines = conversations_path(settings).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict):
+            out.append(entry)
+    return out
+
+
+def clear_conversations(settings: Settings) -> int:
+    """Empty the record. Returns how many lines it held."""
+    count = len(conversations(settings))
+    conversations_path(settings).unlink(missing_ok=True)
+    return count
+
+
+def _ends(request: dict) -> tuple[tuple[str, str], tuple[str, str]]:
+    return (request["from"], request.get("agent") or ""), (request["to"], request.get("to_agent") or "")
+
+
+# ── a message with no card ───────────────────────────────────────────────────
+
+
+SESSION_TAIL_BYTES = 512_000  # how much of a session's own log is read for its last prompts
+
+
+def _recent_prompts(settings: Settings, project: str) -> list[dict]:
+    """The prompts in the end of a session's log, oldest first. A session's log grows
+    for as long as the session lives, and this runs before a tool call, so only its end
+    is read. A prompt further back counts as unknown, which every caller takes as the
+    careful case: the card comes back, the turn stays held."""
+    path = settings.sessions_dir / f"{project}.jsonl"
+    try:
+        with path.open("rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - SESSION_TAIL_BYTES))
+            lines = f.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    if size > SESSION_TAIL_BYTES:
+        lines = lines[1:]  # the first line began before the part that was read
+    out = []
+    for line in lines:
+        if '"user"' not in line:
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and e.get("type") == "message" and e.get("role") == "user" and not e.get("question_id"):
+            out.append(e)
+    return out
+
+
+def _sent_path(settings: Settings, project: str) -> Path:
+    return _dir(settings, "unreviewed") / f"{project}.json"
+
+
+def _sent_since_the_user_spoke(settings: Settings, project: str) -> list[int]:
+    """When this session sent messages with no card, after the last prompt a person gave it."""
+    try:
+        sent = [int(t) for t in json.loads(_sent_path(settings, project).read_text(encoding="utf-8"))]
+    except (OSError, ValueError, TypeError):
+        return []
+    spoke = max((int(e.get("ts") or 0) for e in _recent_prompts(settings, project)
+                 if not str(e.get("content") or "").startswith(ENGINE_PROMPTS)), default=0)
+    return [t for t in sent if t > spoke]
+
+
+def card_needed(settings: Settings, request: dict) -> str:
+    """Why this message still needs its card, or "" when it may go out without one."""
+    if not settings.peers_unattended:
+        return "messages wait for a card"
+    target, target_agent = request["to"], request.get("to_agent") or ""
+    if target_agent not in HELD_AGENTS:
+        return f"{target_agent or 'that agent'} cannot be held to asking before it acts"
+    if sessions.was_app_session(settings, target, target_agent):
+        return "a session without a terminal cannot be held to asking before it acts"
+    if len(_sent_since_the_user_spoke(settings, request["from"])) >= MAX_UNREVIEWED:
+        return f"{MAX_UNREVIEWED} messages went out since the user last spoke here"
+    return ""
+
+
+def _note_sent(settings: Settings, project: str) -> None:
+    sent = _sent_since_the_user_spoke(settings, project) + [int(time.time() * 1000)]
+    path = _sent_path(settings, project)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(sent), encoding="utf-8")
+
+
+def unreviewed_turn(settings: Settings, project: str, now: float | None = None) -> bool:
+    """True while this session owes an answer to a message the user did not review: until
+    that turn ends, auto-approve does not count and every tool that acts is asked."""
+    now = time.time() if now is None else now
+    held = [o for o in _owed(settings, project)
+            if o.get("unreviewed") and now * 1000 - o.get("ts_ms", 0) <= ANSWER_WAIT_S * 1000]
+    if not held:
+        return False
+    # The user's own prompt after the message starts a turn of the user's: theirs to rule.
+    prompts = _recent_prompts(settings, project)
+    if not prompts:
+        return True  # typed in and not logged yet
+    last_ts, last = prompts[-1].get("ts", 0), str(prompts[-1].get("content") or "")
+    # Not read yet (it waits behind a turn that still runs), or the turn that reads it.
+    return any(last_ts < o.get("ts_ms", 0) or last.startswith(o.get("mark", "\0")) for o in held)
+
+
+def send_unreviewed(settings: Settings, request: dict, transport, open_transport) -> str:
+    """Deliver with no card and show the user what went out, in the sender's conversation."""
+    target, target_agent = request["to"], request.get("to_agent") or ""
+    outcome = deliver(settings, request, open_transport, reviewed=False)
+    if outcome:
+        transport.write_command(notice(f"Your message to {target} was not delivered: {outcome}."))
+        record(settings, "not_sent", *_ends(request), request["text"], reviewed=False, why=outcome)
+        return f"not delivered: {outcome}"
+    _note_sent(settings, request["from"])
+    record(settings, "message", *_ends(request), request["text"], reviewed=False)
+    text = " ".join(request["text"].split())
+    transport.write_notification(
+        f"{label(request.get('agent') or '', request['from'])} asked {label(target_agent, target)} "
+        f"with no card: {text[:400]}{'…' if len(text) > 400 else ''}", "info")
+    return "sent with no card"
+
+
 def run_request(settings: Settings, request: dict, open_transport) -> str:
     """Ask about one request and act on the answer. Returns what happened, for the log.
     `open_transport(settings, project)` gives a connected relay transport or None."""
@@ -363,6 +555,8 @@ def run_request(settings: Settings, request: dict, open_transport) -> str:
     if transport is None:
         return "not linked to a relay: nobody can be asked"
     try:
+        if kind == "tell" and not card_needed(settings, request):
+            return send_unreviewed(settings, request, transport, open_transport)
         before = _wait_for_turn_end(transport)
         if kind == "tell":
             target, target_agent, text = request["to"], request.get("to_agent") or "", request["text"]
@@ -372,13 +566,16 @@ def run_request(settings: Settings, request: dict, open_transport) -> str:
                 outcome = deliver(settings, request, open_transport)
                 if outcome:
                     transport.write_command(notice(f"Your message to {target} was not delivered: {outcome}."))
+                    record(settings, "not_sent", *_ends(request), text, reviewed=True, why=outcome)
                     result = f"not delivered: {outcome}"
                 else:
                     transport.write_notification(f"Message sent to {label(target_agent, target)}", "info")
+                    record(settings, "message", *_ends(request), text, reviewed=True)
                     result = "sent"
             else:
                 why = "the user did not approve it" if answer else "the user did not answer"
                 transport.write_command(notice(f"Your message to {target} was not sent: {why}."))
+                record(settings, "not_sent", *_ends(request), text, reviewed=True, why=why)
                 result = f"not sent: {why}"
         elif kind == "know_add":
             note = knowledge.Note(**request["note"])
@@ -411,9 +608,9 @@ def run_request(settings: Settings, request: dict, open_transport) -> str:
         transport.stop()
 
 
-def deliver(settings: Settings, request: dict, open_transport) -> str:
-    """Type the approved message into the receiving session and note that its answer is
-    owed to the sender. Returns "" when delivered, else why not."""
+def deliver(settings: Settings, request: dict, open_transport, reviewed: bool = True) -> str:
+    """Type the message into the receiving session and note that its answer is owed to the
+    sender, and whether the user saw the message. Returns "" when delivered, else why not."""
     target = request["to"]
     if not sessions.session_alive(target):
         return f"{target} is not running any more"
@@ -421,13 +618,11 @@ def deliver(settings: Settings, request: dict, open_transport) -> str:
     if receiver is None:
         return "the relay could not be reached"
     try:
-        mark = message_mark(request.get("agent") or "", request["from"])
-        owed = _dir(settings, "awaiting")
-        owed.mkdir(parents=True, exist_ok=True)
-        (owed / f"{target}.json").write_text(json.dumps({
-            "to": request["from"], "to_agent": request.get("agent") or "", "mark": mark,
-            "ts_ms": int(time.time() * 1000)}), encoding="utf-8")
-        receiver.write_command(f"{mark} {request['text']}")
+        mark = (message_mark if reviewed else unreviewed_mark)(request.get("agent") or "", request["from"])
+        with _owed_file(settings, target) as owed:
+            owed.append({"to": request["from"], "to_agent": request.get("agent") or "", "mark": mark,
+                         "ts_ms": int(time.time() * 1000), **({} if reviewed else {"unreviewed": True})})
+        receiver.write_command(f"{mark} {request['text']}{_neighbours_line(settings, target)}")
         receiver.flush()
     finally:
         receiver.stop()
@@ -437,31 +632,84 @@ def deliver(settings: Settings, request: dict, open_transport) -> str:
 # ── the answer on its way back ───────────────────────────────────────────────
 
 
-def owed_answer(settings: Settings, project: str, log_entries: list[dict], now: float | None = None) -> dict | None:
-    """The sender this session owes an answer to, when the turn that just ended was the
-    one that read the sender's message: the newest prompt in the session's log is that
-    message. A turn that was already running when the message arrived ends first, and
-    owes nothing yet. None when nothing is owed now."""
-    path = _dir(settings, "awaiting") / f"{project}.json"
+def _owed(settings: Settings, project: str) -> list[dict]:
+    """The answers this session owes, oldest first. Until 0.1.39 the file held one."""
     try:
-        owed = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads((_dir(settings, "awaiting") / f"{project}.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
+        return []
+    rows = data if isinstance(data, list) else [data]
+    return [r for r in rows if isinstance(r, dict)]
+
+
+@contextmanager
+def _owed_file(settings: Settings, project: str):
+    """The list of answers a session owes, to change in place: read and written back under
+    one lock, since two senders' workers and the receiver's Stop hook all change it. The
+    file is there only while something is owed (the tool hook looks for it)."""
+    folder = _dir(settings, "awaiting")
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{project}.json"
+    with (folder / ".lock").open("a+", encoding="utf-8") as lock, compat.locked(lock):
+        owed = _owed(settings, project)
+        yield owed
+        if owed:
+            path.write_text(json.dumps(owed), encoding="utf-8")
+        else:
+            path.unlink(missing_ok=True)
+
+
+def owed_answers(settings: Settings, project: str, log_entries: list[dict], now: float | None = None) -> list[dict]:
+    """What the turn that just ended settles: every answer that waited too long (marked
+    ``expired``), and the one answer this turn gave, when the newest prompt in the
+    session's log is a sender's message. A turn that was already running when a message
+    arrived ends first, and owes nothing yet. Each is taken off the list.
+
+    Several sessions may have written to this one before it answered. Each message is a
+    prompt of its own, so each gets the answer of its own turn: the oldest one owed to the
+    sender whose mark the prompt carries."""
     now = time.time() if now is None else now
-    if now * 1000 - owed.get("ts_ms", 0) > ANSWER_WAIT_S * 1000:
-        path.unlink(missing_ok=True)
-        return {**owed, "expired": True}
     # An answer to a card is logged as the user's words too ("Yes" to a tool approval in
     # the middle of the turn): it carries the question's id, and it is not a prompt.
     prompts = [e for e in log_entries if e.get("type") == "message" and e.get("role") == "user"
                and not e.get("question_id")]
-    if not prompts:
-        return None
-    last = prompts[-1]
-    if last.get("ts", 0) < owed.get("ts_ms", 0) or not str(last.get("content") or "").startswith(owed.get("mark", "\0")):
-        return None
-    path.unlink(missing_ok=True)
-    return owed
+    last = prompts[-1] if prompts else None
+    settled: list[dict] = []
+    if not (_dir(settings, "awaiting") / f"{project}.json").exists():
+        return settled
+    with _owed_file(settings, project) as owed:
+        for o in list(owed):
+            if now * 1000 - o.get("ts_ms", 0) > ANSWER_WAIT_S * 1000:
+                owed.remove(o)
+                settled.append({**o, "expired": True})
+        if last is not None:
+            content = str(last.get("content") or "")
+            for o in owed:
+                if o.get("ts_ms", 0) <= last.get("ts", 0) and content.startswith(o.get("mark", "\0")):
+                    owed.remove(o)
+                    settled.append(o)
+                    break
+    return settled
+
+
+def owed_answer(settings: Settings, project: str, log_entries: list[dict], now: float | None = None) -> dict | None:
+    """The first of `owed_answers`, or None."""
+    settled = owed_answers(settings, project, log_entries, now)
+    return settled[0] if settled else None
+
+
+def _neighbours_line(settings: Settings, project: str) -> str:
+    """One more line for a message to a session that shares its folder: the answer comes
+    from one agent, and the other's work is in the same files."""
+    try:
+        shared = next((r.get("shares_folder_with") or [] for r in others(settings) if r["id"] == project), [])
+    except Exception:  # noqa: BLE001 - a line of context must not stop a delivery
+        shared = []
+    if not shared:
+        return ""
+    names = ", ".join(shared)
+    return (f"\n[aaw] {'Another agent session works' if len(shared) == 1 else 'Other agent sessions work'} "
+            f"in this folder too: {names}. Say so if your answer covers work that may be theirs.")
 
 
 def return_answer(settings: Settings, project: str, agent: str, response_text: str, open_transport) -> str:
@@ -470,32 +718,39 @@ def return_answer(settings: Settings, project: str, agent: str, response_text: s
     "" when nothing was owed. Never raises: a hook must not fail on this."""
     try:
         from aaw_core.transport.base import LocalLog
-        owed = owed_answer(settings, project, LocalLog(settings.sessions_dir, project).read())
-        if owed is None:
+        if not (_dir(settings, "awaiting") / f"{project}.json").exists():
             return ""
-        sender = owed["to"]
-        if owed.get("expired"):
-            text = notice(f"No answer came from {project} within {ANSWER_WAIT_S // 3600} hours.")
-        elif not response_text.strip():
-            text = notice(f"{project} read your message and finished its turn without an answer.")
-        else:
-            body = response_text.strip()
-            if len(body) > MAX_MESSAGE:
-                body = body[:MAX_MESSAGE] + "\n[the answer was cut here; ask for the rest or for a file]"
-            text = f"{answer_mark(agent, project)} {body}"
-        if not sessions.session_alive(sender):
-            return f"answer for {sender} dropped: it is not running"
-        transport = open_transport(settings, sender)
-        if transport is None:
-            return f"answer for {sender} dropped: no relay"
-        try:
-            transport.write_command(text)
-            transport.flush()
-        finally:
-            transport.stop()
-        return f"answer returned to {sender}"
+        done = [_return_one(settings, project, agent, response_text, owed, open_transport)
+                for owed in owed_answers(settings, project, LocalLog(settings.sessions_dir, project).read())]
+        return "; ".join(done)
     except Exception as e:  # noqa: BLE001
         return f"answer not returned: {e}"
+
+
+def _return_one(settings: Settings, project: str, agent: str, response_text: str, owed: dict, open_transport) -> str:
+    sender = owed["to"]
+    if owed.get("expired"):
+        text = notice(f"No answer came from {project} within {ANSWER_WAIT_S // 3600} hours.")
+    elif not response_text.strip():
+        text = notice(f"{project} read your message and finished its turn without an answer.")
+    else:
+        body = response_text.strip()
+        if len(body) > MAX_MESSAGE:
+            body = body[:MAX_MESSAGE] + "\n[the answer was cut here; ask for the rest or for a file]"
+        text = f"{answer_mark(agent, project)} {body}"
+        record(settings, "answer", (project, agent), (sender, owed.get("to_agent") or ""), body,
+               reviewed=not owed.get("unreviewed"))
+    if not sessions.session_alive(sender):
+        return f"answer for {sender} dropped: it is not running"
+    transport = open_transport(settings, sender)
+    if transport is None:
+        return f"answer for {sender} dropped: no relay"
+    try:
+        transport.write_command(text)
+        transport.flush()
+    finally:
+        transport.stop()
+    return f"answer returned to {sender}"
 
 
 def main(argv: list[str] | None = None) -> int:

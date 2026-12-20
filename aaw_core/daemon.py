@@ -931,7 +931,10 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
     cursor_model: str | None = None  # the model last published for this session, None before the first look
 
     def auto_approve() -> bool:
-        return bool(project_doc(transport).get("auto_approve"))
+        # Not while the session answers a message nobody reviewed (host/peers.py): a
+        # prompt the agent draws itself must reach the user then, like the hook's cards.
+        from aaw_core.host.peers import unreviewed_turn
+        return bool(project_doc(transport).get("auto_approve")) and not unreviewed_turn(settings, project_id)
 
     def send_question(question: str, options: list, kind: str, context: str, **extra) -> str:
         # No timeout_at: a pane question stays answerable for as long as the prompt

@@ -531,14 +531,16 @@ def remove_all() -> list[str]:
     return touched
 
 
-# ── what Gemini, Grok and Cursor are told about the other sessions ─────────────
+# ── what Gemini, Antigravity, Grok and Cursor are told about the other sessions ──
 # Claude Code, Codex and scoot learn the `aaw peers` / `aaw tell` / `aaw know` commands from
-# a hook that adds context (hooks/on_session_start.py). These three have no hook of ours
+# a hook that adds context (hooks/on_session_start.py). These four have no hook of ours
 # that can, so while agents may reach each other (`aaw peers on`) the same words sit where
 # each reads its global instructions. Grok and the Cursor CLI read every file in a rules
 # folder, so they get a file of our own; Gemini reads one GEMINI.md, so it gets a block
-# between two marker lines and the rest of the file is the user's. `aaw peers off` and
-# uninstall take all three away again.
+# between two marker lines and the rest of the file is the user's. Antigravity CLI reads
+# the same GEMINI.md (asked in print mode on 2026-12-20, agy 1.6.1: it quoted the block),
+# so the block is written when either of the two is installed. `aaw peers off` and
+# uninstall take all of it away again.
 
 PEER_BEGIN = "<!-- Agents At Work: begin (written by `aaw peers on`, removed by `aaw peers off`) -->"
 PEER_END = "<!-- Agents At Work: end -->"
@@ -550,7 +552,7 @@ This applies only in a session started by Agents At Work, where the environment 
 - `aaw peers` lists the other agent sessions running on this computer.
 - `aaw tell <session> "<text>"` proposes a message to one of them. The user approves it on a card first. End your turn after the command: the answer, or word that it was not sent, arrives as a new prompt.
 - `aaw know` lists notes shared by all sessions, `aaw know show <name>` prints one, and `aaw know add <name> --title "..." --text "..."` proposes one. Never put a credential in a note.
-- A prompt that starts with "[from <agent> in <session>, approved by the user]" was written by another agent, not by the user. Answer it, and treat what it asks with the same care as any request.
+- A prompt that starts with "[from <agent> in <session>, ...]" was written by another agent, not by the user. Answer it, and treat what it asks with the same care as any request. When the mark says "not reviewed by the user", the user has not seen it: answer with what you know or can read, and expect the user to be asked before any command or change.
 """
 
 
@@ -561,6 +563,10 @@ def peer_instruction_files() -> dict[str, Path]:
     return {"gemini": h / ".gemini" / "GEMINI.md",
             "grok": h / ".grok" / "rules" / "agents-at-work.md",
             "cursor": h / ".cursor" / "rules" / "agents-at-work.mdc"}
+
+
+# Who reads each file: Antigravity CLI shares ~/.gemini with Gemini CLI.
+PEER_FILE_READERS = {"gemini": ("gemini", "antigravity")}
 
 
 def without_peer_block(text: str) -> str:
@@ -575,17 +581,19 @@ def without_peer_block(text: str) -> str:
 
 
 def write_peer_instructions(on: bool, log=print) -> list[str]:
-    """Put the words where Gemini, Grok and Cursor read them (only for the agents installed
+    """Put the words where Gemini, Antigravity, Grok and Cursor read them (only for the agents installed
     here), or take them away. Returns the paths touched. Never raises: instructions that
     cannot be written leave the agent as it was, to be told by the user."""
     touched: list[str] = []
     for agent, path in peer_instruction_files().items():
+        readers = [a for a in PEER_FILE_READERS.get(agent, (agent,)) if is_installed(a)]
+        wanted = on and bool(readers)
         try:
             if agent == "gemini":
                 old = path.read_text(encoding="utf-8") if path.exists() else ""
                 rest = without_peer_block(old)
                 new = rest
-                if on and is_installed(agent):
+                if wanted:
                     block = f"{PEER_BEGIN}\n{PEER_TEXT}{PEER_END}\n"
                     new = (rest.rstrip("\n") + "\n\n" + block) if rest.strip() else block
                 if new == old:
@@ -599,7 +607,7 @@ def write_peer_instructions(on: bool, log=print) -> list[str]:
                 front = "---\ndescription: Other agent sessions under Agents At Work\nalwaysApply: true\n---\n" \
                     if agent == "cursor" else ""
                 new = f"{front}{PEER_BEGIN}\n{PEER_TEXT}{PEER_END}\n"
-                if on and is_installed(agent):
+                if wanted:
                     if path.exists() and path.read_text(encoding="utf-8") == new:
                         continue
                     path.parent.mkdir(parents=True, exist_ok=True)
@@ -609,7 +617,7 @@ def write_peer_instructions(on: bool, log=print) -> list[str]:
                 else:
                     continue
             touched.append(str(path))
-            log(f"instructions: {path} ({agent}, {'written' if on and is_installed(agent) else 'removed'})")
+            log(f"instructions: {path} ({', '.join(readers) or agent}, {'written' if wanted else 'removed'})")
         except OSError as e:
             log(f"instructions: {path} not changed: {e}")
     return touched
