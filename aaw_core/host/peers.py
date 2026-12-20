@@ -31,6 +31,7 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from aaw_core import compat
@@ -116,6 +117,10 @@ def others(settings: Settings, me: str = "") -> list[dict]:
                 "status": doc.get("status"), "last_event_ts": int(doc.get("last_event_ts") or 0),
                 "me": project == me,
             })
+    for r in rows:
+        # Two agents on one folder are two sessions (session_id.py): a question about the
+        # project reaches the one that is named, so each row says who else is there.
+        r["shares_folder_with"] = sorted(o["id"] for o in rows if o is not r and r["path"] and o["path"] == r["path"])
     return sorted(rows, key=lambda r: (-r["last_event_ts"], r["id"]))
 
 
@@ -510,18 +515,18 @@ def _note_sent(settings: Settings, project: str) -> None:
 def unreviewed_turn(settings: Settings, project: str, now: float | None = None) -> bool:
     """True while this session owes an answer to a message the user did not review: until
     that turn ends, auto-approve does not count and every tool that acts is asked."""
-    try:
-        owed = json.loads((_dir(settings, "awaiting") / f"{project}.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
     now = time.time() if now is None else now
-    if not owed.get("unreviewed") or now * 1000 - owed.get("ts_ms", 0) > ANSWER_WAIT_S * 1000:
+    held = [o for o in _owed(settings, project)
+            if o.get("unreviewed") and now * 1000 - o.get("ts_ms", 0) <= ANSWER_WAIT_S * 1000]
+    if not held:
         return False
     # The user's own prompt after the message starts a turn of the user's: theirs to rule.
     prompts = _recent_prompts(settings, project)
-    if not prompts or prompts[-1].get("ts", 0) < owed.get("ts_ms", 0):
-        return True  # typed in and not logged yet, or waiting behind a turn that still runs
-    return str(prompts[-1].get("content") or "").startswith(owed.get("mark", "\0"))
+    if not prompts:
+        return True  # typed in and not logged yet
+    last_ts, last = prompts[-1].get("ts", 0), str(prompts[-1].get("content") or "")
+    # Not read yet (it waits behind a turn that still runs), or the turn that reads it.
+    return any(last_ts < o.get("ts_ms", 0) or last.startswith(o.get("mark", "\0")) for o in held)
 
 
 def send_unreviewed(settings: Settings, request: dict, transport, open_transport) -> str:
@@ -614,12 +619,10 @@ def deliver(settings: Settings, request: dict, open_transport, reviewed: bool = 
         return "the relay could not be reached"
     try:
         mark = (message_mark if reviewed else unreviewed_mark)(request.get("agent") or "", request["from"])
-        owed = _dir(settings, "awaiting")
-        owed.mkdir(parents=True, exist_ok=True)
-        (owed / f"{target}.json").write_text(json.dumps({
-            "to": request["from"], "to_agent": request.get("agent") or "", "mark": mark,
-            "ts_ms": int(time.time() * 1000), **({} if reviewed else {"unreviewed": True})}), encoding="utf-8")
-        receiver.write_command(f"{mark} {request['text']}")
+        with _owed_file(settings, target) as owed:
+            owed.append({"to": request["from"], "to_agent": request.get("agent") or "", "mark": mark,
+                         "ts_ms": int(time.time() * 1000), **({} if reviewed else {"unreviewed": True})})
+        receiver.write_command(f"{mark} {request['text']}{_neighbours_line(settings, target)}")
         receiver.flush()
     finally:
         receiver.stop()
@@ -629,31 +632,84 @@ def deliver(settings: Settings, request: dict, open_transport, reviewed: bool = 
 # ── the answer on its way back ───────────────────────────────────────────────
 
 
-def owed_answer(settings: Settings, project: str, log_entries: list[dict], now: float | None = None) -> dict | None:
-    """The sender this session owes an answer to, when the turn that just ended was the
-    one that read the sender's message: the newest prompt in the session's log is that
-    message. A turn that was already running when the message arrived ends first, and
-    owes nothing yet. None when nothing is owed now."""
-    path = _dir(settings, "awaiting") / f"{project}.json"
+def _owed(settings: Settings, project: str) -> list[dict]:
+    """The answers this session owes, oldest first. Until 0.1.39 the file held one."""
     try:
-        owed = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads((_dir(settings, "awaiting") / f"{project}.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
+        return []
+    rows = data if isinstance(data, list) else [data]
+    return [r for r in rows if isinstance(r, dict)]
+
+
+@contextmanager
+def _owed_file(settings: Settings, project: str):
+    """The list of answers a session owes, to change in place: read and written back under
+    one lock, since two senders' workers and the receiver's Stop hook all change it. The
+    file is there only while something is owed (the tool hook looks for it)."""
+    folder = _dir(settings, "awaiting")
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{project}.json"
+    with (folder / ".lock").open("a+", encoding="utf-8") as lock, compat.locked(lock):
+        owed = _owed(settings, project)
+        yield owed
+        if owed:
+            path.write_text(json.dumps(owed), encoding="utf-8")
+        else:
+            path.unlink(missing_ok=True)
+
+
+def owed_answers(settings: Settings, project: str, log_entries: list[dict], now: float | None = None) -> list[dict]:
+    """What the turn that just ended settles: every answer that waited too long (marked
+    ``expired``), and the one answer this turn gave, when the newest prompt in the
+    session's log is a sender's message. A turn that was already running when a message
+    arrived ends first, and owes nothing yet. Each is taken off the list.
+
+    Several sessions may have written to this one before it answered. Each message is a
+    prompt of its own, so each gets the answer of its own turn: the oldest one owed to the
+    sender whose mark the prompt carries."""
     now = time.time() if now is None else now
-    if now * 1000 - owed.get("ts_ms", 0) > ANSWER_WAIT_S * 1000:
-        path.unlink(missing_ok=True)
-        return {**owed, "expired": True}
     # An answer to a card is logged as the user's words too ("Yes" to a tool approval in
     # the middle of the turn): it carries the question's id, and it is not a prompt.
     prompts = [e for e in log_entries if e.get("type") == "message" and e.get("role") == "user"
                and not e.get("question_id")]
-    if not prompts:
-        return None
-    last = prompts[-1]
-    if last.get("ts", 0) < owed.get("ts_ms", 0) or not str(last.get("content") or "").startswith(owed.get("mark", "\0")):
-        return None
-    path.unlink(missing_ok=True)
-    return owed
+    last = prompts[-1] if prompts else None
+    settled: list[dict] = []
+    if not (_dir(settings, "awaiting") / f"{project}.json").exists():
+        return settled
+    with _owed_file(settings, project) as owed:
+        for o in list(owed):
+            if now * 1000 - o.get("ts_ms", 0) > ANSWER_WAIT_S * 1000:
+                owed.remove(o)
+                settled.append({**o, "expired": True})
+        if last is not None:
+            content = str(last.get("content") or "")
+            for o in owed:
+                if o.get("ts_ms", 0) <= last.get("ts", 0) and content.startswith(o.get("mark", "\0")):
+                    owed.remove(o)
+                    settled.append(o)
+                    break
+    return settled
+
+
+def owed_answer(settings: Settings, project: str, log_entries: list[dict], now: float | None = None) -> dict | None:
+    """The first of `owed_answers`, or None."""
+    settled = owed_answers(settings, project, log_entries, now)
+    return settled[0] if settled else None
+
+
+def _neighbours_line(settings: Settings, project: str) -> str:
+    """One more line for a message to a session that shares its folder: the answer comes
+    from one agent, and the other's work is in the same files."""
+    try:
+        shared = next((r.get("shares_folder_with") or [] for r in others(settings) if r["id"] == project), [])
+    except Exception:  # noqa: BLE001 - a line of context must not stop a delivery
+        shared = []
+    if not shared:
+        return ""
+    names = ", ".join(shared)
+    return (f"\n[aaw] {'Another agent session works' if len(shared) == 1 else 'Other agent sessions work'} "
+            f"in this folder too: {names}. Say so if your answer covers work that may be theirs.")
 
 
 def return_answer(settings: Settings, project: str, agent: str, response_text: str, open_transport) -> str:
@@ -662,34 +718,39 @@ def return_answer(settings: Settings, project: str, agent: str, response_text: s
     "" when nothing was owed. Never raises: a hook must not fail on this."""
     try:
         from aaw_core.transport.base import LocalLog
-        owed = owed_answer(settings, project, LocalLog(settings.sessions_dir, project).read())
-        if owed is None:
+        if not (_dir(settings, "awaiting") / f"{project}.json").exists():
             return ""
-        sender = owed["to"]
-        if owed.get("expired"):
-            text = notice(f"No answer came from {project} within {ANSWER_WAIT_S // 3600} hours.")
-        elif not response_text.strip():
-            text = notice(f"{project} read your message and finished its turn without an answer.")
-        else:
-            body = response_text.strip()
-            if len(body) > MAX_MESSAGE:
-                body = body[:MAX_MESSAGE] + "\n[the answer was cut here; ask for the rest or for a file]"
-            text = f"{answer_mark(agent, project)} {body}"
-            record(settings, "answer", (project, agent), (sender, owed.get("to_agent") or ""), body,
-                   reviewed=not owed.get("unreviewed"))
-        if not sessions.session_alive(sender):
-            return f"answer for {sender} dropped: it is not running"
-        transport = open_transport(settings, sender)
-        if transport is None:
-            return f"answer for {sender} dropped: no relay"
-        try:
-            transport.write_command(text)
-            transport.flush()
-        finally:
-            transport.stop()
-        return f"answer returned to {sender}"
+        done = [_return_one(settings, project, agent, response_text, owed, open_transport)
+                for owed in owed_answers(settings, project, LocalLog(settings.sessions_dir, project).read())]
+        return "; ".join(done)
     except Exception as e:  # noqa: BLE001
         return f"answer not returned: {e}"
+
+
+def _return_one(settings: Settings, project: str, agent: str, response_text: str, owed: dict, open_transport) -> str:
+    sender = owed["to"]
+    if owed.get("expired"):
+        text = notice(f"No answer came from {project} within {ANSWER_WAIT_S // 3600} hours.")
+    elif not response_text.strip():
+        text = notice(f"{project} read your message and finished its turn without an answer.")
+    else:
+        body = response_text.strip()
+        if len(body) > MAX_MESSAGE:
+            body = body[:MAX_MESSAGE] + "\n[the answer was cut here; ask for the rest or for a file]"
+        text = f"{answer_mark(agent, project)} {body}"
+        record(settings, "answer", (project, agent), (sender, owed.get("to_agent") or ""), body,
+               reviewed=not owed.get("unreviewed"))
+    if not sessions.session_alive(sender):
+        return f"answer for {sender} dropped: it is not running"
+    transport = open_transport(settings, sender)
+    if transport is None:
+        return f"answer for {sender} dropped: no relay"
+    try:
+        transport.write_command(text)
+        transport.flush()
+    finally:
+        transport.stop()
+    return f"answer returned to {sender}"
 
 
 def main(argv: list[str] | None = None) -> int:

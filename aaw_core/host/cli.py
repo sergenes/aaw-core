@@ -804,6 +804,8 @@ def cmd_peers(a, settings: Settings) -> None:
         print("No sessions are running.")
     for r in rows:
         mark = "  (this session)" if r["me"] else ""
+        if r.get("shares_folder_with"):
+            mark += f"  (same folder as {', '.join(r['shares_folder_with'])})"
         print(f"  {r['id']:24s} {r['agent'] or '?':8s} {r['status']:8s} {r['path']}{mark}")
     if not settings.peers:
         print(peers.OFF_HINT)
