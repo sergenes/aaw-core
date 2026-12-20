@@ -937,7 +937,7 @@ def cmd_shell_integration(a, settings: Settings) -> None:
     if a.state == "on":
         added = hooks_installer.add_shell_integration()
         print(f"{'added to' if added else 'already in'} {rc}: typing claude, codex, gemini, grok, cursor-agent, "
-              "scoot or copilot in a folder starts a bridged session.")
+              "scoot, copilot or agy in a folder starts a bridged session.")
         if added:
             print(f"Takes effect in new terminals, or now with: source {rc}")
     elif a.state == "off":
@@ -956,7 +956,7 @@ def _shell_integration_windows(state: str | None) -> None:
         if refusal and not hooks_installer.shell_integration_status():
             die(refusal)
         added = hooks_installer.add_shell_integration()
-        print(f"{'added to' if added else 'already in'} {profiles}: typing claude, codex, gemini, grok, copilot or scoot "
+        print(f"{'added to' if added else 'already in'} {profiles}: typing claude, codex, gemini, grok, copilot, agy or scoot "
               "in a folder starts a bridged session.")
         if added:
             print("Takes effect in new PowerShell windows.")

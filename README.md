@@ -4,13 +4,13 @@
 [![tests](https://github.com/sergenes/aaw-core/actions/workflows/ci.yml/badge.svg)](https://github.com/sergenes/aaw-core/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey.svg)](https://github.com/sergenes/aaw-core#install)
-[![Agents](https://img.shields.io/badge/agents-Claude%20Code%20%7C%20Codex%20%7C%20Gemini%20%7C%20Grok%20%7C%20Cursor%20%7C%20scoot%20%7C%20Copilot-orange.svg)](https://github.com/sergenes/aaw-core#supported-agents)
+[![Agents](https://img.shields.io/badge/agents-Claude%20Code%20%7C%20Codex%20%7C%20Gemini%20%7C%20Grok%20%7C%20Cursor%20%7C%20scoot%20%7C%20Copilot%20%7C%20Antigravity-orange.svg)](https://github.com/sergenes/aaw-core#supported-agents)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/sergenes/aaw-core/blob/main/LICENSE)
 
 What changed in each version: [GitHub Releases](https://github.com/sergenes/aaw-core/releases).
 
 **The open-source engine behind [Agents At Work](https://agentsatwork.app).**
-Run Claude Code, Codex, Gemini CLI, Grok, Cursor, scoot, and GitHub Copilot CLI on your own Mac or Linux box, and follow them from your phone: approve tool calls, answer questions, and send and schedule prompts, end-to-end encrypted.
+Run Claude Code, Codex, Gemini CLI, Grok, Cursor, scoot, GitHub Copilot CLI and Antigravity CLI on your own Mac or Linux box, and follow them from your phone: approve tool calls, answer questions, and send and schedule prompts, end-to-end encrypted.
 
 > **Status: beta.**
 > This is the engine behind the shipping Agents At Work apps: the Mac app bundles it, and the hosted relay runs it.
@@ -78,7 +78,7 @@ The one-line installer handles this for you.
 
 ```bash
 aaw status                          # the computer, the relay, and every session
-aaw start ~/my-project              # start a session (--agent codex, gemini, grok, cursor, scoot, copilot)
+aaw start ~/my-project              # start a session (--agent codex, gemini, grok, cursor, scoot, copilot, antigravity)
 aaw stop my-project                 # stop one session
 aaw remove my-project               # forget an ended session, here and on the phones
 aaw feed my-project                 # the conversation, paged; -f follows it live
@@ -155,7 +155,7 @@ The phone is the primary channel, and the computer itself also gets a banner whe
 
 ## Supported agents
 
-Claude Code, Codex CLI, Gemini CLI, Grok CLI, Cursor, [Scoot](https://github.com/sergenes/scootcli) (local models with Ollama, plus cloud models), and GitHub Copilot CLI. Not affiliated with Anthropic, OpenAI, Google, xAI, Anysphere, or Ollama.
+Claude Code, Codex CLI, Gemini CLI, Grok CLI, Cursor, [Scoot](https://github.com/sergenes/scootcli) (local models with Ollama, plus cloud models), GitHub Copilot CLI, and Google's Antigravity CLI (`agy`). Not affiliated with Anthropic, OpenAI, Google, xAI, Anysphere, or Ollama.
 
 `aaw status` says when PyPI has a newer aaw-core, and a newer scoot (scoot ships often), and prints the command that updates each the way it was installed.
 It asks PyPI at most once a day and sends nothing but the package name; set `AAW_NO_UPDATE_CHECK=1` to switch the check off.

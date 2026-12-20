@@ -57,7 +57,7 @@ def pane_raw(session: str) -> str:
 # ── transcript ──────────────────────────────────────────────────────────────
 
 
-MODEL_AGENTS = ("claude", "codex", "gemini", "grok", "cursor", "copilot")  # scoot publishes its own at start
+MODEL_AGENTS = ("claude", "codex", "gemini", "grok", "cursor", "copilot", "antigravity")  # scoot publishes its own at start
 MODEL_BLOCK_BYTES = 256 * 1024  # the backward scan's step
 MODEL_SCAN_BYTES = 64 * 1024 * 1024  # how far back a transcript is searched for its model
 
@@ -146,7 +146,8 @@ def active_model(payload: dict, agent: str) -> str:
     """The model to show for this session: the hook input's, else the newest one the
     agent's own record of the session names, else "" (unknown: never a guess from the
     agent's config defaults). Claude, Codex and Gemini record it in the transcript, Grok
-    in the session's summary, Cursor in the session's store, Copilot in the session's record."""
+    in the session's summary, Cursor in the session's store, Copilot in the session's record;
+    Antigravity names it in every hook input."""
     if agent == "grok":
         from aaw_core.hooks import on_stop_grok
         return on_stop_grok.session_model(payload)
@@ -156,6 +157,9 @@ def active_model(payload: dict, agent: str) -> str:
     if agent == "copilot":
         from aaw_core.hooks import on_stop_copilot
         return on_stop_copilot.session_model(payload)
+    if agent == "antigravity":
+        from aaw_core.hooks import on_stop_antigravity
+        return on_stop_antigravity.session_model(payload)
     return model_from_hook(payload) or model_from_transcript(str(payload.get("transcript_path") or ""), agent)
 
 

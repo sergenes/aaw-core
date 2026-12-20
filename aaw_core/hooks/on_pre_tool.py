@@ -49,6 +49,17 @@ ALWAYS_ASK = {
     "scoot": {"web_search"},
 }
 
+# Antigravity CLI fires PreToolUse before every tool, in each of its modes, its own
+# housekeeping included (update_steps, manage_task, ask_question). Only what acts on the
+# computer or leaves it gets a card; for the rest the hook says nothing and the CLI's
+# own rules decide. Its question tool then draws its own menu, which the daemon reads
+# from the screen. The names are the card's (see on_stop_antigravity.TOOLS).
+ANTIGRAVITY_ASKS = {"Bash", "Write", "Edit", "search_web", "call_mcp_tool"}
+
+
+def antigravity_asks(tool_name: str) -> bool:
+    return tool_name in ANTIGRAVITY_ASKS or tool_name.startswith(("mcp_", "browser_"))
+
 
 # ── per-agent hook output (each agent has its own JSON dialect) ─────────────
 
@@ -69,6 +80,10 @@ def approve_output(agent: str) -> tuple[str, int]:
         return json.dumps({"permissionDecision": "allow"}), 0
     if agent == "copilot":  # its PermissionRequest hook: the answer to Copilot's own question
         return json.dumps({"behavior": "allow"}), 0
+    if agent == "antigravity":
+        # "allow" leaves the CLI's own prompt on the computer in its default mode, after
+        # the phone has said yes; "auto_approve" is the user's answer (1.6.1, 2026-12-19).
+        return json.dumps({"decision": "auto_approve"}), 0
     return json.dumps({"decision": "approve"}), 0  # Claude Code: "approve", not "allow"
 
 
@@ -89,6 +104,8 @@ def block_output(agent: str, reason: str = "Denied from mobile app.") -> tuple[s
         return json.dumps({"permissionDecision": "deny", "reason": reason}), 0
     if agent == "copilot":
         return json.dumps({"behavior": "deny", "message": reason}), 0
+    if agent == "antigravity":
+        return json.dumps({"decision": "deny", "reason": reason}), 0
     return json.dumps({"decision": "block", "reason": reason}), 0  # Claude Code: "block"
 
 
@@ -116,6 +133,9 @@ def normalize_payload(agent: str, payload: dict) -> dict:
         if "tool_input" not in payload:
             raw = payload.get("toolInput")
             payload["tool_input"] = raw if isinstance(raw, dict) else {}
+    elif agent == "antigravity":
+        from aaw_core.hooks.on_stop_antigravity import tool_call
+        payload["tool_name"], payload["tool_input"] = tool_call(payload)
     elif agent == "cursor" and payload.get("hook_event_name") == "beforeShellExecution":
         # A separate hook event with a bare top-level "command"; without it Cursor's own
         # "Not in allowlist" prompt still appears for shell commands.
@@ -153,7 +173,7 @@ def build_question(tool_name: str, tool_input: dict) -> str:
         return f"Open in the editor: {file_path or 'a file'}"
     if tool_name == "WebFetch" and tool_input.get("url"):
         return f"Fetch: {str(tool_input['url'])[:140]}"
-    if tool_name == "web_search":
+    if tool_name in ("web_search", "search_web"):  # search_web: Antigravity
         query = " ".join(str(tool_input.get("query") or "").split())
         return f"Search the web: {query[:140]}" if query else "Search the web?"
     if tool_name == "search_replace":  # Grok's Edit
@@ -190,6 +210,8 @@ def decide(settings: Settings, project: str, agent: str, payload: dict) -> tuple
     tool_input = payload.get("tool_input") or {}
     if tool_name in READONLY.get(agent, ()):
         return approve_output(agent)
+    if agent == "antigravity" and not antigravity_asks(tool_name):
+        return "", 0
     if tool_name in SHELL_TOOLS and asks_for_itself(str(tool_input.get("command") or "")):
         return approve_output(agent)
     always_ask = tool_name in ALWAYS_ASK.get(agent, ())
@@ -279,10 +301,14 @@ def main() -> int:
         return 0
     if not is_mobile_mode(settings):
         hook_log(settings, "on_pre_tool", "mobile_mode=OFF; exit (desktop shows its dialog)")
+        if agent == "antigravity":
+            print("{}")
         return 0
     out, code = decide(settings, project, agent, normalize_payload(agent, read_payload()))
     if out:
         print(out)
+    elif agent == "antigravity":
+        print("{}")  # it counts an empty answer as a failed hook; this one decides nothing
     return code
 
 

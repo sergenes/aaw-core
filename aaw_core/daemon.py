@@ -269,7 +269,7 @@ def deliver_late(transport: RelayTransport, session: str) -> bool:
 
 
 AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini CLI", "grok": "Grok",
-                "cursor": "Cursor", "scoot": "scoot", "copilot": "GitHub Copilot"}
+                "cursor": "Cursor", "scoot": "scoot", "copilot": "GitHub Copilot", "antigravity": "Antigravity"}
 
 
 def agent_label(agent: str) -> str:
@@ -326,9 +326,10 @@ REFUSAL_WINDOW_S = 25.0
 # its SessionStart hook; these agents run no such hook of ours (a new Codex hook loses
 # Codex's trust), so the daemon resets the feed when it delivers one. Commands typed in
 # the terminal itself are not seen. Captured 2026-12-06: Codex 0.162.1, Grok Build 2.0.13
-# (also `cursor-agent`), Gemini CLI 0.72.0; Copilot CLI 1.0.123 on 2026-12-09.
+# (also `cursor-agent`), Gemini CLI 0.72.0; Copilot CLI 1.0.123 on 2026-12-09; Antigravity
+# CLI 1.6.1 on 2026-12-20 (/new is its alias of /clear).
 RESET_COMMANDS = {"codex": ("/new", "/clear"), "grok": ("/new", "/clear"), "cursor": ("/new", "/clear"),
-                  "gemini": ("/clear",), "copilot": ("/new", "/clear")}
+                  "gemini": ("/clear",), "copilot": ("/new", "/clear"), "antigravity": ("/clear", "/new")}
 # What each agent prints when its context was compacted; no hook reports it, so the
 # daemon watches the screen after it delivers the command and posts the line.
 COMPACT_RESULTS = {
@@ -336,6 +337,9 @@ COMPACT_RESULTS = {
     "grok": ("/compact", re.compile(r"Compaction completed in [\d.]+\s*s\.?")),
     "cursor": ("/compact", re.compile(r"Compaction completed in [\d.]+\s*s\.?")),
     "gemini": ("/compress", re.compile(r"Chat history compressed from [\d,]+ to [\d,]+ tokens\.?")),
+    # Under a "Conversation compacted" rule: "3 steps summarized · context 13.0k → ~17.1k
+    # (412 summary) · took 8s" (Antigravity CLI 1.6.1, 2026-12-20).
+    "antigravity": ("/compact", re.compile(r"\d+ steps? summarized · context [^\n]*? took \d+\s*s")),
 }
 COMPACT_WATCH_S = 300.0
 
@@ -640,6 +644,14 @@ def handle_command(cmd: dict, transport: RelayTransport, settings: Settings, *, 
             transport.clear_events()
             transport.init_local_log(is_reconnect=False)
             update_subagents(settings, project_id, clear=True)
+            # The echo went with the old feed. A phone that got the echo and the reset
+            # within one screen update never saw its prompt taken and offered to send
+            # it again (Antigravity clears at once, 2026-12-20), so the new feed
+            # starts with it, as after Claude Code's /clear.
+            echo = {"role": "user", "content": args, "agent": agent, **(transport.sender_of(cmd) or {})}
+            if cmd.get("id"):
+                echo["command_id"] = cmd["id"]
+            transport.write_event("message", echo)
             log(f"{args.split(' ')[0]}: a new conversation; the feed was reset")
         elif compact and turn_watch is not None:
             turn_watch["compact_since"] = time.monotonic()
@@ -1518,7 +1530,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--project-dir", metavar="PATH", required=True, help="the project folder the agent runs in")
     p.add_argument("--project-id", metavar="ID", default=None,
                    help="session identity (feed id, tmux name minus 'aaw-'); defaults to the folder basename")
-    p.add_argument("--agent", metavar="NAME", default="claude", help="claude, codex, gemini, grok, cursor, scoot, or copilot")
+    p.add_argument("--agent", metavar="NAME", default="claude", help="claude, codex, gemini, grok, cursor, scoot, copilot, or antigravity")
     p.add_argument("--app", action="store_true",
                    help="an app session: run the agent as a child process, with no terminal (appdaemon.py)")
     p.add_argument("--new-agent", action="store_true",

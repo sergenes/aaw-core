@@ -64,6 +64,11 @@ grok() {
 copilot() {
     if command -v _aaw_run >/dev/null 2>&1; then _aaw_run copilot copilot "$@"; else command copilot "$@"; fi
 }
+# Antigravity CLI: bridged only bare, as the session it starts; a subcommand (`agy models`),
+# a flag or a prompt (`agy -p`) goes to the program untouched.
+agy() {
+    if [ "$#" -eq 0 ] && command -v _aaw_run >/dev/null 2>&1; then _aaw_run antigravity agy; else command agy "$@"; fi
+}
 # Cursor's CLI is cursor-agent.
 cursor-agent() {
     if command -v _aaw_run >/dev/null 2>&1; then _aaw_run cursor cursor-agent "$@"; else command cursor-agent "$@"; fi

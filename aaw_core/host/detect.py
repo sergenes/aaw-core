@@ -472,6 +472,38 @@ def copilot_models_failed(pane: str) -> str:
     return " ".join(w for w in words if w)
 
 
+_ANTIGRAVITY_MODEL_ROW = re.compile(r"^(?P<cursor>>| ) (?P<text>\S.*?)\s*$")
+
+
+def _antigravity_model_menu(lines: list[str]) -> dict | None:
+    """Antigravity CLI's /model: "Switch Model" under the input field, a search field, the
+    models with "> " on the chosen row and "(current)" after the one in use, then the
+    effort slider and a "Keyboard:" legend (1.6.1, 2026-12-20). The arrows move, Enter
+    chooses; the effort stays as it is."""
+    rows = [ln.rstrip() for ln in lines]
+    while rows and not rows[-1]:
+        rows.pop()
+    legend = next((i for i in range(len(rows) - 1, max(-1, len(rows) - 6), -1)
+                   if rows[i].strip().startswith("Keyboard:") and "Navigate" in rows[i]), None)
+    if legend is None:
+        return None
+    title = next((i for i in range(legend - 1, max(-1, legend - 40), -1) if rows[i].strip() == "Switch Model"), None)
+    if title is None:
+        return None
+    options, cursor = [], None
+    for ln in rows[title + 1: legend]:
+        s = ln.strip()
+        if s.startswith("Effort"):
+            break
+        m = _ANTIGRAVITY_MODEL_ROW.match(ln)
+        if not m or s.startswith("Search:") or set(s) <= set("─"):
+            continue
+        if m.group("cursor") == ">":
+            cursor = len(options)
+        options.append(m.group("text"))
+    return _menu_result("Switch Model", options, cursor, "antigravity")
+
+
 def detect_agent_menu(content: str, agent: str) -> dict | None:
     """A selection menu Codex, Gemini CLI or Grok Build opened (/model and the like), in
     the shape detect_permission_prompt returns for Claude Code's, with "arrows": the
@@ -488,6 +520,8 @@ def detect_agent_menu(content: str, agent: str) -> dict | None:
         return _scoot_model_list(lines) or _scoot_question(lines)
     elif agent == "copilot":
         found = _copilot_model_menu(lines) or _copilot_question(lines)
+    elif agent == "antigravity":
+        found = _antigravity_model_menu(lines)  # its other menus are numbered: the screen-question reader has them
     else:
         return None
     return found or detect_screen_question(content, agent)
@@ -498,6 +532,12 @@ _KEY_HINT = re.compile(r"\b(?:enter|esc|confirm|cancel|select|navigate)\b|[↑�
 _SHORTCUT = re.compile(r"\s+\((?:[a-z]|esc|tab|enter)\)$", re.IGNORECASE)
 
 
+# Antigravity CLI's question tool: "Question 1/1: <the question>", its choices numbered,
+# and a last row for an answer in the user's own words (1.6.1, 2026-12-20).
+_ANTIGRAVITY_COUNT = re.compile(r"^Question \d+/\d+:\s*")
+ANTIGRAVITY_OWN_ANSWER = re.compile(r"^Write-in\b", re.IGNORECASE)
+
+
 def detect_screen_question(content: str, agent: str) -> dict | None:
     """Any question an agent asks on its own screen, outside our hooks: a numbered list at
     the bottom with a cursor on one row and only a key hint below it. Codex asked to run a
@@ -505,7 +545,7 @@ def detect_screen_question(content: str, agent: str) -> dict | None:
     question on the phone or the Mac (2026-12-06); Gemini and Grok Build ask theirs the
     same way when no hook decides. The specific readers go first; this is what is left.
     The answer walks the cursor from where it is when the answer comes."""
-    if agent not in ("codex", "gemini", "grok", "cursor", "copilot"):
+    if agent not in ("codex", "gemini", "grok", "cursor", "copilot", "antigravity"):
         return None
     if detect_trust_dialog(content, agent) or (agent == "codex" and detect_codex_update_dialog(content)):
         return None  # their own readers answer these
@@ -524,6 +564,8 @@ def detect_screen_question(content: str, agent: str) -> dict | None:
     below = [inner(ln) for ln in lines[last + 1:] if inner(ln) and not _RULE.match(ln) and not set(inner(ln)) <= set("─╰╯")]
     if len(below) > 3 or not any(_KEY_HINT.search(ln) for ln in below):
         return None
+    if agent == "antigravity" and not any("Navigate" in ln for ln in below):
+        return None  # a numbered list in an answer, above the input field's own key hint
     rows: list[tuple[int, str, bool]] = []
     first = last
     for i in range(last, max(-1, last - 15), -1):
@@ -540,6 +582,10 @@ def detect_screen_question(content: str, agent: str) -> dict | None:
     marked = [k for k, (_, _, cur) in enumerate(rows) if cur]
     if len(marked) != 1:
         return None
+    if agent == "antigravity" and ANTIGRAVITY_OWN_ANSWER.match(rows[-1][1]) and marked[0] != len(rows) - 1:
+        rows = rows[:-1]  # the row for an answer in the user's own words: left out of the card
+        if len(rows) < 2:
+            return None
     # The dialog above the list reaches up to the transcript ("• ..." an agent's step, "› ..."
     # a prompt). Its first line ending in "?" is the question; the lines after it (a reason,
     # the command) go on the card with it.
@@ -559,8 +605,10 @@ def detect_screen_question(content: str, agent: str) -> dict | None:
     if q is None:
         q = next((k for k in range(len(above) - 1, -1, -1) if above[k]), None)
     title = above[q] if q is not None else "Choose one"
-    # Copilot says what the question is about (a title, the command) before it asks.
-    around = above[:q] if agent == "copilot" else above[q + 1:]
+    if agent == "antigravity":
+        title = _ANTIGRAVITY_COUNT.sub("", title)
+    # Copilot and Antigravity say what the question is about (a title, the command) before they ask.
+    around = above[:q] if agent in ("copilot", "antigravity") else above[q + 1:]
     context = [ln for ln in (around if q is not None else []) if ln][:8]
     options = [_SHORTCUT.sub("", text) for _, text, _ in rows]
     yes_no = any(re.match(r"yes\b", o, re.IGNORECASE) for o in options) and \
@@ -843,6 +891,31 @@ def detect_copilot_trust_dialog(pane: str) -> dict | None:
             "hash": hashlib.sha1(f"trust:copilot:{'|'.join(rows)}".encode()).hexdigest(), "keys": keys}
 
 
+ANTIGRAVITY_TRUST_QUESTION = "Do you trust the contents of this project?"
+
+
+def detect_antigravity_trust_dialog(pane: str) -> dict | None:
+    """Antigravity CLI's question on the first open of a folder: "Yes, I trust this
+    folder" (preselected) and "No, exit", arrow keys and Enter; the CLI goes on without a
+    restart (seen with 1.6.1, 2026-12-19). Returns the same shape as the Claude one."""
+    if ANTIGRAVITY_TRUST_QUESTION not in pane or TRUST_YES not in pane:
+        return None
+    lines = [ln.strip() for ln in pane.split("\n")]
+    folder = ""
+    for i, ln in enumerate(lines):
+        if ln.startswith("Accessing workspace:"):
+            folder = next((x for x in lines[i + 1:i + 4] if x), "")
+            break
+    selected = next((0 if TRUST_YES in ln else 1 for ln in lines if ln.startswith(">") and
+                     (TRUST_YES in ln or TRUST_NO in ln)), 0)
+    where = f": {folder}" if folder else ""
+    question = f"Antigravity asks whether to trust this folder before it reads, edits and runs files there{where}"
+    keys = {TRUST_YES: ["Enter"] if selected == 0 else ["Up", "Enter"],
+            TRUST_NO: ["Down", "Enter"] if selected == 0 else ["Enter"]}
+    return {"question": question, "options": [TRUST_YES, TRUST_NO], "folder": folder,
+            "hash": hashlib.sha1(f"trust:antigravity:{folder}".encode()).hexdigest(), "keys": keys}
+
+
 def detect_trust_dialog(pane: str, agent: str) -> dict | None:
     """The agent's own "trust this folder" question, for the agents that ask one (Codex
     and Cursor are started trusting; scoot does not ask). {question, options, folder,
@@ -855,6 +928,8 @@ def detect_trust_dialog(pane: str, agent: str) -> dict | None:
         return detect_grok_trust_dialog(pane)
     if agent == "copilot":
         return detect_copilot_trust_dialog(pane)
+    if agent == "antigravity":
+        return detect_antigravity_trust_dialog(pane)
     return None
 
 
@@ -1008,6 +1083,13 @@ def _other_agent_idle(pane: str, agent: str) -> bool:
         # field. A picker's search field looks like it; its footer ends "esc to cancel".
         return (len(tail) >= 4 and "ctrl+c interrupt" not in tail[-1] and "esc to cancel" not in tail[-1]
                 and bool(_COPILOT_EDGE.match(tail[-2])) and any(_COPILOT_EDGE.match(ln) for ln in tail[-8:-2]))
+    if agent == "antigravity":
+        # The input field ("> ") sits between two rules above the footer, also while a
+        # turn runs; the footer then starts "esc to cancel". At rest it reads "? for
+        # shortcuts", or only the mode and the model once something is typed. A menu or a
+        # question replaces the field and has no rule under it.
+        return (len(tail) >= 4 and "esc to cancel" not in tail[-1] and bool(_RULE.match(tail[-2]))
+                and tail[-3].startswith(">") and bool(_RULE.match(tail[-4])))
     return False
 
 

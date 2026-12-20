@@ -1,6 +1,7 @@
 """UserPromptSubmit hook: the user's prompt appears on the phone right away.
 
-Fires each time the user submits a prompt to Claude Code, Codex, or Gemini.
+Fires each time the user submits a prompt to Claude Code, Codex, or Gemini, and before
+each call Antigravity CLI makes to its model (its PreInvocation: see user_prompt_from).
 Never blocks: it always exits 0 with no output, whatever happens.
 """
 
@@ -39,6 +40,12 @@ def strip_paste_markers(text: str) -> str:
 def user_prompt_from(payload: dict, agent: str) -> str:
     """The prompt text worth showing, or "" for slash commands and synthetic turns."""
     text = (payload.get("user_prompt") or payload.get("prompt") or "").strip()
+    if agent == "antigravity":
+        # It has no prompt hook: PreInvocation fires before each call to the model, and
+        # the first one of a turn (invocationNum 0) is the prompt, in lastUserInput.
+        from aaw_core.hooks.on_stop_antigravity import is_subagent
+        first = payload.get("invocationNum") == 0 and not is_subagent(payload)
+        text = str(payload.get("lastUserInput") or "").strip() if first else ""
     if agent == "grok":  # Grok wraps prompts in <user_query> tags
         text = re.sub(r"</?user_query>", "", text, flags=re.IGNORECASE).strip()
     if not text or text.startswith("/") or text.startswith(SYNTHETIC_PROMPT_PREFIXES):
@@ -56,7 +63,7 @@ def main() -> int:
     # not be written yet, so reading it now could show the previous model.
     # Grok names none in the input; its session summary holds the current one.
     model = model_from_hook(payload) if agent in ("claude", "codex") else ""
-    if agent == "grok":
+    if agent == "grok" or (agent == "antigravity" and payload.get("invocationNum") == 0):
         model = active_model(payload, agent)
     if text or model:
         transport = open_transport(settings, project)
@@ -74,6 +81,8 @@ def main() -> int:
     block = told_block(settings, project, agent, str(payload.get("session_id") or payload.get("conversation_id") or ""))
     if block:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": block}}))
+    elif agent == "antigravity":
+        print("{}")  # it counts an empty answer as a failed hook
     return 0
 
 
