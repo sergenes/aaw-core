@@ -49,8 +49,9 @@ def scoot_model() -> str:
 # Agents whose session-start hook may print plain text that becomes context. Codex has no
 # session-start hook of ours (a new entry would need the user's trust in /hooks) and scoot
 # adds context at a prompt, so those two are told by the prompt hook, once per session
-# (`told_block`). Copilot takes it as JSON from its session-start hook. Gemini, Grok and
-# Cursor have no hook of ours that can add context.
+# (`told_block`). Copilot takes it as JSON from its session-start hook. Gemini, Antigravity,
+# Grok and Cursor have no hook of ours that can add context: they read it from their
+# instruction files (host/hooks_installer.py).
 CONTEXT_AGENTS = ("claude",)
 JSON_CONTEXT_AGENTS = ("copilot",)  # the same words, as the hook's JSON answer
 PROMPT_CONTEXT_AGENTS = ("codex", "scoot")

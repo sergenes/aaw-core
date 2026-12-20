@@ -107,7 +107,7 @@ It is off until you turn it on with `aaw peers on`.
 - In an app session (Claude Code with no terminal), `/model` asks which model on a card, and `/model <name>` changes to it.
 
 Every agent learns the commands by itself. Claude Code, Codex, scoot and Copilot are told by a hook when a session starts.
-Gemini, Grok and Cursor have no hook that can, so `aaw peers on` writes the same words where each reads its global instructions, and `aaw peers off` removes them: a file of its own in `~/.grok/rules` and `~/.cursor/rules`, and a marked block in `~/.gemini/GEMINI.md` (the rest of that file is yours and is not touched).
+Gemini, Antigravity, Grok and Cursor have no hook that can, so `aaw peers on` writes the same words where each reads its global instructions, and `aaw peers off` removes them: a file of its own in `~/.grok/rules` and `~/.cursor/rules`, and a marked block in `~/.gemini/GEMINI.md`, which Gemini CLI and Antigravity CLI both read (the rest of that file is yours and is not touched).
 The card is not a security wall: an agent with a shell could type into another session's terminal. It is the agreed road for agents that follow instructions, and your view of what crosses between sessions.
 
 ## When the terminal window is gone
