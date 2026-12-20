@@ -966,3 +966,74 @@ def test_a_wrapped_scope_menu_is_still_read():
 
 def test_scoots_questions_are_only_read_for_scoot():
     assert detect.detect_agent_menu(_menu_screen("scoot-steps"), "claude") is None
+
+
+# Claude Code 2.1.353, captured 2026-12-20: /model typed while a turn runs. No "❯ /model"
+# line is printed and the spinner shows one of its other glyphs.
+MODEL_PICKER_MID_TURN = """❯ Run the shell command: sleep 45   (foreground, one Bash call), then say done.
+
+⏺ Bash(sleep 45)
+  ⎿  Running… (13s)
+     (ctrl+b twice to run in background)
+
+✽ Inferring… (16s · ↓ 80 tokens)
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Select model
+  Your pick is the default for new sessions. For other models, use --model.
+
+    1.  Default (recommended)  Opus 5.5 · For complex work and everyday tasks
+    2.  Opus 5.5               For complex work and everyday tasks
+  ❯ 3.  Fable 5.2 ✔            For your toughest challenges
+    4.  Sonnet 5.5             Most efficient for simpler tasks
+    5.  Haiku 5.5              Fastest for quick answers
+    ▸   More models
+
+  ◐ Medium effort (default) ←/→ to adjust
+
+  Use /fast to turn on fast mode (Fable 5.2).
+
+  ↑/↓ to navigate · s to use this session only · enter to save · esc to cancel
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on
+"""
+
+PERMISSION_UNDER_A_RULE = """❯ Run: python3 -c 'print(1)'
+
+⏺ Bash(python3 -c 'print(1)')
+  ⎿  Waiting…
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Bash command
+ Print 1 with Python
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ python3 -c 'print(1)'
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don’t ask again for: python3 *
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel
+"""
+
+
+def test_a_picker_opened_while_a_turn_runs_is_a_menu_not_an_approval_of_the_running_tool():
+    """It was read as a permission prompt titled "Bash(sleep 45)": a wrong card, and with
+    auto-approve on the engine would have pressed "1" on the model picker."""
+    perm = detect.detect_permission_prompt(MODEL_PICKER_MID_TURN)
+    assert perm["menu"] is True and perm["question"] == "Select model"
+    assert perm["options"][0] == "Default (recommended) · Opus 5.5 · For complex work and everyday tasks"
+    assert perm["cursor"] == 2
+
+
+def test_a_tool_approval_under_the_same_rule_stays_an_approval():
+    perm = detect.detect_permission_prompt(PERMISSION_UNDER_A_RULE)
+    assert perm["menu"] is False and perm["question"] == "Bash(python3 -c 'print(1)')"
+    assert perm["options"][0] == "Yes" and perm["options"][-1] == "No"

@@ -41,6 +41,10 @@ def _md5(text: str) -> str:
 _AQ_META_ROW = re.compile(r"^(?:\[[ xX]\]\s+)?(?:type something\.?|chat about this)$", re.IGNORECASE)
 
 
+# The line a tool approval or the plan approval asks with, inside its dialog.
+_APPROVAL_ASK = re.compile(r"^(?:Do you want|Would you like)\b.*\?$", re.IGNORECASE)
+
+
 def detect_permission_prompt(content: str) -> dict | None:
     """Claude Code's numbered permission menu ("1. Yes / 2. Yes, and don't ask again /
     3. No"), which waits for a single keypress. Returns {question, options, hash,
@@ -118,6 +122,17 @@ def detect_permission_prompt(content: str) -> dict | None:
         if re.match(r"^❯\s+\S", s) or re.match(r"^✻\s", s):
             start, menu = i + 1, True
             break
+        # A dialog is drawn under a full-width rule. One the user opened while a turn runs
+        # has no "❯ /model" line and the spinner (any of its glyphs) above it, so the walk
+        # went on to the running tool's line: the model picker became a permission prompt
+        # titled with that command, which auto-approve would then answer with "1" (Claude
+        # Code 2.1.353, 2026-12-20). A tool approval asks "Do you want to ...?" inside its
+        # dialog; a dialog that does not is a menu, and what is above the rule is history.
+        if _RULE.match(lines[i]):
+            inside = [ln.strip() for ln in lines[i + 1: first_idx]]
+            if not any(_APPROVAL_ASK.match(ln) for ln in inside):
+                start, menu = i + 1, True
+                break
     if not question:
         question_lines = []
         for line in lines[max(start, first_idx - 10): first_idx]:
