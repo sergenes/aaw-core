@@ -96,7 +96,7 @@ def test_gemini_on_windows_gets_the_powershell_call_operator(home, monkeypatch):
 
 def test_the_forms_table_changes_only_windows(monkeypatch):
     monkeypatch.setattr(hi.compat, "WINDOWS", False)
-    assert {hi.hook_form(a) for a in ("claude", "codex", "gemini", "grok", "cursor", "scoot", "copilot")} == {"shell"}
+    assert {hi.hook_form(a) for a in ("claude", "codex", "gemini", "grok", "cursor", "scoot", "copilot", "antigravity")} == {"shell"}
     monkeypatch.setattr(hi.compat, "WINDOWS", True)
     assert (hi.hook_form("claude"), hi.hook_form("gemini"), hi.hook_form("codex")) == ("exec", "powershell", "shell")
 

@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 from datetime import UTC, datetime, timedelta
@@ -419,6 +420,52 @@ def fetch_usage_grok_any(transport, project_dir: Path) -> bool:
     return fetch_usage_grok(transport, project_dir) or fetch_usage_transcripts(transport, project_dir, "grok")
 
 
+def antigravity_usage_lines(report: dict) -> tuple[list[str], int]:
+    """The lines for the feed and the share of the weekly limit used (0 to 100), from the
+    answer of `agy usage --json`: groups of models, each with limits ("buckets") that name
+    the fraction left and when it is full again."""
+    data = (report.get("command") or {}).get("data") or {}
+    lines, used = ["📊 Antigravity Usage"], 0
+    for group in data.get("groups") or []:
+        if not isinstance(group, dict):
+            continue
+        for bucket in group.get("buckets") or []:
+            if not isinstance(bucket, dict) or not isinstance(bucket.get("remaining_fraction"), (int, float)):
+                continue
+            left = max(0, min(100, round(float(bucket["remaining_fraction"]) * 100)))
+            line = f"{group.get('name') or 'Models'}: {left}% left"
+            if bucket.get("window"):
+                line += f" ({bucket['window']} limit)"
+            reset = str(bucket.get("reset_time") or "")
+            if reset:
+                line += f", full again {reset[:16].replace('T', ' ')} UTC"
+            lines.append(line)
+            if bucket.get("window") == "weekly" or not used:
+                used = 100 - left
+    return lines, used
+
+
+def fetch_usage_antigravity(transport, project_dir: Path) -> bool:
+    """Antigravity CLI keeps its quota on Google's side: `agy usage --json` asks for it
+    (1.6.1, 2026-12-20). False when the CLI is missing, signed out or offline."""
+    binary = shutil.which("agy")
+    if not binary:
+        return False
+    try:
+        out = subprocess.run([binary, "usage", "--json"], capture_output=True, text=True, timeout=30,
+                             check=False, stdin=subprocess.DEVNULL).stdout
+        report = json.loads(out)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    if not isinstance(report, dict):
+        return False
+    lines, used = antigravity_usage_lines(report)
+    if len(lines) < 2:
+        return False
+    _publish(transport, lines, 0, used, lines[1])
+    return True
+
+
 GROK_BUILD = "grok-build"
 
 
@@ -439,7 +486,7 @@ def _is_grok_build(command: str) -> bool:
 
 
 FETCHERS = {"claude": fetch_usage_claude, "codex": fetch_usage_codex, "grok": fetch_usage_grok_any,
-            "gemini": fetch_usage_gemini, "scoot": fetch_usage_scoot,
+            "gemini": fetch_usage_gemini, "scoot": fetch_usage_scoot, "antigravity": fetch_usage_antigravity,
             "cursor": lambda transport, project_dir: fetch_usage_transcripts(transport, project_dir, "cursor")}
 
 

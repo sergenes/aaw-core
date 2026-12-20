@@ -122,6 +122,9 @@ def normalize(agent: str, payload: dict) -> dict:
             payload["tool_name"] = payload["toolName"]
         if "toolInput" in payload and "tool_input" not in payload:
             payload["tool_input"] = payload["toolInput"]
+    elif agent == "antigravity":
+        from aaw_core.hooks.on_stop_antigravity import tool_call
+        payload["tool_name"], payload["tool_input"] = tool_call(payload)
     return payload
 
 
@@ -160,6 +163,8 @@ def main() -> int:
                 log(f"clipboard: sent {len(copied['content'])} characters to the phone")
         finally:
             transport.stop()
+    if agent == "antigravity":
+        print("{}")  # it counts an empty answer as a failed hook
     return 0
 
 

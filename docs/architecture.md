@@ -6,7 +6,7 @@ Everything runs on your computer except the relay, which sees only ciphertext an
 flowchart LR
   subgraph computer["your computer (aaw-core)"]
     direction TB
-    agent["agent in tmux<br/>(claude, codex, gemini, grok, cursor, scoot, copilot)"]
+    agent["agent in tmux<br/>(claude, codex, gemini, grok, cursor, scoot, copilot, antigravity)"]
     hooks["hooks<br/>(Stop, PreToolUse, Notification, ...)"]
     daemon["daemon, one per session<br/>pane detection, commands, questions"]
     supervisor["supervisor<br/>watchdogs, heartbeat, phone requests"]
@@ -65,7 +65,7 @@ sequenceDiagram
 The daemon reads the pane twice a second.
 When it recognizes a permission prompt (or an AskUserQuestion, a multi-select, Cursor's native prompt) it writes a `question` event, sets the project `waiting`, and polls for an `answer` command whose `question_id` matches; the answer becomes key presses in the pane.
 With `auto_approve` set on the project document, a yes/no prompt is answered "yes" on the computer without a round trip.
-Hooks cover the same ground for agents whose PreToolUse hook can block (Claude Code, Codex, Gemini, scoot): `on_pre_tool` asks the phone and returns the decision to the agent.
+Hooks cover the same ground for agents whose PreToolUse hook can block (Claude Code, Codex, Gemini, scoot, Antigravity): `on_pre_tool` asks the phone and returns the decision to the agent.
 A tool the agent itself never auto-approves (scoot's `web_search`) is asked on every call: `auto_approve` does not cover it, the card offers "Yes" and "No" only and is sent as a `choice` so it is pushed, and no answer in five minutes means the call is not run.
 
 ## App sessions (experimental)

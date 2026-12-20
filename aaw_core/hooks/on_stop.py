@@ -10,7 +10,14 @@ import os
 import sys
 
 from aaw_core import answer_backstop
-from aaw_core.hooks import on_stop_claude, on_stop_copilot, on_stop_cursor, on_stop_gemini, on_stop_grok
+from aaw_core.hooks import (
+    on_stop_antigravity,
+    on_stop_claude,
+    on_stop_copilot,
+    on_stop_cursor,
+    on_stop_gemini,
+    on_stop_grok,
+)
 from aaw_core.hooks.common import hook_log, notify, open_transport, preamble, read_payload, tmux_session
 from aaw_core.hooks.on_subagent import reconcile_subagents, remember_transcript
 from aaw_core.hooks.on_user_prompt import strip_paste_markers
@@ -88,12 +95,16 @@ def main() -> int:
                 response_text, user_prompt, is_final_stop, api_error_text = on_stop_cursor.run(payload)
             elif agent == "copilot":
                 response_text, user_prompt, is_final_stop, api_error_text = on_stop_copilot.run(payload)
+            elif agent == "antigravity":
+                if on_stop_antigravity.is_subagent(payload):
+                    return 0  # a subagent's turn ended, not the session's
+                response_text, user_prompt, is_final_stop, api_error_text = on_stop_antigravity.run(payload)
             else:  # claude, codex, scoot, or unknown
                 response_text, user_prompt, is_final_stop, api_error_text = on_stop_claude.run(
                     payload, settings, project, agent)
             hook_log(settings, "on_stop",
                      f"stop_type={stop_type!r} project={project!r} agent={agent} "
-                     f"transcript={'yes' if payload.get('transcript_path') else 'no'} "
+                     f"transcript={'yes' if payload.get('transcript_path') or payload.get('transcriptPath') else 'no'} "
                      f"user_prompt={bool(user_prompt)} response={bool(response_text)} final={is_final_stop}")
             if transport is None:
                 hook_log(settings, "on_stop", "transport is None (not linked?)")
@@ -164,6 +175,8 @@ def main() -> int:
     finally:
         if transport is not None:
             transport.stop()
+        if agent == "antigravity":
+            print("{}")  # it counts an empty answer as a failed hook; this one lets the turn end
     return 0
 
 

@@ -482,7 +482,7 @@ def resumes_conversation(agent: str, project_dir) -> bool:
         return False
     if agent == "scoot":
         return has_scoot_history(Path(project_dir))
-    if agent in ("gemini", "grok", "cursor", "codex", "copilot"):
+    if agent in ("gemini", "grok", "cursor", "codex", "copilot", "antigravity"):
         return False
     return has_claude_history(project_dir)
 
@@ -499,6 +499,10 @@ def agent_command(agent: str, project_dir) -> str:
         return "codex"
     if agent == "copilot":
         return "copilot"
+    if agent == "antigravity":
+        # `command` skips our own shell function, as for gemini. No mode flag: the user's
+        # own mode stays, and the PreToolUse hook is asked before every tool in each of them.
+        return "command agy"
     resume = " --continue" if resumes_conversation(agent, project_dir) else ""
     if agent == "scoot":
         return f"scoot --approval auto-read --scope anywhere{resume}"

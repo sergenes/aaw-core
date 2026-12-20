@@ -7,6 +7,7 @@
   Grok CLI     ~/.grok/hooks/aaw-core.json      a file we own
   Cursor CLI   ~/.cursor/hooks.json             merge into "hooks" (flat entries per event)
   Copilot CLI  ~/.copilot/hooks/aaw-core.json   a file we own
+  Antigravity  ~/.gemini/config/hooks.json      one named group of ours ("aaw-core")
 
 Every hook command is ``"<this python>" -m aaw_core.hooks.<name>``, so the entries
 are recognizable (``-m aaw_core.hooks.``) whatever the install location (Copilot's
@@ -62,6 +63,8 @@ HOOK_FORMS: dict[tuple[str, str], str] = {
     ("gemini", "windows"): "powershell",
     # Not listed, on purpose: Codex runs hooks through cmd /C on Windows, where the shell
     # form works; Copilot's file is in exec form everywhere (see update_copilot_hooks).
+    # Antigravity CLI's docs say it runs a hook through cmd.exe on Windows, as Codex does;
+    # not measured on Windows yet (2026-12-20), so a row may be needed after the first run.
 }
 
 
@@ -174,7 +177,8 @@ def is_installed(agent: str) -> bool:
 
 def detected_agents() -> list[str]:
     """What the heartbeat reports; Claude is listed even when absent (the default agent)."""
-    found = [a for a in ("claude", "codex", "gemini", "grok", "cursor", "scoot", "copilot") if is_installed(a)]
+    found = [a for a in ("claude", "codex", "gemini", "grok", "cursor", "scoot", "copilot", "antigravity")
+             if is_installed(a)]
     return found or ["claude"]
 
 
@@ -350,6 +354,60 @@ def update_copilot_hooks() -> Path:
     return path
 
 
+ANTIGRAVITY_GROUP = "aaw-core"  # our hooks' name in Antigravity's file, next to the user's own
+
+
+def antigravity_hooks_file() -> Path:
+    """The CLI's global hooks file, which the Antigravity app and IDE read too. Hooks in
+    the CLI's own settings.json are not loaded."""
+    return home() / ".gemini" / "config" / "hooks.json"
+
+
+def update_antigravity_hooks() -> Path:
+    """Google's Antigravity CLI, `agy` (checked with 1.6.1, 2026-12-20). Its file maps a
+    hook's name to its events, so ours is one named group and the user's own groups are
+    never touched. Timeouts are in seconds here, unlike Gemini CLI's.
+
+    PreToolUse fires before every tool in each of the CLI's modes and can hold the call:
+    the card for a tool comes from it (held 300 s in the check). The CLI has no prompt
+    hook, so PreInvocation, which fires before each call to the model, shows the prompt.
+    Nothing fires when a session ends, or when the user interrupts a turn."""
+    path = antigravity_hooks_file()
+    data = _read_json(path)
+
+    def handler(name: str, timeout: int) -> dict:
+        return {"type": "command", "command": hook_command(name), "timeout": timeout}
+
+    data[ANTIGRAVITY_GROUP] = {
+        "PreToolUse": [{"matcher": "*", "hooks": [handler("on_pre_tool", PRE_TOOL_TIMEOUT)]}],
+        "PostToolUse": [{"matcher": "*", "hooks": [handler("on_post_tool", 10)]}],
+        "PreInvocation": [handler("on_user_prompt", 10)],
+        "Stop": [handler("on_stop", 30)],
+    }
+    _write_json(path, data)
+    return path
+
+
+def remove_antigravity_hooks() -> bool:
+    """Take our group out of Antigravity's file; the file goes when nothing else is in it.
+    True if it changed anything."""
+    path = antigravity_hooks_file()
+    if not path.exists():
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict) or not is_ours(data.get(ANTIGRAVITY_GROUP)):
+        return False
+    del data[ANTIGRAVITY_GROUP]
+    if data:
+        _write_json(path, data)
+    else:
+        path.unlink(missing_ok=True)
+    return True
+
+
 def update_cursor_hooks() -> Path:
     """Cursor's file is flat: one hook object per event entry (no groups). Another tool
     (the commercial host, for one) may own entries in it, so ours are merged: replaced
@@ -381,7 +439,7 @@ def install_all(log=print) -> list[str]:
     done.append("claude")
     for agent, fn in (("scoot", update_scoot_hooks), ("codex", update_codex_hooks),
                       ("gemini", update_gemini_hooks), ("grok", update_grok_hooks), ("cursor", update_cursor_hooks),
-                      ("copilot", update_copilot_hooks)):
+                      ("copilot", update_copilot_hooks), ("antigravity", update_antigravity_hooks)):
         if is_installed(agent):
             log(f"hooks: {fn()} ({agent})")
             done.append(agent)
@@ -458,6 +516,8 @@ def remove_all() -> list[str]:
         if ours:
             owned.unlink(missing_ok=True)
             touched.append(str(owned))
+    if remove_antigravity_hooks():
+        touched.append(str(antigravity_hooks_file()))
     codex_cfg = h / ".codex" / "config.toml"
     try:
         text = codex_cfg.read_text(encoding="utf-8") if codex_cfg.exists() else ""

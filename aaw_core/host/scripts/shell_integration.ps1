@@ -1,7 +1,7 @@
 # Agents At Work Core shell integration for PowerShell. Loaded by a line in the profile:
 #   aaw shell-init | Out-String | Invoke-Expression
 #
-# Typing claude, codex, gemini, grok, copilot or scoot in a folder starts a bridged session and
+# Typing claude, codex, gemini, grok, copilot, agy or scoot in a folder starts a bridged session and
 # shows it here, so the app and the phone follow along. What shell_integration.sh is for
 # bash and zsh.
 
@@ -39,4 +39,6 @@ function global:codex { Invoke-AawAgent codex codex $args ($MyInvocation.Pipelin
 function global:gemini { Invoke-AawAgent gemini gemini $args ($MyInvocation.PipelinePosition -lt $MyInvocation.PipelineLength) }
 function global:grok { Invoke-AawAgent grok grok $args ($MyInvocation.PipelinePosition -lt $MyInvocation.PipelineLength) }
 function global:copilot { Invoke-AawAgent copilot copilot $args ($MyInvocation.PipelinePosition -lt $MyInvocation.PipelineLength) }
+# Antigravity CLI: bridged only bare, as for every program here; `agy models` or `agy -p` reach it untouched.
+function global:agy { Invoke-AawAgent antigravity agy $args ($MyInvocation.PipelinePosition -lt $MyInvocation.PipelineLength) }
 function global:scoot { Invoke-AawAgent scoot scoot $args ($MyInvocation.PipelinePosition -lt $MyInvocation.PipelineLength) }

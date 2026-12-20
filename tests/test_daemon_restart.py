@@ -139,12 +139,19 @@ def test_a_new_conversation_from_the_phone_resets_the_feed(monkeypatch, tmp_path
     def send(agent, text):
         t = FakeTransport()
         t.sender_of = lambda c: {}
-        daemon.handle_command({"payload": {"command": "text", "args": text, "source": "desktop"}}, t, settings,
-                              session="aaw-p", agent=agent, project_dir=tmp_path, project_id="p", turn_watch={})
+        t.write_event = lambda kind, payload, **k: t.calls.append(f"echo={payload['content']}:{payload.get('command_id')}")
+        daemon.handle_command({"id": "c1", "payload": {"command": "text", "args": text, "source": "desktop"}}, t,
+                              settings, session="aaw-p", agent=agent, project_dir=tmp_path, project_id="p",
+                              turn_watch={})
         return t.calls
 
-    for agent, text in (("codex", "/new"), ("codex", "/clear"), ("grok", "/new"), ("gemini", "/clear")):
-        assert "clear_events" in send(agent, text), (agent, text)
+    for agent, text in (("codex", "/new"), ("codex", "/clear"), ("grok", "/new"), ("gemini", "/clear"),
+                        ("antigravity", "/clear")):
+        calls = send(agent, text)
+        assert "clear_events" in calls, (agent, text)
+        # 2026-12-20: the echo went with the old feed and the phone offered to send the
+        # command again; the new feed starts with it.
+        assert calls[-1] == f"echo={text}:c1" and calls.index("clear_events") < len(calls) - 1
     assert "clear_events" not in send("claude", "/clear")  # its SessionStart hook does it
     assert "clear_events" not in send("codex", "/newsletter draft")
     assert "clear_events" not in send("gemini", "/new")  # not a Gemini command
