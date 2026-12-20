@@ -217,7 +217,11 @@ def asks_for_itself(command: str) -> bool:
         words = shlex.split(command)
     except ValueError:
         return False
-    return len(words) >= 2 and os.path.basename(words[0]) == "aaw" and words[1] in OWN_COMMANDS
+    if len(words) < 2 or os.path.basename(words[0]) != "aaw" or words[1] not in OWN_COMMANDS:
+        return False
+    # `aaw peers` lists and `aaw peers log` reads. Its switches are the user's: an agent
+    # that turned the cards off, or emptied the record, would undo what they are for.
+    return words[1] != "peers" or all(w in ("--json", "log") for w in words[2:])
 
 
 def decide(settings: Settings, project: str, agent: str, payload: dict, unreviewed: bool = False) -> tuple[str, int]:

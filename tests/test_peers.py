@@ -433,6 +433,9 @@ def test_peers_is_off_until_the_user_turns_it_on(home, monkeypatch, capsys):
     _in_session(monkeypatch)
     assert "are off on this computer" in _fails(["tell", "scootcli", "hi"], capsys)
     assert "are off on this computer" in _fails(["know", "add", "a", "--text", "x"], capsys)
+    for switch in (["peers", "on"], ["peers", "--cards", "off"], ["peers", "log", "--clear"]):
+        assert "only the user changes this" in _fails(switch, capsys)  # not an agent inside a session
+    monkeypatch.delenv("AAW_PROJECT")
     assert cli.main(["peers", "on"]) == 0
     assert json.loads((home / "config.json").read_text(encoding="utf-8"))["peers"] is True
     assert cli.main(["peers", "--json"]) == 0
@@ -695,3 +698,56 @@ def test_a_waiting_worker_keeps_its_request_fresh(settings, monkeypatch):
     monkeypatch.setattr(peers, "my_turn", my_turn)
     peers.wait_my_turn(settings, mine, "bridge")
     assert len(looks) == 3 and mine.stat().st_mtime > aged + 900
+
+
+def test_what_the_sessions_said_is_recorded_whole_and_the_user_empties_it(home, settings, monkeypatch, capsys):
+    """With no card the record is where the user reads what crossed between sessions:
+    a message sent after a card, one sent with none, one refused, and the answer."""
+    from aaw_core.host import cli
+    monkeypatch.setattr(sessions, "session_alive", lambda project: True)
+    monkeypatch.setattr(sessions, "list_sessions", list)
+    long = "why " * 300  # the line in the conversation is cut; the record is not
+    peers.run_request(settings, {**TELL, "text": long}, _opener(bridge=FakeTransport("bridge", answers=[peers.SEND]),
+                                                             scootcli=FakeTransport("scootcli")))
+    peers.run_request(settings, TELL, _opener(bridge=FakeTransport("bridge", answers=[peers.DONT_SEND]),
+                                              scootcli=FakeTransport("scootcli")))
+    peers.run_request(_free(settings), TELL, _opener(bridge=FakeTransport("bridge"), scootcli=FakeTransport("scootcli")))
+    _log_prompt(settings, "scootcli", "[from Claude in bridge, not reviewed by the user] " + TELL["text"],
+                int(time.time() * 1000) + 5)
+    assert peers.return_answer(settings, "scootcli", "scoot", "The tests pass.",
+                               _opener(bridge=FakeTransport("bridge"))) == "answer returned to bridge"
+    got = [(e["kind"], e["from"], e["to"], e["reviewed"]) for e in peers.conversations(settings)]
+    assert got == [("message", "bridge", "scootcli", True), ("not_sent", "bridge", "scootcli", True),
+                   ("message", "bridge", "scootcli", False), ("answer", "scootcli", "bridge", False)]
+    entries = peers.conversations(settings)
+    assert entries[0]["text"] == long and entries[1]["why"] == "the user did not approve it"
+    assert entries[3]["text"] == "The tests pass." and entries[3]["from_agent"] == "scoot"
+    if os.name != "nt":
+        assert peers.conversations_path(settings).stat().st_mode & 0o777 == 0o600
+
+    monkeypatch.setattr(cli, "load_settings", lambda: settings, raising=False)
+    monkeypatch.setenv("AAW_STATE_DIR", str(settings.state_dir))
+    assert cli.main(["peers", "log"]) == 0
+    out = capsys.readouterr().out
+    assert "Claude in bridge → Scoot in scootcli (no card)" in out and "Scoot in scootcli → Claude in bridge (answer)" in out
+    assert "(not sent: the user did not approve it)" in out and "    The tests pass." in out
+    assert cli.main(["peers", "log", "--json"]) == 0
+    assert len(json.loads(capsys.readouterr().out)["entries"]) == 4
+    assert cli.main(["peers", "log", "--clear"]) == 0
+    assert "Removed 4" in capsys.readouterr().out and peers.conversations(settings) == []
+
+
+def test_the_record_drops_its_older_half_when_it_is_full(settings, monkeypatch):
+    monkeypatch.setattr(peers, "MAX_LOG_BYTES", 2000)
+    for i in range(40):
+        peers.record(settings, "message", ("a", "claude"), ("b", "codex"), f"message {i} " + "x" * 80, reviewed=True)
+    kept = peers.conversations(settings)
+    assert 5 < len(kept) < 40 and kept[-1]["text"].startswith("message 39 ")
+    assert peers.conversations_path(settings).stat().st_size <= 2000
+
+
+def test_an_agent_reads_the_list_and_the_record_but_the_switches_are_the_users():
+    for cmd, own in (("aaw peers", True), ("aaw peers --json", True), ("aaw peers log", True),
+                     ("aaw peers --cards off", False), ("aaw peers off", False), ("aaw peers log --clear", False),
+                     ("aaw tell web 'hi'", True)):
+        assert on_pre_tool.asks_for_itself(cmd) is own, cmd

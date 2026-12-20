@@ -374,6 +374,69 @@ def ask(transport, project: str, agent: str, question: str, context: str, option
     return None
 
 
+# ── what the sessions said to each other ─────────────────────────────────────
+# One file on this computer, never sent anywhere: every message an agent proposed (sent
+# after a card, sent with no card, or not sent) and every answer, whole. With the card
+# gone it is where the user reads what crossed between sessions (`aaw peers log`, the Mac
+# app's window), and they empty it when they like.
+
+MAX_LOG_BYTES = 2_000_000  # past it the older half goes
+
+
+def conversations_path(settings: Settings) -> Path:
+    return settings.state_dir / "peer" / "conversations.jsonl"
+
+
+def record(settings: Settings, kind: str, sender: tuple[str, str], receiver: tuple[str, str], text: str,
+           **more) -> None:
+    """Append one line: kind is "message", "answer" or "not_sent"; sender and receiver are
+    (session, agent). Never raises: the exchange matters more than its record."""
+    try:
+        path = conversations_path(settings)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps({"ts_ms": int(time.time() * 1000), "kind": kind, "from": sender[0],
+                           "from_agent": sender[1], "to": receiver[0], "to_agent": receiver[1],
+                           "text": text, **more}, ensure_ascii=False) + "\n"
+        if path.exists() and path.stat().st_size + len(line) > MAX_LOG_BYTES:
+            lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+            path.write_text("".join(lines[len(lines) // 2:]), encoding="utf-8")
+        new = not path.exists()
+        with path.open("a", encoding="utf-8") as f:
+            f.write(line)
+        if new and not compat.WINDOWS:
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def conversations(settings: Settings) -> list[dict]:
+    """Every recorded line, oldest first; a line that cannot be read is left out."""
+    try:
+        lines = conversations_path(settings).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict):
+            out.append(entry)
+    return out
+
+
+def clear_conversations(settings: Settings) -> int:
+    """Empty the record. Returns how many lines it held."""
+    count = len(conversations(settings))
+    conversations_path(settings).unlink(missing_ok=True)
+    return count
+
+
+def _ends(request: dict) -> tuple[tuple[str, str], tuple[str, str]]:
+    return (request["from"], request.get("agent") or ""), (request["to"], request.get("to_agent") or "")
+
+
 # ── a message with no card ───────────────────────────────────────────────────
 
 
@@ -442,8 +505,10 @@ def send_unreviewed(settings: Settings, request: dict, transport, open_transport
     outcome = deliver(settings, request, open_transport, reviewed=False)
     if outcome:
         transport.write_command(notice(f"Your message to {target} was not delivered: {outcome}."))
+        record(settings, "not_sent", *_ends(request), request["text"], reviewed=False, why=outcome)
         return f"not delivered: {outcome}"
     _note_sent(settings, request["from"])
+    record(settings, "message", *_ends(request), request["text"], reviewed=False)
     text = " ".join(request["text"].split())
     transport.write_notification(
         f"{label(request.get('agent') or '', request['from'])} asked {label(target_agent, target)} "
@@ -471,13 +536,16 @@ def run_request(settings: Settings, request: dict, open_transport) -> str:
                 outcome = deliver(settings, request, open_transport)
                 if outcome:
                     transport.write_command(notice(f"Your message to {target} was not delivered: {outcome}."))
+                    record(settings, "not_sent", *_ends(request), text, reviewed=True, why=outcome)
                     result = f"not delivered: {outcome}"
                 else:
                     transport.write_notification(f"Message sent to {label(target_agent, target)}", "info")
+                    record(settings, "message", *_ends(request), text, reviewed=True)
                     result = "sent"
             else:
                 why = "the user did not approve it" if answer else "the user did not answer"
                 transport.write_command(notice(f"Your message to {target} was not sent: {why}."))
+                record(settings, "not_sent", *_ends(request), text, reviewed=True, why=why)
                 result = f"not sent: {why}"
         elif kind == "know_add":
             note = knowledge.Note(**request["note"])
@@ -582,6 +650,8 @@ def return_answer(settings: Settings, project: str, agent: str, response_text: s
             if len(body) > MAX_MESSAGE:
                 body = body[:MAX_MESSAGE] + "\n[the answer was cut here; ask for the rest or for a file]"
             text = f"{answer_mark(agent, project)} {body}"
+            record(settings, "answer", (project, agent), (sender, owed.get("to_agent") or ""), body,
+                   reviewed=not owed.get("unreviewed"))
         if not sessions.session_alive(sender):
             return f"answer for {sender} dropped: it is not running"
         transport = open_transport(settings, sender)

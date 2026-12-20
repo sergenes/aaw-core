@@ -760,6 +760,28 @@ def _text_arg(words: list[str] | None) -> str:
 
 def cmd_peers(a, settings: Settings) -> None:
     from aaw_core.host import peers
+    me, _ = _caller()
+    if me and (a.cards or a.clear or a.switch in ("on", "off")):
+        die("only the user changes this, from a terminal or the app, not an agent inside a session")
+    if a.switch == "log":
+        if a.clear:
+            print(f"Removed {peers.clear_conversations(settings)} recorded messages and answers.")
+            return
+        entries = peers.conversations(settings)
+        if a.json:
+            print(json.dumps({"path": str(peers.conversations_path(settings)), "entries": entries}))
+            return
+        if not entries:
+            print("Nothing recorded yet. Messages between sessions and their answers are listed here.")
+        for e in entries:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(e.get("ts_ms", 0) / 1000))
+            how = {"message": "" if e.get("reviewed") else " (no card)", "answer": " (answer)",
+                   "not_sent": f" (not sent: {e.get('why', '')})"}.get(e.get("kind"), "")
+            print(f"{when}  {peers.label(e.get('from_agent', ''), e.get('from', ''))} → "
+                  f"{peers.label(e.get('to_agent', ''), e.get('to', ''))}{how}")
+            for line in str(e.get("text") or "").splitlines():
+                print(f"    {line}")
+        return
     if a.cards:
         save_config(settings.state_dir, peers_unattended=a.cards == "off")
         print("A message between sessions now goes out with no card. You see it in the sender's conversation, "
@@ -774,7 +796,6 @@ def cmd_peers(a, settings: Settings) -> None:
         print("Agents may now propose notes and messages to other sessions; you approve each one on a card."
               if a.switch == "on" else "Agents can no longer propose notes or messages to other sessions.")
         return
-    me, _ = _caller()
     rows = peers.others(settings, me)
     if a.json:
         print(json.dumps({"enabled": settings.peers, "unattended": settings.peers_unattended, "sessions": rows}))
@@ -1191,8 +1212,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--question", help="the question's id (default: the one the session waits on)")
     s.set_defaults(fn=cmd_answer)
     s = sp.add_parser("peers", help="the other agent sessions on this computer; `on`/`off` lets agents reach them")
-    s.add_argument("switch", nargs="?", choices=["on", "off"],
-                   help="let agents propose notes and messages (each one needs your approval), or stop that")
+    s.add_argument("switch", nargs="?", choices=["on", "off", "log"],
+                   help="on/off: let agents propose notes and messages (each one needs your approval), or stop "
+                        "that; log: what the sessions said to each other")
+    s.add_argument("--clear", action="store_true", help="with `log`: empty the record")
     s.add_argument("--cards", choices=["on", "off"],
                    help="off: a message to another session goes out with no approval card, and the "
                         "receiving session asks before each action while it answers; on: every message waits for a card")
