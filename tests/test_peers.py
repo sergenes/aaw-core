@@ -151,6 +151,85 @@ def test_an_approved_message_is_typed_into_the_receiver_behind_its_sender(settin
     assert owed["to"] == "bridge" and owed["mark"] == "[from Claude in bridge, approved by the user]"
 
 
+# ── a message with no card (`aaw peers --cards off`) ─────────────────────────
+
+
+def _free(settings):
+    from dataclasses import replace
+    return replace(settings, peers_unattended=True)
+
+
+def _log_prompt(settings, project, content, ts):
+    log = settings.sessions_dir / f"{project}.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(_prompt(content, ts)) + "\n")
+
+
+def test_with_cards_off_a_message_goes_out_at_once_and_the_user_sees_it(settings, monkeypatch):
+    monkeypatch.setattr(sessions, "session_alive", lambda project: True)
+    settings = _free(settings)
+    a, b = FakeTransport("bridge", status="running"), FakeTransport("scootcli")
+    assert peers.run_request(settings, TELL, _opener(bridge=a, scootcli=b)) == "sent with no card"
+    assert a.questions == [] and a.statuses == []  # no card, and the sender's turn is not called over
+    assert b.commands == ["[from Claude in bridge, not reviewed by the user] " + TELL["text"]]
+    assert a.notes == ["Claude in bridge asked Scoot in scootcli with no card: " + TELL["text"]]
+    owed = json.loads((settings.state_dir / "peer" / "awaiting" / "scootcli.json").read_text(encoding="utf-8"))
+    assert owed["unreviewed"] is True and owed["to"] == "bridge"
+    assert peers.unreviewed_turn(settings, "scootcli")  # the receiver is held to asking
+    assert not peers.unreviewed_turn(settings, "bridge")
+
+
+def test_an_approved_message_does_not_hold_the_receiver_to_asking(settings, monkeypatch):
+    monkeypatch.setattr(sessions, "session_alive", lambda project: True)
+    a, b = FakeTransport("bridge", answers=[peers.SEND]), FakeTransport("scootcli")
+    assert peers.run_request(settings, TELL, _opener(bridge=a, scootcli=b)) == "sent"
+    assert not peers.unreviewed_turn(settings, "scootcli")
+
+
+@pytest.mark.parametrize("to_agent, app, why", [
+    ("copilot", False, "copilot cannot be held to asking before it acts"),
+    ("cursor", False, "cursor cannot be held to asking before it acts"),
+    ("claude", True, "a session without a terminal cannot be held to asking before it acts"),
+])
+def test_a_receiver_that_cannot_be_held_keeps_the_card(settings, monkeypatch, to_agent, app, why):
+    monkeypatch.setattr(sessions, "session_alive", lambda project: True)
+    monkeypatch.setattr(sessions, "was_app_session", lambda s, project, agent: app)
+    settings = _free(settings)
+    request = {**TELL, "to_agent": to_agent}
+    assert peers.card_needed(settings, request) == why
+    a, b = FakeTransport("bridge", answers=[peers.SEND]), FakeTransport("scootcli")
+    assert peers.run_request(settings, request, _opener(bridge=a, scootcli=b)) == "sent"
+    assert len(a.questions) == 1 and "approved by the user" in b.commands[0]
+
+
+def test_the_card_comes_back_after_a_few_messages_until_the_user_speaks(settings, monkeypatch):
+    """Two agents cannot talk in a loop: an answer is a prompt, and it does not reset the count."""
+    monkeypatch.setattr(sessions, "session_alive", lambda project: True)
+    settings = _free(settings)
+    for _ in range(peers.MAX_UNREVIEWED):
+        assert peers.card_needed(settings, TELL) == ""
+        a, b = FakeTransport("bridge"), FakeTransport("scootcli")
+        assert peers.run_request(settings, TELL, _opener(bridge=a, scootcli=b)) == "sent with no card"
+        _log_prompt(settings, "bridge", "[answer from Scoot in scootcli] done", int(time.time() * 1000) + 5)
+    assert peers.card_needed(settings, TELL) == f"{peers.MAX_UNREVIEWED} messages went out since the user last spoke here"
+    _log_prompt(settings, "bridge", "carry on", int(time.time() * 1000) + 50)  # the user's own prompt
+    assert peers.card_needed(settings, TELL) == ""
+
+
+def test_the_users_own_prompt_ends_the_held_turn(settings, monkeypatch):
+    monkeypatch.setattr(sessions, "session_alive", lambda project: True)
+    settings = _free(settings)
+    peers.run_request(settings, TELL, _opener(bridge=FakeTransport("bridge"), scootcli=FakeTransport("scootcli")))
+    now = int(time.time() * 1000)
+    _log_prompt(settings, "scootcli", "an earlier prompt", now - 60_000)
+    assert peers.unreviewed_turn(settings, "scootcli")  # the message waits behind a running turn
+    _log_prompt(settings, "scootcli", "[from Claude in bridge, not reviewed by the user] " + TELL["text"], now + 5)
+    assert peers.unreviewed_turn(settings, "scootcli")
+    _log_prompt(settings, "scootcli", "now fix it", now + 50)
+    assert not peers.unreviewed_turn(settings, "scootcli")
+
+
 @pytest.mark.parametrize("answers, why", [
     ([peers.DONT_SEND], "the user did not approve it"),
     ([], "the user did not answer"),
@@ -357,7 +436,7 @@ def test_peers_is_off_until_the_user_turns_it_on(home, monkeypatch, capsys):
     assert cli.main(["peers", "on"]) == 0
     assert json.loads((home / "config.json").read_text(encoding="utf-8"))["peers"] is True
     assert cli.main(["peers", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {"enabled": True, "sessions": []}
+    assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {"enabled": True, "unattended": False, "sessions": []}
     assert cli.main(["peers", "off"]) == 0
     assert json.loads((home / "config.json").read_text(encoding="utf-8"))["peers"] is False
 

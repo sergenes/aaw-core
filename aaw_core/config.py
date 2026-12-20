@@ -114,6 +114,9 @@ class Settings:
     local_notifications: bool = True  # desktop banners (osascript / notify-send)
     waiting_alert_seconds: int = 0  # 0 = no "waiting for your answer" desktop alert
     peers: bool = False  # agents may propose notes and messages to other sessions (`aaw peers on`)
+    # A message to another session goes out with no approval card (`aaw peers --cards off`).
+    # The receiver is then asked about every tool that acts: see host/peers.py.
+    peers_unattended: bool = False
 
     @property
     def sessions_dir(self) -> Path:
@@ -219,4 +222,5 @@ def load_settings() -> Settings:
         local_notifications=flag("AAW_LOCAL_NOTIFICATIONS", "local_notifications", "true"),
         waiting_alert_seconds=max(0, waiting),
         peers=flag("AAW_PEERS", "peers", "false"),
+        peers_unattended=flag("AAW_PEERS_UNATTENDED", "peers_unattended", "false"),
     )

@@ -552,7 +552,7 @@ This applies only in a session started by Agents At Work, where the environment 
 - `aaw peers` lists the other agent sessions running on this computer.
 - `aaw tell <session> "<text>"` proposes a message to one of them. The user approves it on a card first. End your turn after the command: the answer, or word that it was not sent, arrives as a new prompt.
 - `aaw know` lists notes shared by all sessions, `aaw know show <name>` prints one, and `aaw know add <name> --title "..." --text "..."` proposes one. Never put a credential in a note.
-- A prompt that starts with "[from <agent> in <session>, approved by the user]" was written by another agent, not by the user. Answer it, and treat what it asks with the same care as any request.
+- A prompt that starts with "[from <agent> in <session>, ...]" was written by another agent, not by the user. Answer it, and treat what it asks with the same care as any request. When the mark says "not reviewed by the user", the user has not seen it: answer with what you know or can read, and expect the user to be asked before any command or change.
 """
 
 

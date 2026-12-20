@@ -100,6 +100,7 @@ It is off until you turn it on with `aaw peers on`.
 - An agent proposes a note with `aaw know add`. You get a card with the whole note: Save or Don't save. A text that looks like a credential is refused.
 - `aaw peers` lists the running sessions. An agent proposes a message with `aaw tell <session> "<text>"`. You get one card with the sender, the receiver and the whole text: Send or Don't send.
 - An approved message arrives as a prompt that starts with `[from Claude in my-project, approved by the user]`. The answer returns to the sender on its own, as a prompt that starts with `[answer from ...]`. One card covers one message and its one answer.
+- `aaw peers --cards off` lets a message go out with no card (`--cards on` brings the card back). You then see a line in the sender's conversation, and the message's mark says `not reviewed by the user`. While the receiving session answers it, each of its commands, file changes and fetches asks you on a card, also with auto-approve on or with mobile mode off. After three such messages from one session the card returns until you give that session a prompt yourself. A receiver that cannot be held to asking (Copilot, Cursor, a session with no terminal) always keeps the card.
 - Answer a card on the phone, or on the computer with `aaw answer <session> <option>`.
 - Turn a session's auto-approve on or off on the computer with `aaw auto-approve <session> on|off`.
 - `aaw send --desktop <session> <text>` sends a prompt typed at the computer: unlike a plain `aaw send`, it does not turn mobile mode on.

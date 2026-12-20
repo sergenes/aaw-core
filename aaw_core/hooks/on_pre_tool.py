@@ -57,6 +57,22 @@ ALWAYS_ASK = {
 ANTIGRAVITY_ASKS = {"Bash", "Write", "Edit", "search_web", "call_mcp_tool"}
 
 
+# What Claude Code can do to the computer or the network. Its hook fires for every tool,
+# most of them harmless (Read, Grep, its own task list), so the acting ones are named.
+CLAUDE_ACTS = {"Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "WebFetch"}
+
+UNREVIEWED_CONTEXT = ("This session is answering a message from another agent that you did not review, "
+                      "so it asks before each action, also with auto-approve on.")
+
+
+def acts(agent: str, tool_name: str) -> bool:
+    """A tool that changes something or leaves the computer. For every agent but Claude
+    the hook's own lists already let the read-only ones through before this is asked."""
+    if agent == "claude":
+        return tool_name in CLAUDE_ACTS or tool_name.startswith("mcp__")
+    return True
+
+
 def antigravity_asks(tool_name: str) -> bool:
     return tool_name in ANTIGRAVITY_ASKS or tool_name.startswith(("mcp_", "browser_"))
 
@@ -204,8 +220,11 @@ def asks_for_itself(command: str) -> bool:
     return len(words) >= 2 and os.path.basename(words[0]) == "aaw" and words[1] in OWN_COMMANDS
 
 
-def decide(settings: Settings, project: str, agent: str, payload: dict) -> tuple[str, int]:
-    """Ask the phone and return (stdout, exit code). ("", 0) means "say nothing"."""
+def decide(settings: Settings, project: str, agent: str, payload: dict, unreviewed: bool = False) -> tuple[str, int]:
+    """Ask the phone and return (stdout, exit code). ("", 0) means "say nothing".
+    ``unreviewed``: the turn answers a message from another agent that went out with no
+    card (host/peers.py). Each tool that acts is then asked on its own, as an always-ask
+    tool is: auto-approve and "Yes for this session" do not cover it, and no answer means no."""
     tool_name = payload.get("tool_name", "")
     tool_input = payload.get("tool_input") or {}
     if tool_name in READONLY.get(agent, ()):
@@ -214,7 +233,9 @@ def decide(settings: Settings, project: str, agent: str, payload: dict) -> tuple
         return "", 0
     if tool_name in SHELL_TOOLS and asks_for_itself(str(tool_input.get("command") or "")):
         return approve_output(agent)
-    always_ask = tool_name in ALWAYS_ASK.get(agent, ())
+    if unreviewed and not acts(agent, tool_name):
+        return "", 0
+    always_ask = unreviewed or tool_name in ALWAYS_ASK.get(agent, ())
     question = build_question(tool_name, tool_input)
 
     transport = open_transport(settings, project)
@@ -252,6 +273,7 @@ def decide(settings: Settings, project: str, agent: str, payload: dict) -> tuple
         # An always-ask question goes out as a "choice": the relay and the phones stay quiet
         # about a "permission" question while the session auto-approves, and this one needs a person.
         transport.send_question(project=project, agent=agent, question=question,
+                                context=UNREVIEWED_CONTEXT if unreviewed else "",
                                 options=ONE_CALL_OPTIONS if always_ask else OPTIONS,
                                 kind="choice" if always_ask else "permission", timeout_s=ANSWER_TIMEOUT_S)
         answer = transport.poll_answer(time.time() + ANSWER_TIMEOUT_S)
@@ -299,12 +321,14 @@ def main() -> int:
         # request to its daemon, which asks once, in the agent's own terms (appdaemon.py).
         # A card from here as well would ask twice about one tool.
         return 0
-    if not is_mobile_mode(settings):
+    from aaw_core.host.peers import unreviewed_turn
+    unreviewed = unreviewed_turn(settings, project)
+    if not is_mobile_mode(settings) and not unreviewed:
         hook_log(settings, "on_pre_tool", "mobile_mode=OFF; exit (desktop shows its dialog)")
         if agent == "antigravity":
             print("{}")
         return 0
-    out, code = decide(settings, project, agent, normalize_payload(agent, read_payload()))
+    out, code = decide(settings, project, agent, normalize_payload(agent, read_payload()), unreviewed=unreviewed)
     if out:
         print(out)
     elif agent == "antigravity":

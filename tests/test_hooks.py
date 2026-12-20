@@ -229,6 +229,34 @@ def test_an_unanswered_question_clears_itself_and_leaves_a_trace(settings, monke
     assert transport.question_kwargs.get("timeout_s") == on_pre_tool.ANSWER_TIMEOUT_S
 
 
+def test_a_turn_that_answers_an_unreviewed_message_asks_before_each_action(settings, monkeypatch):
+    """The message went out with no card (host/peers.py), so the check moves here:
+    auto-approve does not cover an acting tool, no answer means no, and a tool that only
+    reads is left to the agent's own rules."""
+    class AutoApproving(_NoAnswerTransport):
+        def get_project(self):
+            return {"auto_approve": True}
+    transport = AutoApproving()
+    monkeypatch.setattr(on_pre_tool, "open_transport", lambda s, p: transport)
+    call = {"tool_name": "Bash", "tool_input": {"command": "rm -rf build"}}
+    assert json.loads(on_pre_tool.decide(settings, "p", "claude", dict(call))[0]) == {"decision": "approve"}
+    assert transport.question_kwargs is None  # as before: the session auto-approves
+    out, _ = on_pre_tool.decide(settings, "p", "claude", dict(call), unreviewed=True)
+    assert json.loads(out)["decision"] == "block"
+    asked = transport.question_kwargs
+    assert asked["question"] == "Run: rm -rf build" and asked["options"] == ["Yes", "No"] and asked["kind"] == "choice"
+    assert asked["context"] == on_pre_tool.UNREVIEWED_CONTEXT
+    transport.question_kwargs = None
+    for tool in ("Read", "Grep", "TodoWrite"):
+        assert on_pre_tool.decide(settings, "p", "claude", {"tool_name": tool, "tool_input": {}}, unreviewed=True) == ("", 0)
+    assert transport.question_kwargs is None
+    out, _ = on_pre_tool.decide(settings, "p", "claude", {"tool_name": "Bash", "tool_input": {"command": "aaw peers"}},
+                                unreviewed=True)
+    assert json.loads(out) == {"decision": "approve"}  # its own commands ask for themselves
+    for agent, tool in (("claude", "mcp__github__create_issue"), ("claude", "Edit"), ("codex", "shell"), ("gemini", "write_file")):
+        assert on_pre_tool.acts(agent, tool)
+
+
 class _AnsweringTransport(_NoAnswerTransport):
     """A transport with a project doc and a phone that answers."""
 

@@ -12,6 +12,13 @@ receiving agent's turn ends, its answer goes back to the sender behind an answer
 with no second card. That is the whole exchange one approval covers: an answer never
 earns another free answer, so two agents cannot talk in a loop without the user.
 
+With `aaw peers --cards off` a message goes out with no card. The user then sees a line
+in the sender's conversation, and the safety moves to the receiver: while it answers a
+message nobody reviewed, every tool of its that acts (a command, a file change, a fetch)
+asks the user on a card, also with auto-approve on or with mobile mode off. Only a session
+whose every tool call our hook can hold is reached this way, and only a few times between
+two prompts of the user's own: past that the card is back.
+
 The card is the agreed road for well-behaved agents and the user's view of what crosses
 between sessions. It is not a security wall: an agent with a shell could type into
 another session's terminal. The agent's own permission system is that wall."""
@@ -43,6 +50,12 @@ SEND, DONT_SEND = "Send", "Don't send"
 SAVE, DONT_SAVE = "Save", "Don't save"
 REMOVE, KEEP = "Remove", "Keep"
 
+# Agents whose hook fires before every tool that acts, in each of their modes, and can
+# refuse it. Copilot's fires only when Copilot itself would ask, Cursor's not for every
+# file change, and a session without a terminal has no hook at all: those keep the card.
+HELD_AGENTS = ("claude", "codex", "gemini", "grok", "scoot", "antigravity")
+MAX_UNREVIEWED = 3  # messages one session may send with no card since the user's own last prompt
+
 OFF_HINT = ("Messages between agents and note proposals are off on this computer. "
             "The user turns them on with `aaw peers on` or in the Mac app's menu.")
 
@@ -54,6 +67,13 @@ def label(agent: str, project: str) -> str:
 
 def message_mark(agent: str, project: str) -> str:
     return f"[from {label(agent, project)}, approved by the user]"
+
+
+def unreviewed_mark(agent: str, project: str) -> str:
+    return f"[from {label(agent, project)}, not reviewed by the user]"
+
+
+ENGINE_PROMPTS = ("[from ", "[answer from ", "[aaw] ")  # prompts no person typed
 
 
 def answer_mark(agent: str, project: str) -> str:
@@ -354,6 +374,83 @@ def ask(transport, project: str, agent: str, question: str, context: str, option
     return None
 
 
+# ── a message with no card ───────────────────────────────────────────────────
+
+
+def _sent_path(settings: Settings, project: str) -> Path:
+    return _dir(settings, "unreviewed") / f"{project}.json"
+
+
+def _sent_since_the_user_spoke(settings: Settings, project: str) -> list[int]:
+    """When this session sent messages with no card, after the last prompt a person gave it."""
+    try:
+        sent = [int(t) for t in json.loads(_sent_path(settings, project).read_text(encoding="utf-8"))]
+    except (OSError, ValueError, TypeError):
+        return []
+    from aaw_core.transport.base import LocalLog
+    spoke = 0
+    for e in LocalLog(settings.sessions_dir, project).read():
+        if e.get("type") == "message" and e.get("role") == "user" and not e.get("question_id") \
+                and not str(e.get("content") or "").startswith(ENGINE_PROMPTS):
+            spoke = max(spoke, int(e.get("ts") or 0))
+    return [t for t in sent if t > spoke]
+
+
+def card_needed(settings: Settings, request: dict) -> str:
+    """Why this message still needs its card, or "" when it may go out without one."""
+    if not settings.peers_unattended:
+        return "messages wait for a card"
+    target, target_agent = request["to"], request.get("to_agent") or ""
+    if target_agent not in HELD_AGENTS:
+        return f"{target_agent or 'that agent'} cannot be held to asking before it acts"
+    if sessions.was_app_session(settings, target, target_agent):
+        return "a session without a terminal cannot be held to asking before it acts"
+    if len(_sent_since_the_user_spoke(settings, request["from"])) >= MAX_UNREVIEWED:
+        return f"{MAX_UNREVIEWED} messages went out since the user last spoke here"
+    return ""
+
+
+def _note_sent(settings: Settings, project: str) -> None:
+    sent = _sent_since_the_user_spoke(settings, project) + [int(time.time() * 1000)]
+    path = _sent_path(settings, project)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(sent), encoding="utf-8")
+
+
+def unreviewed_turn(settings: Settings, project: str, now: float | None = None) -> bool:
+    """True while this session owes an answer to a message the user did not review: until
+    that turn ends, auto-approve does not count and every tool that acts is asked."""
+    try:
+        owed = json.loads((_dir(settings, "awaiting") / f"{project}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    now = time.time() if now is None else now
+    if not owed.get("unreviewed") or now * 1000 - owed.get("ts_ms", 0) > ANSWER_WAIT_S * 1000:
+        return False
+    # The user's own prompt after the message starts a turn of the user's: theirs to rule.
+    from aaw_core.transport.base import LocalLog
+    prompts = [e for e in LocalLog(settings.sessions_dir, project).read()
+               if e.get("type") == "message" and e.get("role") == "user" and not e.get("question_id")]
+    if not prompts or prompts[-1].get("ts", 0) < owed.get("ts_ms", 0):
+        return True  # typed in and not logged yet, or waiting behind a turn that still runs
+    return str(prompts[-1].get("content") or "").startswith(owed.get("mark", "\0"))
+
+
+def send_unreviewed(settings: Settings, request: dict, transport, open_transport) -> str:
+    """Deliver with no card and show the user what went out, in the sender's conversation."""
+    target, target_agent = request["to"], request.get("to_agent") or ""
+    outcome = deliver(settings, request, open_transport, reviewed=False)
+    if outcome:
+        transport.write_command(notice(f"Your message to {target} was not delivered: {outcome}."))
+        return f"not delivered: {outcome}"
+    _note_sent(settings, request["from"])
+    text = " ".join(request["text"].split())
+    transport.write_notification(
+        f"{label(request.get('agent') or '', request['from'])} asked {label(target_agent, target)} "
+        f"with no card: {text[:400]}{'…' if len(text) > 400 else ''}", "info")
+    return "sent with no card"
+
+
 def run_request(settings: Settings, request: dict, open_transport) -> str:
     """Ask about one request and act on the answer. Returns what happened, for the log.
     `open_transport(settings, project)` gives a connected relay transport or None."""
@@ -363,6 +460,8 @@ def run_request(settings: Settings, request: dict, open_transport) -> str:
     if transport is None:
         return "not linked to a relay: nobody can be asked"
     try:
+        if kind == "tell" and not card_needed(settings, request):
+            return send_unreviewed(settings, request, transport, open_transport)
         before = _wait_for_turn_end(transport)
         if kind == "tell":
             target, target_agent, text = request["to"], request.get("to_agent") or "", request["text"]
@@ -411,9 +510,9 @@ def run_request(settings: Settings, request: dict, open_transport) -> str:
         transport.stop()
 
 
-def deliver(settings: Settings, request: dict, open_transport) -> str:
-    """Type the approved message into the receiving session and note that its answer is
-    owed to the sender. Returns "" when delivered, else why not."""
+def deliver(settings: Settings, request: dict, open_transport, reviewed: bool = True) -> str:
+    """Type the message into the receiving session and note that its answer is owed to the
+    sender, and whether the user saw the message. Returns "" when delivered, else why not."""
     target = request["to"]
     if not sessions.session_alive(target):
         return f"{target} is not running any more"
@@ -421,12 +520,12 @@ def deliver(settings: Settings, request: dict, open_transport) -> str:
     if receiver is None:
         return "the relay could not be reached"
     try:
-        mark = message_mark(request.get("agent") or "", request["from"])
+        mark = (message_mark if reviewed else unreviewed_mark)(request.get("agent") or "", request["from"])
         owed = _dir(settings, "awaiting")
         owed.mkdir(parents=True, exist_ok=True)
         (owed / f"{target}.json").write_text(json.dumps({
             "to": request["from"], "to_agent": request.get("agent") or "", "mark": mark,
-            "ts_ms": int(time.time() * 1000)}), encoding="utf-8")
+            "ts_ms": int(time.time() * 1000), **({} if reviewed else {"unreviewed": True})}), encoding="utf-8")
         receiver.write_command(f"{mark} {request['text']}")
         receiver.flush()
     finally:
