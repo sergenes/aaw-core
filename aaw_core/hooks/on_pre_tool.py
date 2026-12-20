@@ -321,8 +321,12 @@ def main() -> int:
         # request to its daemon, which asks once, in the agent's own terms (appdaemon.py).
         # A card from here as well would ask twice about one tool.
         return 0
-    from aaw_core.host.peers import unreviewed_turn
-    unreviewed = unreviewed_turn(settings, project)
+    # The file is there only while this session owes another one an answer; looking for
+    # it first keeps the peers module (30 ms to load) out of every other tool call.
+    unreviewed = False
+    if (settings.state_dir / "peer" / "awaiting" / f"{project}.json").exists():
+        from aaw_core.host.peers import unreviewed_turn
+        unreviewed = unreviewed_turn(settings, project)
     if not is_mobile_mode(settings) and not unreviewed:
         hook_log(settings, "on_pre_tool", "mobile_mode=OFF; exit (desktop shows its dialog)")
         if agent == "antigravity":
