@@ -751,3 +751,25 @@ def test_an_agent_reads_the_list_and_the_record_but_the_switches_are_the_users()
                      ("aaw peers --cards off", False), ("aaw peers off", False), ("aaw peers log --clear", False),
                      ("aaw tell web 'hi'", True)):
         assert on_pre_tool.asks_for_itself(cmd) is own, cmd
+
+
+def test_only_the_end_of_a_long_session_log_is_read_and_what_is_missing_counts_as_careful(settings, monkeypatch):
+    """The checks run before a tool call; a session's log has no size limit."""
+    monkeypatch.setattr(sessions, "session_alive", lambda project: True)
+    monkeypatch.setattr(peers, "SESSION_TAIL_BYTES", 600)
+    settings = _free(settings)
+    now = int(time.time() * 1000)
+    _log_prompt(settings, "scootcli", "the user's old prompt", now - 5000)
+    for i in range(20):
+        _log_prompt(settings, "scootcli", f"[answer from Claude in web] filler {i} " + "x" * 60, now - 4000 + i)
+    assert [e["content"][:6] for e in peers._recent_prompts(settings, "scootcli")][:1] == ["[answe"]
+    assert len(peers._recent_prompts(settings, "scootcli")) < 20
+    peers.run_request(settings, TELL, _opener(bridge=FakeTransport("bridge"), scootcli=FakeTransport("scootcli")))
+    assert peers.unreviewed_turn(settings, "scootcli")
+    # The sender's own prompt scrolled out of the part that is read: its sends all count.
+    _log_prompt(settings, "bridge", "the user's prompt", int(time.time() * 1000) + 10)
+    assert peers._sent_since_the_user_spoke(settings, "bridge") == []
+    for i in range(20):
+        _log_prompt(settings, "bridge", f"[answer from Scoot in scootcli] filler {i} " + "x" * 60, int(time.time() * 1000) + 20 + i)
+    (settings.state_dir / "peer" / "unreviewed" / "bridge.json").write_text(json.dumps([1, 2, 3]), encoding="utf-8")
+    assert peers.card_needed(settings, TELL).startswith("3 messages went out")

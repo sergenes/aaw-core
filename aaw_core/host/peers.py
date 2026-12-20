@@ -440,6 +440,37 @@ def _ends(request: dict) -> tuple[tuple[str, str], tuple[str, str]]:
 # ── a message with no card ───────────────────────────────────────────────────
 
 
+SESSION_TAIL_BYTES = 512_000  # how much of a session's own log is read for its last prompts
+
+
+def _recent_prompts(settings: Settings, project: str) -> list[dict]:
+    """The prompts in the end of a session's log, oldest first. A session's log grows
+    for as long as the session lives, and this runs before a tool call, so only its end
+    is read. A prompt further back counts as unknown, which every caller takes as the
+    careful case: the card comes back, the turn stays held."""
+    path = settings.sessions_dir / f"{project}.jsonl"
+    try:
+        with path.open("rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - SESSION_TAIL_BYTES))
+            lines = f.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    if size > SESSION_TAIL_BYTES:
+        lines = lines[1:]  # the first line began before the part that was read
+    out = []
+    for line in lines:
+        if '"user"' not in line:
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and e.get("type") == "message" and e.get("role") == "user" and not e.get("question_id"):
+            out.append(e)
+    return out
+
+
 def _sent_path(settings: Settings, project: str) -> Path:
     return _dir(settings, "unreviewed") / f"{project}.json"
 
@@ -450,12 +481,8 @@ def _sent_since_the_user_spoke(settings: Settings, project: str) -> list[int]:
         sent = [int(t) for t in json.loads(_sent_path(settings, project).read_text(encoding="utf-8"))]
     except (OSError, ValueError, TypeError):
         return []
-    from aaw_core.transport.base import LocalLog
-    spoke = 0
-    for e in LocalLog(settings.sessions_dir, project).read():
-        if e.get("type") == "message" and e.get("role") == "user" and not e.get("question_id") \
-                and not str(e.get("content") or "").startswith(ENGINE_PROMPTS):
-            spoke = max(spoke, int(e.get("ts") or 0))
+    spoke = max((int(e.get("ts") or 0) for e in _recent_prompts(settings, project)
+                 if not str(e.get("content") or "").startswith(ENGINE_PROMPTS)), default=0)
     return [t for t in sent if t > spoke]
 
 
@@ -491,9 +518,7 @@ def unreviewed_turn(settings: Settings, project: str, now: float | None = None) 
     if not owed.get("unreviewed") or now * 1000 - owed.get("ts_ms", 0) > ANSWER_WAIT_S * 1000:
         return False
     # The user's own prompt after the message starts a turn of the user's: theirs to rule.
-    from aaw_core.transport.base import LocalLog
-    prompts = [e for e in LocalLog(settings.sessions_dir, project).read()
-               if e.get("type") == "message" and e.get("role") == "user" and not e.get("question_id")]
+    prompts = _recent_prompts(settings, project)
     if not prompts or prompts[-1].get("ts", 0) < owed.get("ts_ms", 0):
         return True  # typed in and not logged yet, or waiting behind a turn that still runs
     return str(prompts[-1].get("content") or "").startswith(owed.get("mark", "\0"))
