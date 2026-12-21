@@ -388,6 +388,7 @@ class Relay:
         self._owner_requests: dict[tuple[str, str], tuple[str, float]] = {}
         self._ack_waiters: dict[tuple[str, str], list[_AckWaiter]] = {}  # (computer, project) -> events in flight
         self._tasks: set[asyncio.Task] = set()
+        self._push_tail: dict[str, asyncio.Task] = {}  # the last push queued per computer
         self._conns_per_addr: dict[str, int] = {}
         self._reg_limiters: dict[str, RateLimiter] = {}    # client address -> new-computer budget
         self._push_limiters: dict[str, RateLimiter] = {}   # computer_id -> push budget
@@ -854,6 +855,13 @@ class Relay:
         return False
 
     async def _on_ping(self, conn: Conn, frame: dict) -> None:
+        # A pong says that everything this socket sent before the ping is done, and that
+        # includes the pushes it caused: they are sent beside the frame loop now, so the
+        # ping waits for them. No client of ours sends this frame (they keep a socket alive
+        # with WebSocket pings); it is the barrier of a test or of a careful third party.
+        tail = self._push_tail.get(conn.computer_id)
+        if tail is not None:
+            await asyncio.wait({tail})
         await conn.send({"type": "pong"})
 
     async def _on_register_phone(self, conn: Conn, frame: dict) -> None:
@@ -906,12 +914,39 @@ class Relay:
                                for c in peers))
         live_tokens = {c.token for c in peers if c.token not in quiet}
         if not live_tokens:
-            await self._push(conn.computer_id, project_id, event, quiet=quiet)
+            self._push_in_order(conn.computer_id, self._push(conn.computer_id, project_id, event, quiet=quiet))
             return
         task = asyncio.create_task(
             self._push_unless_acked(conn.computer_id, project_id, seq, event, live_tokens, quiet))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    def _push_in_order(self, computer_id: str, push) -> None:
+        """Send a push without holding up the socket it came in on. A push is an HTTPS call
+        per device, half a second measured, and it was awaited inside the frame loop: the
+        frames behind it waited, which was one hook's own state write while every hook had
+        its socket, and is every session of the computer now that one socket carries them
+        all (a hub). The pushes of one computer still go out one after another, in order."""
+        before = self._push_tail.get(computer_id)
+
+        async def run() -> None:
+            if before is not None:
+                await asyncio.wait({before})
+            try:
+                await push
+            except Exception:  # nobody awaits this task: a failed push must leave a trace
+                log.exception("push failed for computer %s", computer_id)
+
+        task = asyncio.create_task(run())
+        self._push_tail[computer_id] = task
+        self._tasks.add(task)
+
+        def done(finished: asyncio.Task) -> None:
+            self._tasks.discard(finished)
+            if self._push_tail.get(computer_id) is finished:
+                del self._push_tail[computer_id]
+
+        task.add_done_callback(done)
 
     async def _turn_starter(self, computer_id: str, project_id: str, before_seq: int | None = None) -> str:
         """Whose turn the session is in: who sent the last prompt in its feed (an answer

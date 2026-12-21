@@ -1121,3 +1121,34 @@ def test_the_budget_holds_a_home_with_many_sessions():
     """Every session's daemon holds a socket and every hook run opens one: two busy computers
     behind one address stood at 35 on 2026-12-20, so the budget leaves room above that."""
     assert server.CONNECTIONS_PER_ADDR >= 100
+
+
+def test_a_push_does_not_hold_up_the_frames_behind_it_and_pushes_stay_in_order(tmp_path):
+    """A push is an HTTPS call per device, half a second measured. It was awaited in the
+    socket's frame loop, so the frames behind it waited: one hook's state write once, every
+    session of the computer now that one socket can carry them all."""
+    import asyncio
+
+    class SlowPush(RecordingPush):
+        async def notify(self, **kwargs) -> None:
+            await asyncio.sleep(0.4)
+            self.calls.append(kwargs)
+
+    push = SlowPush()
+    with (TestClient(create_app(str(tmp_path / "relay.sqlite"), push=push)) as relay,
+          relay.websocket_connect("/v1/ws") as comp):
+        hello_computer(comp)
+        register_phone(comp, "ptok")
+        with relay.websocket_connect("/v1/ws") as phone:
+            hello_phone(phone, "ptok", platform="ios", push_token="apns-1")
+        began = time.monotonic()
+        comp.send_json({"type": "event", "project_id": "p", "event": alert("n1")})
+        comp.send_json({"type": "event", "project_id": "q", "event": alert("n2")})
+        comp.send_json({"type": "state", "project_id": "p", "fields": {"status": "waiting"}})
+        comp.send_json({"type": "project", "req": "r1", "project_id": "p"})
+        assert comp.receive_json()["fields"] == {"status": "waiting"}
+        assert time.monotonic() - began < 0.3 and push.calls == []  # answered while the first push is on its way
+        comp.send_json({"type": "ping"})
+        assert comp.receive_json() == {"type": "pong"}  # the barrier: both pushes are out
+        assert [c["project_id"] for c in push.calls] == ["p", "q"]
+        assert time.monotonic() - began >= 0.8  # one after the other, not at once
