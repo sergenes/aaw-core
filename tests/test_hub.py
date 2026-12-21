@@ -36,7 +36,7 @@ def box(live_relay, tmp_path):  # noqa: F811
     token = new_token()
     sup = RelayTransport(relay_url=live_relay, token=token, computer_id="mac-hub", project_id="_supervisor",
                          sessions_dir=state_dir / "sessions", computer_name="box", enc_key=KEY,
-                         serves_requests=True).start()
+                         serves_requests=True, carries_hub=True).start()
     assert sup.wait_connected(10)
     on = {"hub": True}
     the_hub = hub.Hub(state_dir, sup, lambda: on["hub"]).start()
@@ -175,6 +175,7 @@ def test_the_hub_paces_itself_under_the_relays_frame_budget(box, monkeypatch):
     socket is now the whole computer's: a burst leaves at the allowed rate, the rest waits."""
     monkeypatch.setattr(hub, "FORWARD_BURST", 10)
     monkeypatch.setattr(hub, "FORWARD_PER_MINUTE", 60)
+    box.sup.frames_per_minute = 0  # an older relay: no budget named, the careful default applies
     box.hub._tokens = 10.0
     link = hub.HubLink(box.state_dir, "proj")
     before = box.hub.forwarded
@@ -192,12 +193,12 @@ def test_the_setting_takes_effect_without_a_restart_and_the_outbox_is_emptied_fi
     link = hub.HubLink(box.state_dir, "proj")
     box.on["hub"] = False
     link.send({"type": "state", "project_id": "proj", "fields": {"status": "late"}})
+    link.close()  # a hub that is closing waits for the clients that live
     _poll_until(lambda: hub.alive(box.state_dir) is None, timeout=8)
     assert not hub._frames(hub.hub_dir(box.state_dir) / "outbox")  # sent before the hub went quiet
     assert hub.usable(box.state_dir) is None
     box.on["hub"] = True
     _poll_until(lambda: hub.alive(box.state_dir), timeout=8)
-    link.close()
 
 
 def test_a_client_that_died_is_cleaned_up_and_a_living_one_is_kept(box):
@@ -210,6 +211,123 @@ def test_a_client_that_died_is_cleaned_up_and_a_living_one_is_kept(box):
     box.hub.reap()
     assert not gone.exists() and living._dir.exists()
     living.close()
+
+
+# ── session daemons: long-lived clients ─────────────────────────────────────
+
+
+def test_a_daemon_through_the_hub_gets_a_prompt_from_the_phone_and_marks_it_done(box):
+    phone = _phone_connect(box.url, box.sup.register_phone_token())
+    daemon = box.client("proj")
+    try:
+        assert daemon.poll_commands() == []
+        cmd = make_command("run the tests", KEY, source="phone")
+        phone.send(json.dumps({"type": "command", "project_id": "proj", "command": cmd}))
+        delivered = _poll_until(daemon.poll_commands)
+        assert delivered[0]["payload"]["args"] == "run the tests"
+        daemon.mark_command_done(cmd["id"])
+        upd = _recv_until(phone, lambda f: f.get("type") == "command_update" and f["command_id"] == cmd["id"])
+        assert upd["fields"]["consumed"] is True
+        phone.send(json.dumps({"type": "project_delete", "project_id": "proj"}))  # the phone removes the session
+        assert daemon.delete_requested.wait(5)
+    finally:
+        daemon.stop()
+
+
+def test_a_daemon_opens_its_own_socket_when_the_supervisor_is_gone_and_sends_what_waited_first(box, monkeypatch):
+    """The supervisor died and nobody started it again. What the daemon wrote meanwhile
+    leaves on its own socket, in the order it was written, and prompts reach it again."""
+    monkeypatch.setattr(hub, "LOST_S", 1.0)
+    monkeypatch.setattr(hub, "WATCH_S", 0.2)
+    phone = _phone_connect(box.url, box.sup.register_phone_token())
+    daemon = box.client("proj")
+    try:
+        daemon.update_project(status="running")
+        _poll_until(lambda: box.sup.list_projects().get("proj", {}).get("status") == "running")
+        box.hub.stop()  # no heartbeat from here
+        for n in range(4):
+            daemon.update_project(status=f"s{n}", n=n)
+        assert len(hub._frames(hub.hub_dir(box.state_dir) / "outbox")) == 4  # nobody sends them
+        _poll_until(lambda: daemon._hub is None and daemon.connected.is_set(), timeout=10)
+        assert not hub._frames(hub.hub_dir(box.state_dir) / "outbox")  # taken back
+        assert _poll_until(lambda: daemon.get_project().get("status") == "s3")
+        assert daemon.get_project()["n"] == 3
+        cmd = make_command("still there?", KEY, source="phone")
+        phone.send(json.dumps({"type": "command", "project_id": "proj", "command": cmd}))
+        assert _poll_until(daemon.poll_commands)[0]["id"] == cmd["id"]
+    finally:
+        daemon.stop()
+    assert not list((hub.hub_dir(box.state_dir) / "clients").iterdir())
+
+
+def test_turning_the_setting_off_moves_a_daemon_to_its_own_socket_and_then_the_hub_closes(box, monkeypatch):
+    monkeypatch.setattr(hub, "WATCH_S", 0.2)
+    daemon = box.client("proj")
+    try:
+        daemon.update_project(status="before")
+        box.on["hub"] = False
+        _poll_until(lambda: daemon._hub is None and daemon.connected.is_set(), timeout=10)
+        daemon.update_project(status="after")
+        assert _poll_until(lambda: daemon.get_project().get("status") == "after")
+        _poll_until(lambda: hub.alive(box.state_dir) is None, timeout=10)  # everyone left: the hub is off
+        assert not hub._frames(hub.hub_dir(box.state_dir) / "outbox")
+    finally:
+        daemon.stop()
+
+
+def test_a_hub_that_is_closing_waits_for_its_clients(box):
+    daemon = box.client("proj")  # WATCH_S is 2 s: it has not looked yet
+    try:
+        box.on["hub"] = False
+        _poll_until(lambda: (hub.alive(box.state_dir) or {}).get("closing"), timeout=8)
+        assert hub.usable(box.state_dir) is None  # nobody new comes in
+        daemon.update_project(status="late")
+        assert _poll_until(lambda: box.sup.list_projects().get("proj", {}).get("status") == "late")
+    finally:
+        daemon.stop()
+    _poll_until(lambda: hub.alive(box.state_dir) is None, timeout=10)
+
+
+def test_the_supervisor_is_told_when_the_setting_changes_but_not_at_the_start(box):
+    seen = []
+    box.hub.on_change = seen.append
+    time.sleep(0.6)
+    assert seen == []
+    box.on["hub"] = False
+    _poll_until(lambda: seen == [False], timeout=8)
+    box.on["hub"] = True
+    _poll_until(lambda: seen == [False, True], timeout=12)
+
+
+def test_the_relay_grants_a_hub_socket_a_larger_frame_budget_and_says_so(box):
+    from aaw_core.relay import server
+
+    assert box.sup.frames_per_minute == server.HUB_FRAMES_PER_MINUTE
+    assert box.hub._per_minute() == int(server.HUB_FRAMES_PER_MINUTE * hub.FORWARD_SHARE)
+    plain = RelayTransport(relay_url=box.url, token=box.token, computer_id="mac-hub", project_id="p2",
+                           sessions_dir=box.state_dir / "sessions", computer_name="box", enc_key=KEY).start()
+    try:
+        assert plain.wait_connected(10)
+        assert plain.frames_per_minute == 0  # its welcome is what it always was
+    finally:
+        plain.stop(flush_timeout=1)
+    box.sup.frames_per_minute = 0  # an older relay names no budget
+    assert box.hub._per_minute() == hub.FORWARD_PER_MINUTE
+
+
+def test_a_daemon_uses_the_hub_when_it_is_on_and_its_own_socket_when_not(box, linked, monkeypatch):
+    from aaw_core import daemon as daemon_mod
+
+    through = daemon_mod.build_transport(linked, "proj")
+    try:
+        assert through._hub is not None and through.announces_name is False
+    finally:
+        through.stop()
+    own = daemon_mod.build_transport(dataclasses.replace(linked, hub=False), "proj")
+    try:
+        assert own._hub is None and own.wait_connected(10)
+    finally:
+        own.stop(flush_timeout=1)
 
 
 # ── which path a hook takes ─────────────────────────────────────────────────
@@ -294,7 +412,8 @@ def test_the_switch_is_the_users_and_is_kept_in_the_config(tmp_path, monkeypatch
     assert load_settings().hub is True
     monkeypatch.setattr(sys, "argv", ["aaw", "hub", "--json"])
     cli.main()
-    assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {"hub": True, "forwarding": False, "waiting": 0}
+    assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {
+        "hub": True, "forwarding": False, "waiting": 0, "forwarded": 0, "per_minute": 0}
     monkeypatch.setenv("AAW_PROJECT", "proj")  # an agent inside a session
     monkeypatch.setattr(sys, "argv", ["aaw", "hub", "off"])
     with pytest.raises(SystemExit):

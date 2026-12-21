@@ -125,6 +125,7 @@ class Supervisor:
                     relay_url=self.settings.relay_url, token=ident.token, computer_id=ident.computer_id,
                     project_id=SUPERVISOR_PROJECT, sessions_dir=self.settings.sessions_dir,
                     computer_name=ident.computer_name, enc_key=self.enc_key, serves_requests=True,
+                    carries_hub=True,
                 ).start()
                 return True
             if time.time() - warned > 60:
@@ -207,6 +208,13 @@ class Supervisor:
             for line in sessions.refresh_daemon(self.settings, Path(s.path), s.project, self.agent_for(s.project)):
                 if "is working" in line:
                     self.log(f"start: {line}")
+
+    def _hub_changed(self, on: bool) -> None:
+        """The user turned `hub` on: start the daemons again so that they send through this
+        socket. Turned off, they leave by themselves (the heartbeat says so)."""
+        if on:
+            with self.session_lock:
+                self.restart_all_daemons()
 
     def restart_orphans(self) -> None:
         for s in sessions.list_sessions():
@@ -675,13 +683,14 @@ class Supervisor:
         self.log(f"computer {self.computer_name} ({self.transport.computer_id[:8]}...)")
         self.heartbeat()
         self.refresh_cache()
-        self.restart_all_daemons()
-
-        # The hooks' frames go out through this socket when the user turned `hub` on; the
-        # thread asks the setting again and again, so the switch needs no restart.
+        # With `hub` on, the hooks and the session daemons send through this socket. The
+        # thread asks the setting again and again, so the switch needs no restart; it is up
+        # before the daemons start, so that they find it.
         from aaw_core.transport.hub import Hub
-        state_dir = self.settings.state_dir
-        self.hub = Hub(state_dir, self.transport, lambda: load_settings().hub, self.log).start()
+        self.hub = Hub(self.settings.state_dir, self.transport, lambda: load_settings().hub, self.log).start()
+        self.hub.ready.wait(5)
+        self.restart_all_daemons()
+        self.hub.on_change = self._hub_changed
 
         self.session_requests = queue.Queue()
         threading.Thread(target=self._session_loop, name="aaw-session-requests", daemon=True).start()

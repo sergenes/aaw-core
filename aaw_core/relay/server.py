@@ -9,7 +9,8 @@ Frames are JSON text messages with a ``type``:
 
   client -> relay
     hello            {role: computer|phone, token, computer_id, computer_name?, platform?, push_token?,
-                      serves?}  serves: true from the computer socket that answers phone requests
+                      serves?, hub?}  serves: true from the computer socket that answers phone requests;
+                      hub: true from the one that carries every session's frames (a larger frame budget)
     register_phone   {phone_token}                              (computer) allow a phone token
     event            {project_id, event}                        (computer) new feed item
     state            {project_id, fields}                       (either)   project doc merge; a phone may
@@ -234,6 +235,8 @@ WS_PING_TIMEOUT_S = 60.0             # is closed by uvicorn: a dead one is reape
 HISTORY_MAX_EVENTS = 1000            # hard cap on one history response, whatever the client asks
 HISTORY_MAX_BYTES = 8 * 1024 * 1024  # and on its payload bytes (newest events win)
 FRAMES_PER_MINUTE = 1200             # per-connection budget for incoming frames
+HUB_FRAMES_PER_MINUTE = 12000        # for the one socket that carries a whole computer (hello `hub`):
+                                     # every session's daemon and every hook send through it
 ACKS_PER_MINUTE = 12000              # acks have their own budget and never close the socket: the apps
                                      # up to 2.19 ack every event, so a catch-up alone passed 1200
 REPLAY_MAX_EVENTS = 500              # a subscribe replays the newest this many; history holds the rest
@@ -333,6 +336,7 @@ class Conn:
     id: str = field(default_factory=lambda: uuid.uuid4().hex)  # one token may hold several sockets
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     frames: RateLimiter = field(default_factory=lambda: RateLimiter(FRAMES_PER_MINUTE, 60))
+    frames_per_minute: int = 0  # a hub socket's budget, said in its welcome so that it can pace itself under it
     acks: RateLimiter = field(default_factory=lambda: RateLimiter(ACKS_PER_MINUTE, 60))
 
     async def send(self, frame: dict) -> None:
@@ -646,6 +650,8 @@ class Relay:
                 return
             self.live.setdefault(conn.computer_id, {})[conn.id] = conn
             welcome = {"type": "welcome", "computer_id": conn.computer_id, "proto": PROTO_VERSION}
+            if conn.frames_per_minute:  # only to the socket that asked as a hub: every other welcome is as it was
+                welcome["frames_per_minute"] = conn.frames_per_minute
             if conn.scope:
                 welcome["scope"] = conn.scope
             await conn.send(welcome)
@@ -736,7 +742,11 @@ class Relay:
                                  (hello.get("computer_name", ""), _now_s(), token))
                 log.info("computer %s (%s) connected", computer_id, hello.get("computer_name", ""))
             serves = hello.get("serves") if isinstance(hello.get("serves"), bool) else None
-            return Conn(ws=ws, token=token, role="computer", computer_id=computer_id, serves=serves)
+            conn = Conn(ws=ws, token=token, role="computer", computer_id=computer_id, serves=serves)
+            if hello.get("hub") is True:
+                conn.frames = RateLimiter(HUB_FRAMES_PER_MINUTE, 60)
+                conn.frames_per_minute = HUB_FRAMES_PER_MINUTE
+            return conn
         if row is None or row["role"] != "phone":
             log.warning("phone hello refused: unknown token %s", _short(token))
             await self._error(ws, "unknown phone token; pair with the computer's QR code")
