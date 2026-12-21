@@ -244,7 +244,9 @@ COMMANDS_OPEN_MAX = 500              # unconsumed commands per computer; the res
 PUSHES_PER_MINUTE = 20               # per computer, mirroring the client-side contract
 PAIRING_CODE_TTL_S = 30 * 60         # an owner's pairing code nobody scanned stops working after this
 REGISTRATIONS_PER_HOUR = 10          # new computer tokens per client address
-CONNECTIONS_PER_ADDR = 40            # concurrent sockets per client address
+CONNECTIONS_PER_ADDR = 100           # concurrent sockets per client address. Every session's daemon holds
+                                     # one and every hook run opens one, so a home with two busy
+                                     # computers stood at 35 of the former 40 (2026-12-20)
 REBIND_IDLE_DAYS = 30                # a new token may claim a computer_id only this long after
                                      # its old token was last seen (a wiped reinstall), never live
 MAX_FIELD_LEN = {"token": 128, "phone_token": 128, "computer_id": 64, "computer_name": 200,
