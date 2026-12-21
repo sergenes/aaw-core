@@ -371,7 +371,11 @@ class Hub:
                 self._in_flight.add(path.name)
             frame = _read(path)
             if frame is None or not isinstance(frame.get("type"), str):
-                self._log(f"hub: dropped an unreadable frame ({path.name})")
+                # Listed a moment ago and gone now: its frame left between the two (the
+                # socket's callback removed it), or its client took it back. Seen on the
+                # first night as a false "dropped" line.
+                if path.exists():
+                    self._log(f"hub: dropped an unreadable frame ({path.name})")
                 self._sent(path)
                 continue
             allowed -= 1

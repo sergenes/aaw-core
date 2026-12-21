@@ -170,6 +170,22 @@ def test_frames_written_while_the_relay_is_away_wait_on_disk_in_order(box, tmp_p
         sup.stop(flush_timeout=1)
 
 
+def test_a_file_that_left_between_the_listing_and_the_read_is_not_called_dropped(box, monkeypatch):
+    """The socket's callback removes a file the moment its frame has gone, and the hub may
+    have listed it just before: that is a frame sent, not a frame lost."""
+    lines = []
+    box.hub._log = lines.append
+    box.hub.stop()
+    outbox = hub.hub_dir(box.state_dir) / "outbox"
+    gone = outbox / "00000000000000000001-1-aa-000001.json"
+    bad = outbox / "00000000000000000002-1-aa-000002.json"
+    bad.write_text("not json")
+    monkeypatch.setattr(hub, "_frames", lambda folder: [gone, bad])
+    box.hub.forward()
+    assert lines == [f"hub: dropped an unreadable frame ({bad.name})"]
+    assert not bad.exists() and not box.hub._in_flight
+
+
 def test_the_hub_paces_itself_under_the_relays_frame_budget(box, monkeypatch):
     """The relay closes a socket that sends more than its budget in a minute, and that
     socket is now the whole computer's: a burst leaves at the allowed rate, the rest waits."""
