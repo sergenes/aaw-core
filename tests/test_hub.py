@@ -250,6 +250,26 @@ def test_a_daemon_through_the_hub_gets_a_prompt_from_the_phone_and_marks_it_done
         daemon.stop()
 
 
+def test_an_idle_client_sleeps_and_is_woken_for_a_frame_and_for_the_end(box, monkeypatch):
+    """A daemon lives for days: it must not look at its folder thirty times a second. The
+    hub wakes it when a frame arrives, and stop() wakes it to end."""
+    monkeypatch.setattr(hub, "CLIENT_POLL_S", 30.0)
+    monkeypatch.setattr(hub, "WATCH_S", 30.0)
+    phone = _phone_connect(box.url, box.sup.register_phone_token())
+    daemon = box.client("proj")
+    try:
+        time.sleep(0.3)  # asleep in its wait by now
+        cmd = make_command("wake up", KEY, source="phone")
+        began = time.monotonic()
+        phone.send(json.dumps({"type": "command", "project_id": "proj", "command": cmd}))
+        _poll_until(lambda: cmd["id"] in daemon._inbox, timeout=3)
+        assert time.monotonic() - began < 1.0
+    finally:
+        began = time.monotonic()
+        daemon.stop()
+        assert time.monotonic() - began < 1.0
+
+
 def test_a_daemon_opens_its_own_socket_when_the_supervisor_is_gone_and_sends_what_waited_first(box, monkeypatch):
     """The supervisor died and nobody started it again. What the daemon wrote meanwhile
     leaves on its own socket, in the order it was written, and prompts reach it again."""

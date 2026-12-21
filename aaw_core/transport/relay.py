@@ -200,6 +200,7 @@ class RelayTransport:
         hub = self._hub
         if hub is not None:
             self._stop.set()
+            hub.wake()
             if self._thread is not None:
                 self._thread.join(timeout=2)
             if self._hub is not None:  # still through the hub (it did not leave in that instant)
@@ -244,7 +245,7 @@ class RelayTransport:
                 elif state is None or now - (lost_since := lost_since or now) >= LOST_S:
                     self._leave_hub(reclaim=state is False)
                     return
-            self._stop.wait(CLIENT_POLL_S)
+            hub.wait(min(CLIENT_POLL_S, WATCH_S))  # the hub wakes it for a frame, stop() for the end
 
     def _leave_hub(self, reclaim: bool) -> None:
         """Go on with a socket of this transport's own, in this thread. ``reclaim``: no
