@@ -113,6 +113,16 @@ Every agent learns the commands by itself. Claude Code, Codex, scoot and Copilot
 Gemini, Antigravity, Grok and Cursor have no hook that can, so `aaw peers on` writes the same words where each reads its global instructions, and `aaw peers off` removes them: a file of its own in `~/.grok/rules` and `~/.cursor/rules`, and a marked block in `~/.gemini/GEMINI.md`, which Gemini CLI and Antigravity CLI both read (the rest of that file is yours and is not touched).
 The card is not a security wall: an agent with a shell could type into another session's terminal. It is the agreed road for agents that follow instructions, and your view of what crosses between sessions.
 
+## One connection per computer (experimental)
+
+Every session's daemon holds its own connection to the relay, and every hook run opens one more, sends what it has and closes it.
+`aaw hub on` gives the computer one connection: the supervisor's.
+Sessions and hooks write what they send to a folder on this computer (`~/.aaw/hub`), the supervisor sends it, and it hands them what the relay sends back.
+A hook is then done in the time it takes to write a file, also on a computer that is dozing or has a slow network.
+`aaw hub` says whether it is on and how much went through it, `aaw hub off` goes back.
+It is off by default.
+When the supervisor is not running, or stops, a session opens its own connection as before, so nothing is lost by turning it on.
+
 ## When the terminal window is gone
 
 A session runs inside tmux, not inside the terminal window that shows it.

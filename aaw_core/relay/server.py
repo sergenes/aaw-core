@@ -9,7 +9,8 @@ Frames are JSON text messages with a ``type``:
 
   client -> relay
     hello            {role: computer|phone, token, computer_id, computer_name?, platform?, push_token?,
-                      serves?}  serves: true from the computer socket that answers phone requests
+                      serves?, hub?}  serves: true from the computer socket that answers phone requests;
+                      hub: true from the one that carries every session's frames (a larger frame budget)
     register_phone   {phone_token}                              (computer) allow a phone token
     event            {project_id, event}                        (computer) new feed item
     state            {project_id, fields}                       (either)   project doc merge; a phone may
@@ -234,6 +235,8 @@ WS_PING_TIMEOUT_S = 60.0             # is closed by uvicorn: a dead one is reape
 HISTORY_MAX_EVENTS = 1000            # hard cap on one history response, whatever the client asks
 HISTORY_MAX_BYTES = 8 * 1024 * 1024  # and on its payload bytes (newest events win)
 FRAMES_PER_MINUTE = 1200             # per-connection budget for incoming frames
+HUB_FRAMES_PER_MINUTE = 12000        # for the one socket that carries a whole computer (hello `hub`):
+                                     # every session's daemon and every hook send through it
 ACKS_PER_MINUTE = 12000              # acks have their own budget and never close the socket: the apps
                                      # up to 2.19 ack every event, so a catch-up alone passed 1200
 REPLAY_MAX_EVENTS = 500              # a subscribe replays the newest this many; history holds the rest
@@ -333,6 +336,7 @@ class Conn:
     id: str = field(default_factory=lambda: uuid.uuid4().hex)  # one token may hold several sockets
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     frames: RateLimiter = field(default_factory=lambda: RateLimiter(FRAMES_PER_MINUTE, 60))
+    frames_per_minute: int = 0  # a hub socket's budget, said in its welcome so that it can pace itself under it
     acks: RateLimiter = field(default_factory=lambda: RateLimiter(ACKS_PER_MINUTE, 60))
 
     async def send(self, frame: dict) -> None:
@@ -384,6 +388,7 @@ class Relay:
         self._owner_requests: dict[tuple[str, str], tuple[str, float]] = {}
         self._ack_waiters: dict[tuple[str, str], list[_AckWaiter]] = {}  # (computer, project) -> events in flight
         self._tasks: set[asyncio.Task] = set()
+        self._push_tail: dict[str, asyncio.Task] = {}  # the last push queued per computer
         self._conns_per_addr: dict[str, int] = {}
         self._reg_limiters: dict[str, RateLimiter] = {}    # client address -> new-computer budget
         self._push_limiters: dict[str, RateLimiter] = {}   # computer_id -> push budget
@@ -646,6 +651,8 @@ class Relay:
                 return
             self.live.setdefault(conn.computer_id, {})[conn.id] = conn
             welcome = {"type": "welcome", "computer_id": conn.computer_id, "proto": PROTO_VERSION}
+            if conn.frames_per_minute:  # only to the socket that asked as a hub: every other welcome is as it was
+                welcome["frames_per_minute"] = conn.frames_per_minute
             if conn.scope:
                 welcome["scope"] = conn.scope
             await conn.send(welcome)
@@ -736,7 +743,11 @@ class Relay:
                                  (hello.get("computer_name", ""), _now_s(), token))
                 log.info("computer %s (%s) connected", computer_id, hello.get("computer_name", ""))
             serves = hello.get("serves") if isinstance(hello.get("serves"), bool) else None
-            return Conn(ws=ws, token=token, role="computer", computer_id=computer_id, serves=serves)
+            conn = Conn(ws=ws, token=token, role="computer", computer_id=computer_id, serves=serves)
+            if hello.get("hub") is True:
+                conn.frames = RateLimiter(HUB_FRAMES_PER_MINUTE, 60)
+                conn.frames_per_minute = HUB_FRAMES_PER_MINUTE
+            return conn
         if row is None or row["role"] != "phone":
             log.warning("phone hello refused: unknown token %s", _short(token))
             await self._error(ws, "unknown phone token; pair with the computer's QR code")
@@ -844,6 +855,13 @@ class Relay:
         return False
 
     async def _on_ping(self, conn: Conn, frame: dict) -> None:
+        # A pong says that everything this socket sent before the ping is done, and that
+        # includes the pushes it caused: they are sent beside the frame loop now, so the
+        # ping waits for them. No client of ours sends this frame (they keep a socket alive
+        # with WebSocket pings); it is the barrier of a test or of a careful third party.
+        tail = self._push_tail.get(conn.computer_id)
+        if tail is not None:
+            await asyncio.wait({tail})
         await conn.send({"type": "pong"})
 
     async def _on_register_phone(self, conn: Conn, frame: dict) -> None:
@@ -896,12 +914,39 @@ class Relay:
                                for c in peers))
         live_tokens = {c.token for c in peers if c.token not in quiet}
         if not live_tokens:
-            await self._push(conn.computer_id, project_id, event, quiet=quiet)
+            self._push_in_order(conn.computer_id, self._push(conn.computer_id, project_id, event, quiet=quiet))
             return
         task = asyncio.create_task(
             self._push_unless_acked(conn.computer_id, project_id, seq, event, live_tokens, quiet))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    def _push_in_order(self, computer_id: str, push) -> None:
+        """Send a push without holding up the socket it came in on. A push is an HTTPS call
+        per device, half a second measured, and it was awaited inside the frame loop: the
+        frames behind it waited, which was one hook's own state write while every hook had
+        its socket, and is every session of the computer now that one socket carries them
+        all (a hub). The pushes of one computer still go out one after another, in order."""
+        before = self._push_tail.get(computer_id)
+
+        async def run() -> None:
+            if before is not None:
+                await asyncio.wait({before})
+            try:
+                await push
+            except Exception:  # nobody awaits this task: a failed push must leave a trace
+                log.exception("push failed for computer %s", computer_id)
+
+        task = asyncio.create_task(run())
+        self._push_tail[computer_id] = task
+        self._tasks.add(task)
+
+        def done(finished: asyncio.Task) -> None:
+            self._tasks.discard(finished)
+            if self._push_tail.get(computer_id) is finished:
+                del self._push_tail[computer_id]
+
+        task.add_done_callback(done)
 
     async def _turn_starter(self, computer_id: str, project_id: str, before_seq: int | None = None) -> str:
         """Whose turn the session is in: who sent the last prompt in its feed (an answer

@@ -117,6 +117,9 @@ class Settings:
     # A message to another session goes out with no approval card (`aaw peers --cards off`).
     # The receiver is then asked about every tool that acts: see host/peers.py.
     peers_unattended: bool = False
+    # Hooks hand their frames to the supervisor, which holds the computer's one socket for
+    # them (aaw_core.transport.hub). Off: every hook run opens its own, as before 0.1.41.
+    hub: bool = False
 
     @property
     def sessions_dir(self) -> Path:
@@ -223,4 +226,5 @@ def load_settings() -> Settings:
         waiting_alert_seconds=max(0, waiting),
         peers=flag("AAW_PEERS", "peers", "false"),
         peers_unattended=flag("AAW_PEERS_UNATTENDED", "peers_unattended", "false"),
+        hub=flag("AAW_HUB", "hub", "false"),
     )
