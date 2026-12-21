@@ -677,6 +677,12 @@ class Supervisor:
         self.refresh_cache()
         self.restart_all_daemons()
 
+        # The hooks' frames go out through this socket when the user turned `hub` on; the
+        # thread asks the setting again and again, so the switch needs no restart.
+        from aaw_core.transport.hub import Hub
+        state_dir = self.settings.state_dir
+        self.hub = Hub(state_dir, self.transport, lambda: load_settings().hub, self.log).start()
+
         self.session_requests = queue.Queue()
         threading.Thread(target=self._session_loop, name="aaw-session-requests", daemon=True).start()
         threading.Thread(target=self._serve_loop, name="aaw-requests", daemon=True).start()
@@ -707,6 +713,7 @@ class Supervisor:
                         self.log(f"{duty.__name__} took {time.monotonic() - started:.1f} s")
 
         self.log("supervisor stopping")
+        self.hub.stop()
         try:
             self.transport.update_computer(status="offline")
             self.transport.stop()

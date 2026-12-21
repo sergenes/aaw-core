@@ -161,6 +161,23 @@ def open_transport(settings: Settings, project_id: str, *, wait: float = 10.0) -
         return None
     if read_key(settings) is None:
         return None
+    if settings.hub:
+        # The supervisor holds the socket: write the frames down and be done. No connect, no
+        # waiting on a computer that dozes; `wait` does not apply. When the supervisor is
+        # not forwarding (stopped, starting, far behind) the socket below is the fallback.
+        from aaw_core.transport import hub
+        beat = hub.usable(settings.state_dir)
+        if beat is not None:
+            try:
+                link = hub.HubLink(settings.state_dir, project_id, port=int(beat.get("port") or 0))
+            except OSError:
+                link = None
+            if link is not None:
+                return RelayTransport(
+                    relay_url=settings.relay_url, token=ident.token, computer_id=ident.computer_id,
+                    project_id=project_id, sessions_dir=settings.sessions_dir,
+                    computer_name=ident.computer_name, enc_key=read_key(settings), hub=link,
+                ).start()
     transport = RelayTransport(
         relay_url=settings.relay_url, token=ident.token, computer_id=ident.computer_id,
         project_id=project_id, sessions_dir=settings.sessions_dir,

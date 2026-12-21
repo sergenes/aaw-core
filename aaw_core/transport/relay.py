@@ -15,7 +15,6 @@ Everything sensitive is encrypted before it leaves this process (see
 
 from __future__ import annotations
 
-import asyncio
 import json
 import queue
 import secrets
@@ -27,8 +26,7 @@ import time
 import uuid
 from concurrent.futures import Future
 from pathlib import Path
-
-import websockets
+from typing import TYPE_CHECKING
 
 from aaw_core.encryption import is_encrypted
 from aaw_core.host import state
@@ -47,6 +45,7 @@ from aaw_core.transport.base import (
     select_deliverable,
     sender_of,
 )
+from aaw_core.transport.hub import SENT as _HUB_SENT
 
 _REQUEST_TIMEOUT = 15.0
 # Questions whose text is kept so the answer's echo can quote it, and how much of it.
@@ -81,10 +80,38 @@ def new_token() -> str:
     return secrets.token_urlsafe(32)
 
 
+if TYPE_CHECKING:
+    # Bound for real by _load_socket_stack(), before any code that names them runs.
+    import asyncio  # noqa: TC004
+
+    import websockets  # noqa: TC004
+
+    from aaw_core.transport.hub import HubLink
+
+_SOCKET_STACK = ("asyncio", "websockets")
+
+
+def _load_socket_stack() -> None:
+    """asyncio and websockets take 90 ms to import, and a hook whose frames go through the
+    supervisor (``hub``) needs neither: they are loaded when a socket is about to be opened."""
+    import asyncio
+
+    import websockets
+    globals().update(asyncio=asyncio, websockets=websockets)
+
+
+def __getattr__(name: str):
+    if name in _SOCKET_STACK:
+        _load_socket_stack()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 class RelayTransport:
     def __init__(self, *, relay_url: str, token: str, computer_id: str, project_id: str,
                  sessions_dir: Path, computer_name: str = "", enc_key: str | None = None,
-                 announces_name: bool = True, serves_requests: bool = False):
+                 announces_name: bool = True, serves_requests: bool = False,
+                 hub: HubLink | None = None):
         self.relay_url = relay_url
         self.token = token
         self.computer_id = computer_id
@@ -127,11 +154,22 @@ class RelayTransport:
         self._dead: asyncio.Event | None = None  # set when a probe of the live socket got no pong
         self._probing = False
         self.connected = threading.Event()
+        # With a hub link this transport opens no socket: its frames go to the supervisor's
+        # outbox and its own come back from there (aaw_core.transport.hub).
+        self._hub = hub
+        self._inbox_req = ""  # through the hub: the request that fetched what already waited
+        # The supervisor's hub sees every frame this socket receives, to hand it on.
+        self.tap = None
 
     # ── lifecycle ─────────────────────────────────────────────────────────────
 
     def start(self) -> RelayTransport:
-        if self._thread is None:
+        if self._thread is None and self._hub is not None:
+            self.connected.set()  # the supervisor holds the socket; a frame written is a frame kept
+            self._thread = threading.Thread(target=self._hub_main, name="aaw-hub-link", daemon=True)
+            self._thread.start()
+        elif self._thread is None:
+            _load_socket_stack()
             self._thread = threading.Thread(target=self._thread_main, name="aaw-relay", daemon=True)
             self._thread.start()
         return self
@@ -139,7 +177,9 @@ class RelayTransport:
     def flush(self, timeout: float = 10.0) -> bool:
         """Block until every queued outbound frame has been sent. Best effort: False on timeout
         or when there is no live loop. Hooks call this before exiting so a single event is not
-        lost to process exit."""
+        lost to process exit. Through the hub a frame is on disk the moment it is written."""
+        if self._hub is not None:
+            return True
         loop, queue = self._loop, self._queue
         if loop is None or queue is None:
             return False
@@ -151,6 +191,13 @@ class RelayTransport:
 
     def stop(self, flush_timeout: float = 10.0) -> None:
         """Flush what is queued, then close the socket and stop the background thread."""
+        if self._hub is not None:
+            self._stop.set()
+            if self._thread is not None:
+                self._thread.join(timeout=2)
+            self._hub.close()
+            self.connected.clear()
+            return
         if self.connected.is_set():
             self.flush(flush_timeout)
         self._stop.set()
@@ -168,6 +215,13 @@ class RelayTransport:
 
     def _thread_main(self) -> None:
         asyncio.run(self._run())
+
+    def _hub_main(self) -> None:
+        from aaw_core.transport.hub import CLIENT_POLL_S
+        while not self._stop.is_set():
+            for frame in self._hub.receive():
+                self._on_frame(frame)
+            self._stop.wait(CLIENT_POLL_S)
 
     async def _run(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -213,9 +267,12 @@ class RelayTransport:
             while True:
                 frame = self._unsent if self._unsent is not None else await self._queue.get()
                 self._unsent = frame
-                await ws.send(json.dumps(frame))
+                sent = frame.get(_HUB_SENT)  # a hook's frame the hub forwards: its file goes once it left
+                await ws.send(json.dumps(frame if sent is None else {k: v for k, v in frame.items() if k != _HUB_SENT}))
                 self._unsent = None
                 self._queue.task_done()
+                if sent is not None:
+                    sent()
 
         async def receiver():
             async for raw in ws:
@@ -270,6 +327,9 @@ class RelayTransport:
     # ── frames ────────────────────────────────────────────────────────────────
 
     def _send(self, frame: dict) -> None:
+        if self._hub is not None:
+            self._hub.send(frame)
+            return
         loop, queue = self._loop, self._queue
         if loop is not None and queue is not None:
             loop.call_soon_threadsafe(queue.put_nowait, frame)
@@ -278,7 +338,7 @@ class RelayTransport:
                 self._buffer.append(frame)
 
     def _request(self, frame: dict, timeout: float = _REQUEST_TIMEOUT) -> dict:
-        req = uuid.uuid4().hex
+        req = uuid.uuid4().hex if self._hub is None else self._hub.new_req()
         fut: Future = Future()
         with self._lock:
             self._pending[req] = fut
@@ -295,6 +355,11 @@ class RelayTransport:
                 self._pending.pop(req, None)
 
     def _on_frame(self, frame: dict) -> None:
+        if self.tap is not None:
+            try:
+                self.tap(frame)
+            except Exception as e:  # noqa: BLE001 - the hub's trouble must not cost this socket its frame
+                print(f"[relay] hub: {e}", file=sys.stderr, flush=True)
         kind = frame.get("type")
         if kind == "command" and frame.get("project_id") == self.project_id:
             doc = frame.get("command") or {}
@@ -314,6 +379,11 @@ class RelayTransport:
         elif kind == "command_delete" and frame.get("project_id") == self.project_id:
             with self._lock:
                 self._inbox.pop(frame.get("command_id", ""), None)
+        elif kind == "commands" and frame.get("req") == self._inbox_req and self._inbox_req:
+            with self._lock:
+                for doc in frame.get("commands") or []:
+                    if doc.get("id") and not doc.get("consumed") and frame.get("project_id") == self.project_id:
+                        self._inbox.setdefault(doc["id"], doc)
         elif kind in ("history", "commands", "project", "projects") and frame.get("req"):
             with self._lock:
                 fut = self._pending.get(frame["req"])
@@ -544,9 +614,18 @@ class RelayTransport:
         except (OSError, subprocess.SubprocessError):
             pass
 
+    def _want_inbox(self) -> None:
+        """A socket of its own is sent every waiting command when it connects. Through the
+        hub nothing arrives unasked, so the first look at the inbox asks for them, once;
+        most hooks never look and cost the relay no frame for it."""
+        if self._hub is not None and not self._inbox_req:
+            self._inbox_req = self._hub.new_req()
+            self._send({"type": "commands", "project_id": self.project_id, "req": self._inbox_req})
+
     def _take_answer(self, question_id: str | None) -> str | None:
         if not question_id:
             return None
+        self._want_inbox()
         with self._lock:
             for doc in list(self._inbox.values()):
                 p = doc.get("payload") or {}
@@ -607,6 +686,7 @@ class RelayTransport:
     # ── daemon command polling ────────────────────────────────────────────────
 
     def poll_commands(self) -> list:
+        self._want_inbox()
         with self._lock:
             snapshot = [dict(d) for d in self._inbox.values()]
         deliverable, canceled, scheduled, next_at = select_deliverable(snapshot, self._enc_key)

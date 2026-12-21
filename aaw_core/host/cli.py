@@ -383,6 +383,7 @@ def status_snapshot(settings: Settings) -> dict:
         # 0.1.23: whether agents may propose notes and messages (`aaw peers on`), and
         # where the shared notes live.
         "peers": settings.peers,
+        "hub": settings.hub,
         # 0.1.40: messages between sessions go out with no approval card.
         "peers_unattended": settings.peers_unattended,
         "knowledge_dir": str(settings.state_dir / "knowledge"),
@@ -756,6 +757,31 @@ def _text_arg(words: list[str] | None) -> str:
     if not text and not sys.stdin.isatty():
         text = sys.stdin.read().strip()
     return text
+
+
+def cmd_hub(a, settings: Settings) -> None:
+    """One connection to the relay for the hooks of every session, held by the supervisor."""
+    from aaw_core.transport import hub
+    me, _ = _caller()
+    if a.switch and me:
+        die("only the user changes this, from a terminal or the app, not an agent inside a session")
+    if a.switch:
+        save_config(settings.state_dir, hub=a.switch == "on")
+        print("Hooks now hand what they send to the supervisor, which holds the computer's connection. "
+              "It takes effect within a few seconds; a hook opens its own connection whenever the supervisor is not running."
+              if a.switch == "on" else "Every hook run opens its own connection to the relay again.")
+        return
+    beat = hub.alive(settings.state_dir)
+    if a.json:
+        print(json.dumps({"hub": settings.hub, "forwarding": beat is not None,
+                          "waiting": int((beat or {}).get("waiting") or 0)}))
+        return
+    if not settings.hub:
+        print("off: every hook run opens its own connection to the relay. `aaw hub on` turns it on.")
+    elif beat is None:
+        print("on, but the supervisor is not forwarding right now: hooks use their own connections meanwhile.")
+    else:
+        print(f"on: the supervisor forwards the hooks' frames ({int(beat.get('waiting') or 0)} waiting).")
 
 
 def cmd_peers(a, settings: Settings) -> None:
@@ -1213,6 +1239,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("answer", nargs="*", help="one of the question's options, or free text when it has none")
     s.add_argument("--question", help="the question's id (default: the one the session waits on)")
     s.set_defaults(fn=cmd_answer)
+    s = sp.add_parser("hub", help="one relay connection for the hooks of every session; `on`/`off` (off by default)")
+    s.add_argument("switch", nargs="?", choices=["on", "off"])
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_hub)
     s = sp.add_parser("peers", help="the other agent sessions on this computer; `on`/`off` lets agents reach them")
     s.add_argument("switch", nargs="?", choices=["on", "off", "log"],
                    help="on/off: let agents propose notes and messages (each one needs your approval), or stop "
