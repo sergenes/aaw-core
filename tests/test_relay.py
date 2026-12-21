@@ -1102,3 +1102,22 @@ def test_stats_count_who_is_connected_and_only_answer_on_the_relays_machine(tmp_
     with TestClient(app, client=("203.0.113.9", 50000)) as remote:
         assert remote.get("/stats").status_code == 404
         assert remote.get("/healthz").json() == {"ok": True}
+
+
+def test_an_address_gets_its_budget_of_sockets_and_a_closed_one_frees_a_place(relay, monkeypatch):
+    """The budget is per client address, so everything behind one home router shares it:
+    the socket past it is told why and closed, and a place opens again when one leaves."""
+    monkeypatch.setattr(server, "CONNECTIONS_PER_ADDR", 2)
+    with relay.websocket_connect("/v1/ws") as first, relay.websocket_connect("/v1/ws") as second:
+        assert hello_computer(first)["type"] == "welcome"
+        assert hello_computer(second)["type"] == "welcome"
+        with relay.websocket_connect("/v1/ws") as third:
+            assert third.receive_json() == {"type": "error", "message": "too many connections"}
+    with relay.websocket_connect("/v1/ws") as again:
+        assert hello_computer(again)["type"] == "welcome"
+
+
+def test_the_budget_holds_a_home_with_many_sessions():
+    """Every session's daemon holds a socket and every hook run opens one: two busy computers
+    behind one address stood at 35 on 2026-12-20, so the budget leaves room above that."""
+    assert server.CONNECTIONS_PER_ADDR >= 100
