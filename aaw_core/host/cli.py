@@ -767,21 +767,25 @@ def cmd_hub(a, settings: Settings) -> None:
         die("only the user changes this, from a terminal or the app, not an agent inside a session")
     if a.switch:
         save_config(settings.state_dir, hub=a.switch == "on")
-        print("Hooks now hand what they send to the supervisor, which holds the computer's connection. "
-              "It takes effect within a few seconds; a hook opens its own connection whenever the supervisor is not running."
-              if a.switch == "on" else "Every hook run opens its own connection to the relay again.")
+        print("This computer now uses one connection to the relay: sessions and their hooks send through the "
+              "supervisor's. It takes effect within a few seconds; a session opens its own connection whenever "
+              "the supervisor is not running."
+              if a.switch == "on" else "Every session and every hook run opens its own connection to the relay again.")
         return
     beat = hub.alive(settings.state_dir)
     if a.json:
-        print(json.dumps({"hub": settings.hub, "forwarding": beat is not None,
-                          "waiting": int((beat or {}).get("waiting") or 0)}))
+        print(json.dumps({"hub": settings.hub, "forwarding": beat is not None and not beat.get("closing"),
+                          "waiting": int((beat or {}).get("waiting") or 0),
+                          "forwarded": int((beat or {}).get("forwarded") or 0),
+                          "per_minute": int((beat or {}).get("per_minute") or 0)}))
         return
     if not settings.hub:
-        print("off: every hook run opens its own connection to the relay. `aaw hub on` turns it on.")
+        print("off: every session and every hook run opens its own connection to the relay. `aaw hub on` turns it on.")
     elif beat is None:
-        print("on, but the supervisor is not forwarding right now: hooks use their own connections meanwhile.")
+        print("on, but the supervisor is not forwarding right now: sessions use their own connections meanwhile.")
     else:
-        print(f"on: the supervisor forwards the hooks' frames ({int(beat.get('waiting') or 0)} waiting).")
+        print(f"on: one connection for this computer. {int(beat.get('forwarded') or 0)} frames sent through it, "
+              f"{int(beat.get('waiting') or 0)} waiting, at most {int(beat.get('per_minute') or 0)} a minute.")
 
 
 def cmd_peers(a, settings: Settings) -> None:

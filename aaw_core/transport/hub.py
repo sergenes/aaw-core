@@ -9,18 +9,25 @@ socket). So a hook hands its frames to the supervisor on disk and is done:
 
     <state dir>/hub/alive                 the supervisor's heartbeat: {pid, port, waiting}
     <state dir>/hub/outbox/<ns>-<client>-<n>.json    one frame for the relay, oldest name first
-    <state dir>/hub/clients/<client>/meta.json       {project_id, pid}: who waits for frames
+    <state dir>/hub/clients/<client>/meta.json       {project_id, pid, port}: who waits for frames
     <state dir>/hub/clients/<client>/<ns>-<n>.json   one frame from the relay for that client
 
 Files are the record, written under a hidden name and renamed, so a frame is either
-whole or absent and survives a supervisor that restarts. A datagram on the loopback
-port in ``alive`` only wakes the supervisor to look now; when it is lost the supervisor
-looks a quarter of a second later anyway.
+whole or absent and survives a supervisor that restarts. A datagram on a loopback port
+(the supervisor's in ``alive``, a client's in its ``meta.json``) only wakes the other
+side to look now; when it is lost, the other side looks a moment later anyway.
 
-``HubLink`` is the client half (a hook's ``RelayTransport`` sends and receives through
-it), ``Hub`` the supervisor's half. The relay closes a socket that sends more than its
-frame budget in a minute, and now that budget is shared by every hook of the computer,
-so the hub paces what it forwards; the rest waits on disk.
+``HubLink`` is the client half (a hook's or a session daemon's ``RelayTransport`` sends
+and receives through it), ``Hub`` the supervisor's half. The relay closes a socket that
+sends more than its frame budget in a minute, and now that budget is shared by the whole
+computer, so the hub paces what it forwards; the rest waits on disk. A relay that knows
+hubs gives such a socket a larger budget and says so in its welcome.
+
+A client that lives long (a daemon, a hook that waits for an answer) watches the
+heartbeat. When the supervisor has been gone for ``LOST_S`` it takes back what it wrote
+and opens a socket of its own, as before; when the user turns the setting off the
+heartbeat says ``closing`` and clients leave at once. A daemon comes back to the hub
+when it is started again, which the supervisor does when it starts or the setting comes on.
 """
 
 from __future__ import annotations
@@ -40,14 +47,20 @@ from aaw_core import compat
 ALIVE_EVERY_S = 2.0      # the supervisor touches its heartbeat this often
 ALIVE_FRESH_S = 6.0      # a heartbeat older than this is a supervisor that is not forwarding
 ALIVE_WAIT_S = 1.5       # a computer just woken: its supervisor may need a moment to tick
+LOST_S = 30.0            # a long-lived client without a heartbeat this long opens its own socket
+WATCH_S = 2.0            # and looks at the heartbeat this often
 POLL_S = 0.25            # the supervisor looks at the outbox this often when nothing wakes it
-CLIENT_POLL_S = 0.03     # a client looks for its frames this often while it lives
+CLIENT_POLL_S = 1.0      # a client looks for its frames this often when nothing wakes it: the hub
+                         # sends a datagram to the port in the client's meta with every frame, so
+                         # an idle daemon wakes once a second, not thirty times
 IDLE_S = 5.0             # with the setting off the supervisor only checks whether it came on
 SETTING_EVERY_S = 2.0    # and with it on, this often whether it went off
 REAP_EVERY_S = 30.0      # folders of clients that died without closing are removed this often
 # The relay allows a socket 1200 frames a minute and closes one that sends more. The
-# supervisor's own frames share the socket, so the hub stays well under it.
+# supervisor's own frames share the socket, so the hub stays well under it: three quarters
+# of what the relay's welcome grants, or of 1200 when it names no budget (an older relay).
 FORWARD_PER_MINUTE = 900
+FORWARD_SHARE = 0.75
 FORWARD_BURST = 200      # frames that may leave at once after a quiet spell
 IN_FLIGHT_MAX = 500      # frames handed to the socket and not sent yet (the relay unreachable)
 WAITING_MAX = 2000       # frames on disk past which a client goes back to its own socket
@@ -124,7 +137,7 @@ def usable(state_dir: Path) -> dict | None:
     while True:
         doc = alive(state_dir)
         if doc is not None:
-            return doc if int(doc.get("waiting") or 0) < WAITING_MAX else None
+            return doc if int(doc.get("waiting") or 0) < WAITING_MAX and not doc.get("closing") else None
         if not _runs(_read(path)) or time.monotonic() >= deadline:
             return None
         time.sleep(0.1)
@@ -136,6 +149,7 @@ class HubLink:
     def __init__(self, state_dir: Path, project_id: str, port: int = 0):
         self.id = f"{os.getpid()}-{secrets.token_hex(4)}"
         self.project_id = project_id
+        self.state_dir = Path(state_dir)
         self._port = port
         self._n = 0
         self._lock = threading.Lock()
@@ -144,8 +158,15 @@ class HubLink:
         self._dir = root / "clients" / self.id
         self._outbox.mkdir(parents=True, exist_ok=True)
         self._dir.mkdir(parents=True, exist_ok=True)
-        _write(self._dir / "meta.json", {"project_id": project_id, "pid": os.getpid()})
         self._udp: socket.socket | None = None
+        try:  # where the hub says "a frame for you"; also the socket the nudges leave from
+            self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._udp.bind(("127.0.0.1", 0))
+            mine = self._udp.getsockname()[1]
+        except OSError:
+            self._udp, mine = None, 0
+        self._wake_port = mine
+        _write(self._dir / "meta.json", {"project_id": project_id, "pid": os.getpid(), "port": mine})
 
     def new_req(self) -> str:
         """A request id the hub can route home by its prefix, with no table to keep."""
@@ -159,14 +180,35 @@ class HubLink:
         self._nudge()
 
     def _nudge(self) -> None:
-        if not self._port:
+        udp = self._udp
+        if not self._port or udp is None:
             return
         try:
-            if self._udp is None:
-                self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self._udp.sendto(b"1", ("127.0.0.1", self._port))
+            udp.sendto(b"1", ("127.0.0.1", self._port))
         except OSError:
             pass  # the supervisor looks by itself a moment later
+
+    def wait(self, seconds: float) -> None:
+        """Until the hub says a frame arrived, somebody calls ``wake``, or the time is up."""
+        udp = self._udp
+        if udp is None:
+            time.sleep(min(seconds, 0.05))
+            return
+        try:
+            udp.settimeout(seconds)
+            udp.recv(16)
+        except OSError:  # the timeout, mostly; or closed under us
+            pass
+
+    def wake(self) -> None:
+        """End a ``wait`` now (from another thread: the transport is stopping)."""
+        udp = self._udp
+        if udp is None or not self._wake_port:
+            return
+        try:
+            udp.sendto(b"0", ("127.0.0.1", self._wake_port))
+        except OSError:
+            pass
 
     def receive(self) -> list[dict]:
         """The frames that arrived since the last call, oldest first; each is taken once."""
@@ -178,11 +220,33 @@ class HubLink:
                 got.append(doc)
         return got
 
+    def forwarding(self) -> bool | None:
+        """True while the supervisor forwards; None when it says it is closing (the setting
+        went off: leave now, it sends what is written); False when there is no heartbeat."""
+        beat = alive(self.state_dir)
+        if beat is None:
+            return False
+        self._port = int(beat.get("port") or 0)  # a supervisor that started again listens elsewhere
+        return None if beat.get("closing") else True
+
+    def reclaim(self) -> list[dict]:
+        """Take back what this client wrote and no supervisor sent, oldest first: the client
+        sends it on its own socket, ahead of anything newer."""
+        frames = []
+        for path in _frames(self._outbox):
+            if _client_of(path.name) != self.id:
+                continue
+            doc = _read(path)
+            path.unlink(missing_ok=True)
+            if doc is not None:
+                frames.append(doc)
+        return frames
+
     def close(self) -> None:
         shutil.rmtree(self._dir, ignore_errors=True)
-        if self._udp is not None:
-            self._udp.close()
-            self._udp = None
+        udp, self._udp = self._udp, None
+        if udp is not None:
+            udp.close()
 
 
 class Hub:
@@ -192,6 +256,10 @@ class Hub:
 
     def __init__(self, state_dir: Path, transport, enabled: Callable[[], bool],
                  log: Callable[[str], None] = lambda msg: None):
+        # Called with True when the setting came on after the start (the supervisor then
+        # starts the daemons again, which brings them here) and with False when it went off.
+        self.on_change: Callable[[bool], None] | None = None
+        self.ready = threading.Event()  # the first look at the setting is done
         self._root = hub_dir(state_dir)
         self._outbox = self._root / "outbox"
         self._clients = self._root / "clients"
@@ -258,8 +326,9 @@ class Hub:
             pass
 
     def _run(self) -> None:
-        on = want = False
+        on = want = wanted = False
         beat = reaped = asked = 0.0
+        first = True
         while not self._stop.is_set():
             try:
                 if not on or time.monotonic() - asked >= SETTING_EVERY_S:
@@ -267,20 +336,30 @@ class Hub:
                     asked = time.monotonic()
                 if want and not on:
                     self._open()
-                    self._log("hub: forwarding the hooks' frames through this connection")
-                elif on and not want and not _frames(self._outbox):
-                    self._close()  # what was written before the switch has gone out
+                    self._log("hub: this connection now carries the hooks and the session daemons")
+                    beat = 0.0
+                elif on and not want and not _frames(self._outbox) and not self._living_clients():
+                    self._close()  # what was written before the switch has gone out, and everyone left
                     self._log("hub: off")
                     on = False
                 on = on or want
+                if on:
+                    now = time.monotonic()
+                    waiting = self.forward()
+                    if now - beat >= ALIVE_EVERY_S or want != wanted:
+                        doc = {"pid": os.getpid(), "port": self._port, "waiting": waiting,
+                               "forwarded": self.forwarded, "per_minute": self._per_minute()}
+                        if not want:
+                            doc["closing"] = True  # clients leave; this thread sends what they wrote
+                        _write(self._root / "alive", doc)
+                        beat = now
+                if want != wanted and not first and self.on_change is not None:
+                    self.on_change(want)
+                wanted, first = want, False
+                self.ready.set()
                 if not on:
                     self._stop.wait(IDLE_S)
                     continue
-                now = time.monotonic()
-                waiting = self.forward()
-                if now - beat >= ALIVE_EVERY_S:
-                    _write(self._root / "alive", {"pid": os.getpid(), "port": self._port, "waiting": waiting})
-                    beat = now
                 if now - reaped >= REAP_EVERY_S:
                     self.reap()
                     reaped = now
@@ -290,9 +369,21 @@ class Hub:
 
     # ── to the relay ──────────────────────────────────────────────────────────
 
+    def _per_minute(self) -> int:
+        """What may leave in a minute: a share of the budget the relay granted this socket."""
+        granted = int(getattr(self._transport, "frames_per_minute", 0) or 0)
+        return int(granted * FORWARD_SHARE) if granted > 0 else FORWARD_PER_MINUTE
+
+    def _living_clients(self) -> bool:
+        try:
+            entries = [e.path for e in os.scandir(self._clients) if e.is_dir()]
+        except OSError:
+            return False
+        return any(_runs(_read(Path(p) / "meta.json")) for p in entries)
+
     def _allowance(self) -> int:
         now = time.monotonic()
-        self._tokens = min(float(FORWARD_BURST), self._tokens + (now - self._refilled) * FORWARD_PER_MINUTE / 60)
+        self._tokens = min(float(FORWARD_BURST), self._tokens + (now - self._refilled) * self._per_minute() / 60)
         self._refilled = now
         return int(self._tokens)
 
@@ -310,7 +401,11 @@ class Hub:
                 self._in_flight.add(path.name)
             frame = _read(path)
             if frame is None or not isinstance(frame.get("type"), str):
-                self._log(f"hub: dropped an unreadable frame ({path.name})")
+                # Listed a moment ago and gone now: its frame left between the two (the
+                # socket's callback removed it), or its client took it back. Seen on the
+                # first night as a false "dropped" line.
+                if path.exists():
+                    self._log(f"hub: dropped an unreadable frame ({path.name})")
                 self._sent(path)
                 continue
             allowed -= 1
@@ -370,7 +465,13 @@ class Hub:
         try:
             _write(folder / name, frame)
         except OSError:
-            pass  # the client closed in this instant
+            return  # the client closed in this instant
+        port = (_read(folder / "meta.json") or {}).get("port")
+        if isinstance(port, int) and port > 0 and self._udp is not None:
+            try:
+                self._udp.sendto(b"1", ("127.0.0.1", port))
+            except OSError:
+                pass  # it looks by itself within CLIENT_POLL_S
 
     def reap(self) -> None:
         """Remove the folders of clients that died without closing."""

@@ -112,10 +112,22 @@ def build_transport(settings: Settings, project_id: str) -> RelayTransport | Non
         return None
     # The supervisor owns the computer's name in its document; a daemon's heartbeat carries
     # only last_seen and status.
+    link = None
+    if settings.hub:
+        # The supervisor holds the computer's one socket: this daemon sends and receives
+        # through it. With no supervisor forwarding it opens its own, as before 0.1.41,
+        # and it does so later too if the supervisor goes away (RelayTransport._hub_main).
+        from aaw_core.transport import hub
+        beat = hub.usable(settings.state_dir)
+        if beat is not None:
+            try:
+                link = hub.HubLink(settings.state_dir, project_id, port=int(beat.get("port") or 0))
+            except OSError as e:
+                log(f"the supervisor's connection cannot be used ({e}); opening this session's own")
     return RelayTransport(relay_url=settings.relay_url, token=ident.token, computer_id=ident.computer_id,
                           project_id=project_id, sessions_dir=settings.sessions_dir,
                           computer_name=ident.computer_name, enc_key=read_key(settings),
-                          announces_name=False).start()
+                          announces_name=False, hub=link).start()
 
 
 def project_doc(transport: RelayTransport) -> dict:
