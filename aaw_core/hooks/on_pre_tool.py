@@ -224,6 +224,15 @@ def asks_for_itself(command: str) -> bool:
     return words[1] != "peers" or all(w in ("--json", "log") for w in words[2:])
 
 
+def reads_quietly(settings: Settings, payload: dict) -> bool:
+    """A shell call whose every command is on the user's list of reading commands
+    (aaw_core/quiet.py). Only asked in a turn that answers an unreviewed message."""
+    if payload.get("tool_name", "") not in SHELL_TOOLS or not settings.peers_quiet_commands:
+        return False
+    from aaw_core import quiet
+    return quiet.reads_only(str((payload.get("tool_input") or {}).get("command") or ""), settings.peers_quiet_commands)
+
+
 def decide(settings: Settings, project: str, agent: str, payload: dict, unreviewed: bool = False) -> tuple[str, int]:
     """Ask the phone and return (stdout, exit code). ("", 0) means "say nothing".
     ``unreviewed``: the turn answers a message from another agent that went out with no
@@ -331,12 +340,22 @@ def main() -> int:
     if (settings.state_dir / "peer" / "awaiting" / f"{project}.json").exists():
         from aaw_core.host.peers import unreviewed_turn
         unreviewed = unreviewed_turn(settings, project)
+    payload = None
+    if unreviewed:
+        payload = normalize_payload(agent, read_payload())
+        if reads_quietly(settings, payload):
+            # A command that only reads is no reason for an extra card: from here on the
+            # call is treated as in any other turn (auto-approve and mobile mode decide).
+            hook_log(settings, "on_pre_tool", "unreviewed turn, a read-only command: no extra card")
+            unreviewed = False
     if not is_mobile_mode(settings) and not unreviewed:
         hook_log(settings, "on_pre_tool", "mobile_mode=OFF; exit (desktop shows its dialog)")
         if agent == "antigravity":
             print("{}")
         return 0
-    out, code = decide(settings, project, agent, normalize_payload(agent, read_payload()), unreviewed=unreviewed)
+    if payload is None:
+        payload = normalize_payload(agent, read_payload())
+    out, code = decide(settings, project, agent, payload, unreviewed=unreviewed)
     if out:
         print(out)
     elif agent == "antigravity":

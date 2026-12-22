@@ -434,7 +434,7 @@ def test_peers_is_off_until_the_user_turns_it_on(home, monkeypatch, capsys):
     _in_session(monkeypatch)
     assert "are off on this computer" in _fails(["tell", "scootcli", "hi"], capsys)
     assert "are off on this computer" in _fails(["know", "add", "a", "--text", "x"], capsys)
-    for switch in (["peers", "on"], ["peers", "--cards", "off"], ["peers", "log", "--clear"]):
+    for switch in (["peers", "on"], ["peers", "--cards", "off"], ["peers", "log", "--clear"], ["peers", "--quiet", "rm"]):
         assert "only the user changes this" in _fails(switch, capsys)  # not an agent inside a session
     monkeypatch.delenv("AAW_PROJECT")
     assert cli.main(["peers", "on"]) == 0

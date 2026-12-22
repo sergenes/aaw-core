@@ -117,6 +117,9 @@ class Settings:
     # A message to another session goes out with no approval card (`aaw peers --cards off`).
     # The receiver is then asked about every tool that acts: see host/peers.py.
     peers_unattended: bool = False
+    # Shell commands that only read, which the receiver runs with no extra card while it
+    # answers such a message (`aaw peers --quiet "ls, cat"`; aaw_core/quiet.py). Empty: none.
+    peers_quiet_commands: tuple[str, ...] = ()
     # Hooks hand their frames to the supervisor, which holds the computer's one socket for
     # them (aaw_core.transport.hub). Off: every hook run opens its own, as before 0.1.41.
     hub: bool = False
@@ -196,6 +199,11 @@ def save_config(state_dir: Path, **fields) -> Path:
     return path
 
 
+def _quiet_commands(value) -> tuple[str, ...]:
+    from aaw_core import quiet
+    return quiet.from_config(value)
+
+
 def load_settings() -> Settings:
     state_dir = Path(os.environ.get("AAW_STATE_DIR") or DEFAULT_STATE_DIR).expanduser()
     cfg = _config_file(state_dir)
@@ -226,5 +234,6 @@ def load_settings() -> Settings:
         waiting_alert_seconds=max(0, waiting),
         peers=flag("AAW_PEERS", "peers", "false"),
         peers_unattended=flag("AAW_PEERS_UNATTENDED", "peers_unattended", "false"),
+        peers_quiet_commands=_quiet_commands(pick("AAW_PEERS_QUIET_COMMANDS", "peers_quiet_commands", None)),
         hub=flag("AAW_HUB", "hub", "false"),
     )

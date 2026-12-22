@@ -29,7 +29,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from aaw_core import __version__, compat
+from aaw_core import __version__, compat, quiet
 from aaw_core.config import HOSTED_RELAY_URL, Settings, load_settings, make_private, save_config
 from aaw_core.encryption import load_or_create_key
 from aaw_core.hooks.common import NO_KEY_MESSAGE, read_key
@@ -386,6 +386,10 @@ def status_snapshot(settings: Settings) -> dict:
         "hub": settings.hub,
         # 0.1.40: messages between sessions go out with no approval card.
         "peers_unattended": settings.peers_unattended,
+        # 0.1.42: the reading commands a session runs with no extra card while it answers
+        # such a message, and the list a reset goes back to.
+        "peers_quiet_commands": list(settings.peers_quiet_commands),
+        "peers_quiet_default": list(quiet.DEFAULT),
         "knowledge_dir": str(settings.state_dir / "knowledge"),
     }
 
@@ -791,7 +795,7 @@ def cmd_hub(a, settings: Settings) -> None:
 def cmd_peers(a, settings: Settings) -> None:
     from aaw_core.host import peers
     me, _ = _caller()
-    if me and (a.cards or a.clear or a.switch in ("on", "off")):
+    if me and (a.cards or a.clear or a.quiet is not None or a.switch in ("on", "off")):
         die("only the user changes this, from a terminal or the app, not an agent inside a session")
     if a.switch == "log":
         if a.clear:
@@ -812,6 +816,14 @@ def cmd_peers(a, settings: Settings) -> None:
             for line in str(e.get("text") or "").splitlines():
                 print(f"    {line}")
         return
+    if a.quiet is not None:
+        commands = quiet.parse(a.quiet)
+        # The default is kept as "nothing written", so a later version's longer list applies.
+        save_config(settings.state_dir, peers_quiet_commands=None if a.quiet.strip().lower() == "default" else list(commands))
+        print("While a session answers a message you did not review, it runs these with no extra card: " + ", ".join(commands) + "."
+              if commands else "While a session answers a message you did not review, it asks before every command.")
+        if not a.switch and not a.cards:
+            return
     if a.cards:
         save_config(settings.state_dir, peers_unattended=a.cards == "off")
         print("A message between sessions now goes out with no card. You see it in the sender's conversation, "
@@ -1255,6 +1267,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--cards", choices=["on", "off"],
                    help="off: a message to another session goes out with no approval card, and the "
                         "receiving session asks before each action while it answers; on: every message waits for a card")
+    s.add_argument("--quiet", metavar="COMMANDS",
+                   help="the commands that only read, comma separated (\"ls, cat, git status\"): a session "
+                        "answering a message you did not review runs them with no extra card. "
+                        "\"default\" brings the built-in list back, \"none\" asks before every command")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_peers)
     s = sp.add_parser("tell", help="(for an agent) propose a message to another session; the user approves it")
