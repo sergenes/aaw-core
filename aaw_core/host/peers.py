@@ -71,7 +71,10 @@ def message_mark(agent: str, project: str) -> str:
 
 
 def unreviewed_mark(agent: str, project: str) -> str:
-    return f"[from {label(agent, project)}, not reviewed by the user]"
+    """The mark of a message that went out with no card. Until 0.1.45 it ended with
+    ", not reviewed by the user": words on every message, in the receiver's context and on
+    the user's screen. The instructions say what a mark without "approved" means."""
+    return f"[from {label(agent, project)}]"
 
 
 ENGINE_PROMPTS = ("[from ", "[answer from ", "[aaw] ")  # prompts no person typed

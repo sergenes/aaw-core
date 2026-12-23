@@ -173,7 +173,7 @@ def test_with_cards_off_a_message_goes_out_at_once_and_the_user_sees_it(settings
     a, b = FakeTransport("bridge", status="running"), FakeTransport("scootcli")
     assert peers.run_request(settings, TELL, _opener(bridge=a, scootcli=b)) == "sent with no card"
     assert a.questions == [] and a.statuses == []  # no card, and the sender's turn is not called over
-    assert b.commands == ["[from Claude in bridge, not reviewed by the user] " + TELL["text"]]
+    assert b.commands == ["[from Claude in bridge] " + TELL["text"]]
     assert a.notes == ["Claude in bridge asked Scoot in scootcli with no card: " + TELL["text"]]
     (owed,) = json.loads((settings.state_dir / "peer" / "awaiting" / "scootcli.json").read_text(encoding="utf-8"))
     assert owed["unreviewed"] is True and owed["to"] == "bridge"
@@ -225,7 +225,7 @@ def test_the_users_own_prompt_ends_the_held_turn(settings, monkeypatch):
     now = int(time.time() * 1000)
     _log_prompt(settings, "scootcli", "an earlier prompt", now - 60_000)
     assert peers.unreviewed_turn(settings, "scootcli")  # the message waits behind a running turn
-    _log_prompt(settings, "scootcli", "[from Claude in bridge, not reviewed by the user] " + TELL["text"], now + 5)
+    _log_prompt(settings, "scootcli", "[from Claude in bridge] " + TELL["text"], now + 5)
     assert peers.unreviewed_turn(settings, "scootcli")
     _log_prompt(settings, "scootcli", "now fix it", now + 50)
     assert not peers.unreviewed_turn(settings, "scootcli")
@@ -739,7 +739,7 @@ def test_what_the_sessions_said_is_recorded_whole_and_the_user_empties_it(home, 
     peers.run_request(settings, TELL, _opener(bridge=FakeTransport("bridge", answers=[peers.DONT_SEND]),
                                               scootcli=FakeTransport("scootcli")))
     peers.run_request(_free(settings), TELL, _opener(bridge=FakeTransport("bridge"), scootcli=FakeTransport("scootcli")))
-    _log_prompt(settings, "scootcli", "[from Claude in bridge, not reviewed by the user] " + TELL["text"],
+    _log_prompt(settings, "scootcli", "[from Claude in bridge] " + TELL["text"],
                 int(time.time() * 1000) + 5)
     assert peers.return_answer(settings, "scootcli", "scoot", "The tests pass.",
                                _opener(bridge=FakeTransport("bridge"))) == "answer returned to bridge"
