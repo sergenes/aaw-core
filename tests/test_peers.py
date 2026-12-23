@@ -461,8 +461,34 @@ def test_tell_proposes_one_message_and_says_what_happens_next(home, monkeypatch,
     assert submitted == [{"kind": "tell", "from": "bridge", "agent": "claude", "to": "scootcli",
                           "to_agent": "scoot", "text": "What changed?"}]
     assert "End your turn now" in capsys.readouterr().out
-    monkeypatch.setattr(peers, "pending_request", lambda settings, project: True)
+    monkeypatch.setattr(peers, "queued", lambda settings, project: [submitted[0]])
     assert "already waiting" in _fails(["tell", "scootcli", "again"], capsys)
+
+
+def test_messages_with_no_card_follow_each_other_in_one_turn(home, monkeypatch, capsys):
+    """Seen 2026-12-23: an agent asked three sessions in one turn, and the second `aaw tell`
+    was refused while the first was still being typed into its receiver."""
+    from aaw_core.host import cli
+    monkeypatch.setenv("AAW_PEERS", "1")
+    monkeypatch.setenv("AAW_PEERS_UNATTENDED", "1")
+    monkeypatch.setattr(peers, "others", lambda settings, me="": [{"id": "lead", "agent": "claude", "me": True}] + [
+        {"id": name, "agent": "codex", "me": False} for name in ("api", "ios", "web", "docs")])
+    monkeypatch.setattr(peers, "start_worker", lambda settings, path: None)  # nothing leaves the queue
+    monkeypatch.setattr(sessions, "was_app_session", lambda settings, project, agent: False)
+    _in_session(monkeypatch, project="lead")
+    for name in ("api", "ios", "web"):
+        assert cli.main(["tell", name, "What breaks?"]) == 0
+        assert "going out" in capsys.readouterr().out
+    # The fourth would need a card (three since the user spoke), and a card is one at a time.
+    assert "already waiting" in _fails(["tell", "docs", "What breaks?"], capsys)
+    from aaw_core.config import load_settings
+    settings = load_settings()
+    assert [r["to"] for r in peers.queued(settings, "lead")] == ["api", "ios", "web"]
+    # Behind a proposal that waits for its card, a message with no card waits too.
+    for f in (settings.state_dir / "peer" / "requests").glob("*.json"):
+        f.unlink()
+    assert cli.main(["know", "add", "one", "--text", "first"]) == 0
+    assert "already waiting" in _fails(["tell", "api", "What breaks?"], capsys)
 
 
 def test_know_reads_freely_and_an_agent_only_proposes(home, monkeypatch, capsys):
