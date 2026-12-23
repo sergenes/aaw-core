@@ -875,11 +875,12 @@ def cmd_tell(a, settings: Settings) -> None:
         die(f"{a.id} is not running. Running sessions: {names}")
     if not settings.relay_url or load_identity(settings) is None:
         die("this computer is not linked to a phone, so nobody can approve the message")
-    if peers.pending_request(settings, me):
-        die("one proposal from this session is already waiting for the user. Wait for its outcome.")
     to_agent = next((r["agent"] for r in running if r["id"] == a.id), "")
     request = {"kind": "tell", "from": me, "agent": agent, "to": a.id, "to_agent": to_agent, "text": text}
-    free = not peers.card_needed(settings, request)
+    waiting = peers.queued(settings, me)
+    if waiting and not peers.may_follow(settings, request, waiting):
+        die("one proposal from this session is already waiting for the user. Wait for its outcome.")
+    free = not peers.card_needed(settings, request, ahead=len(waiting))
     peers.submit(settings, request)
     print((f"Your message to {a.id} is going out; the user allowed messages with no approval card.\n" if free else
            f"Asked the user to approve your message to {a.id}. It is sent only if they approve.\n")

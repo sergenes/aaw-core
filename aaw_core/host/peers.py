@@ -196,6 +196,28 @@ def pending_request(settings: Settings, project: str) -> bool:
     return pending_count(settings, project) > 0
 
 
+def queued(settings: Settings, project: str) -> list[dict]:
+    """This session's requests that still wait, oldest first."""
+    box, found = outbox(settings), []
+    for _, _, path in _waiting(settings, project, [_dir(settings, "requests"), *([box] if _own_dir(box) else [])]):
+        try:
+            found.append(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue  # its worker finished between the two reads
+    return found
+
+
+def may_follow(settings: Settings, request: dict, waiting: list[dict]) -> bool:
+    """Whether this message may queue behind the session's waiting requests. A message with
+    a card ends the turn and waits for the user, so those stay one at a time. One with no
+    card is in the queue only until its worker has typed it into the receiver: an agent
+    that asks three sessions in one turn was refused the second message for those few
+    seconds, and then asked them one after another (seen 2026-12-23)."""
+    if any(r.get("kind") != "tell" or card_needed(settings, r) for r in waiting):
+        return False
+    return not card_needed(settings, request, ahead=len(waiting))
+
+
 # A session has one pending question, so its proposals are asked one card at a time: each
 # has its own worker, and a worker asks only while it holds the session's lock.
 
@@ -491,8 +513,9 @@ def _sent_since_the_user_spoke(settings: Settings, project: str) -> list[int]:
     return [t for t in sent if t > spoke]
 
 
-def card_needed(settings: Settings, request: dict) -> str:
-    """Why this message still needs its card, or "" when it may go out without one."""
+def card_needed(settings: Settings, request: dict, ahead: int = 0) -> str:
+    """Why this message still needs its card, or "" when it may go out without one.
+    `ahead` is how many messages of the sender are queued before it and will go out first."""
     if not settings.peers_unattended:
         return "messages wait for a card"
     target, target_agent = request["to"], request.get("to_agent") or ""
@@ -500,7 +523,7 @@ def card_needed(settings: Settings, request: dict) -> str:
         return f"{target_agent or 'that agent'} cannot be held to asking before it acts"
     if sessions.was_app_session(settings, target, target_agent):
         return "a session without a terminal cannot be held to asking before it acts"
-    if len(_sent_since_the_user_spoke(settings, request["from"])) >= MAX_UNREVIEWED:
+    if len(_sent_since_the_user_spoke(settings, request["from"])) + ahead >= MAX_UNREVIEWED:
         return f"{MAX_UNREVIEWED} messages went out since the user last spoke here"
     return ""
 
