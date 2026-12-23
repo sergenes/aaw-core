@@ -216,6 +216,19 @@ def refresh_mobile_mode(settings: Settings) -> None:
         pass
 
 
+# Who wrote a command that is not the phone: the desktop apps ("desktop"), and `aaw send`,
+# scheduled prompts and a message from another session ("cli", the default of
+# `write_command`). A phone writes "phone"; the phones before that field wrote none.
+LOCAL_SOURCES = ("desktop", "cli")
+
+
+def from_phone(payload: dict) -> bool:
+    """Whether a command counts as phone activity. Until 0.1.44 everything but "desktop"
+    did, so a message between two sessions switched mobile mode on, and every search of
+    the receiver became a question for the phone."""
+    return payload.get("source") not in LOCAL_SOURCES
+
+
 def set_mobile_mode(settings: Settings) -> None:
     """Record phone activity (the daemon calls this on every phone command or answer).
     Same rule as refresh: a manually enabled mode is never overwritten."""

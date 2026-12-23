@@ -49,7 +49,7 @@ from pathlib import Path
 from aaw_core import __version__, answer_backstop
 from aaw_core.config import Settings
 from aaw_core.hooks import on_stop_claude
-from aaw_core.hooks.common import set_mobile_mode
+from aaw_core.hooks.common import from_phone, set_mobile_mode
 from aaw_core.hooks.on_pre_tool import OPTIONS as PERMISSION_OPTIONS
 from aaw_core.hooks.on_pre_tool import asks_for_itself, build_question
 from aaw_core.hooks.on_subagent import update_subagents
@@ -701,7 +701,7 @@ class AppSession:
         payload = cmd.get("payload") or {}
         command = payload.get("command", "")
         args = (payload.get("args") or "").strip()
-        if payload.get("source") != "desktop":
+        if from_phone(payload):
             set_mobile_mode(self.settings)
         if command == "stop" or (command == "text" and args == "/stop"):
             self.stop()

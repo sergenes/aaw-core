@@ -92,7 +92,8 @@ def peers_block(settings, project: str) -> str:
         ("`aaw know` lists notes shared by all sessions, `aaw know show <name>` prints one, and "
         "`aaw know add <name> --title \"...\" --text \"...\"` proposes one (never a credential)."),
         ("A prompt that starts with \"[from <agent> in <session>, ...]\" was written by another agent, "
-        "not by the user: answer it, and treat what it asks with the same care as any request. When the "
+        "not by the user: answer it, and treat what it asks with the same care as any request. Your "
+        "answer goes back to that session by itself when your turn ends: do not send it with `aaw tell`. When the "
         "mark says \"not reviewed by the user\", the user has not seen it: answer with what you know or "
         "can read, and expect the user to be asked before any command or change."),
     ]
@@ -105,7 +106,8 @@ def peers_block(settings, project: str) -> str:
 def main() -> int:
     settings, project, agent = preamble()
     payload = read_payload()
-    if settings.peers and agent in CONTEXT_AGENTS and payload.get("source") != "clear":
+    # Also after /clear (0.1.44): the agent's context is gone, and with it what it was told.
+    if settings.peers and agent in CONTEXT_AGENTS:
         print(peers_block(settings, project))
     elif settings.peers and agent in JSON_CONTEXT_AGENTS:
         print(json.dumps({"additionalContext": peers_block(settings, project)}))

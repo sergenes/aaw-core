@@ -30,6 +30,7 @@ from aaw_core.config import Settings, load_settings
 from aaw_core.hooks import on_stop_claude
 from aaw_core.hooks.common import (
     NO_KEY_MESSAGE,
+    from_phone,
     is_mobile_mode,
     read_key,
     set_mobile_mode,
@@ -572,8 +573,8 @@ def handle_command(cmd: dict, transport: RelayTransport, settings: Settings, *, 
     args = (payload.get("args") or "").strip()
 
     # Any phone interaction renews mobile mode so the pre-tool hook asks the phone.
-    # A command from the computer's own tools is marked source=desktop and does not.
-    if payload.get("source") != "desktop":
+    # A command written on this computer (an app, `aaw send`, another session) does not.
+    if from_phone(payload):
         set_mobile_mode(settings)
 
     # Opportunistic takeover: a message sent while a dialog owns the keyboard would be

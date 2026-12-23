@@ -5,6 +5,7 @@ stray-dump guard, the status-message table, and the shared helpers."""
 from __future__ import annotations
 
 import base64
+import dataclasses
 import io
 import json
 import os
@@ -623,6 +624,18 @@ def test_session_start_restamps_or_clears_the_model_for_claude_and_codex(setting
     cleared = run("claude", {"source": "clear", "transcript_path": str(t)})
     assert cleared.cleared and cleared.updates == []
     assert run("gemini", {"source": "startup"}).updates == []  # no transcript model for gemini yet
+
+
+def test_claude_is_told_about_the_other_sessions_again_after_a_clear(settings, monkeypatch, capsys):
+    """/clear wipes what the agent was told at its start; until 0.1.44 it was not told again,
+    and answered that there was nobody to ask."""
+    settings = dataclasses.replace(settings, peers=True)
+    monkeypatch.setattr(on_session_start, "preamble", lambda: (settings, "p", "claude"))
+    monkeypatch.setattr(on_session_start, "open_transport", lambda s, p: _ModelTransport())
+    for source in ("startup", "clear"):
+        monkeypatch.setattr(on_session_start, "read_payload", lambda source=source: {"source": source})
+        assert on_session_start.main() == 0
+        assert "aaw tell" in capsys.readouterr().out
 
 
 def test_scoot_model_prefers_env_then_newest_session_file(monkeypatch, tmp_path):
