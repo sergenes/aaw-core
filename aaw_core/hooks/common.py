@@ -189,6 +189,26 @@ def open_transport(settings: Settings, project_id: str, *, wait: float = 10.0) -
     return transport
 
 
+# ── a turn that a prompt started ────────────────────────────────────────────
+
+
+def mark_prompt(settings: Settings, project: str) -> None:
+    """Touched by the prompt hook when it writes "running": the daemon reads its time to
+    take the status back when no turn followed (see `daemon.turn_never_started`)."""
+    try:
+        settings.run_dir.mkdir(parents=True, exist_ok=True)
+        (settings.run_dir / f"prompted.{project}").touch()
+    except OSError:
+        pass
+
+
+def prompted_at(settings: Settings, project: str) -> float:
+    try:
+        return (settings.run_dir / f"prompted.{project}").stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 # ── mobile mode ─────────────────────────────────────────────────────────────
 
 

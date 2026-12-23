@@ -111,6 +111,9 @@ class _Transport:
     def write_event(self, kind, payload, **kw):
         self.events.append((kind, payload))
 
+    def set_project_status(self, status, **kw):
+        pass  # the prompt hook marks the turn as started (0.1.45)
+
     def clear_events(self):
         pass
 

@@ -981,3 +981,46 @@ def test_a_linked_computer_without_a_valid_key_sends_nothing(settings, monkeypat
             settings.session_key_file.write_text(content, encoding="utf-8")
         assert common.read_key(settings) is None, content
         assert common.open_transport(settings, "p") is None, content
+
+
+def test_a_prompt_marks_the_session_as_working(settings, monkeypatch):
+    """Until 0.1.45 a session read "idle" from the prompt to the agent's first tool."""
+    from aaw_core.hooks import on_user_prompt
+
+    class Transport:
+        def __init__(self):
+            self.calls = []
+
+        def write_event(self, kind, payload, **kw):
+            self.calls.append(("event", payload["content"]))
+
+        def set_project_status(self, status, **kw):
+            self.calls.append(("status", status))
+
+        def update_project(self, **fields):
+            pass
+
+        def stop(self):
+            pass
+
+    t = Transport()
+    monkeypatch.setattr(on_user_prompt, "preamble", lambda: (settings, "p", "claude"))
+    monkeypatch.setattr(on_user_prompt, "open_transport", lambda s, p: t)
+    monkeypatch.setattr(on_user_prompt, "read_payload", lambda: {"prompt": "hello"})
+    assert on_user_prompt.main() == 0
+    assert t.calls == [("event", "hello"), ("status", "running")]
+    assert common.prompted_at(settings, "p") > 0
+    # Claude's own synthetic turn is not a prompt: nothing is written.
+    t.calls.clear()
+    monkeypatch.setattr(on_user_prompt, "read_payload", lambda: {"prompt": "<task-notification>done</task-notification>"})
+    assert on_user_prompt.main() == 0
+    assert t.calls == []
+
+
+def test_a_prompt_that_starts_no_turn_gets_its_idle_back():
+    from aaw_core import daemon
+    # The daemon wrote idle at 100; a prompt at 110 marked the session as working.
+    assert not daemon.turn_never_started(prompted=110, idle_written_at=100, now=111)  # a turn may still show
+    assert daemon.turn_never_started(prompted=110, idle_written_at=100, now=113.5)
+    assert not daemon.turn_never_started(prompted=110, idle_written_at=113.5, now=120)  # taken back once
+    assert not daemon.turn_never_started(prompted=0, idle_written_at=100, now=200)  # no prompt hook ran

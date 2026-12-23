@@ -32,6 +32,7 @@ from aaw_core.hooks.common import (
     NO_KEY_MESSAGE,
     from_phone,
     is_mobile_mode,
+    prompted_at,
     read_key,
     set_mobile_mode,
     tmux_session,
@@ -129,6 +130,17 @@ def build_transport(settings: Settings, project_id: str) -> RelayTransport | Non
                           project_id=project_id, sessions_dir=settings.sessions_dir,
                           computer_name=ident.computer_name, enc_key=read_key(settings),
                           announces_name=False, hub=link).start()
+
+
+NO_TURN_AFTER_S = 3.0
+
+
+def turn_never_started(prompted: float, idle_written_at: float, now: float) -> bool:
+    """The prompt hook wrote "running" after this daemon's last "idle", and the agent has
+    sat at its input prompt ever since: what was submitted ran no turn (a command of the
+    agent's own), so no Stop hook will write "idle". The caller is in an unbroken idle
+    stretch; a turn that does start shows on the pane well within the wait."""
+    return prompted > idle_written_at and now - prompted >= NO_TURN_AFTER_S
 
 
 def project_doc(transport: RelayTransport) -> dict:
@@ -935,6 +947,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
     agent_dead, agent_gone_streak, last_gone_check = False, 0, 0.0
     idle_since: float | None = None
     idle_written = False
+    idle_written_at = 0.0
     gemini_idle_since: float | None = None
     gemini_idle_written = False
     gemini_last_hash: str | None = None
@@ -1262,10 +1275,18 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                     if detect.detect_idle_prompt(pane, agent):
                         if idle_since is None:
                             idle_since = now
+                        elif idle_written and turn_never_started(prompted_at(settings, project_id), idle_written_at, now):
+                            try:
+                                transport.set_project_status("idle", pending_question_id="")
+                                idle_written_at = now
+                                log("a prompt started no turn; wrote idle again")
+                            except Exception as e:  # noqa: BLE001
+                                log(f"idle status write failed: {e}", err=True)
                         elif now - idle_since >= 1.5 and not idle_written:
                             try:
                                 transport.set_project_status("idle", pending_question_id="")
                                 idle_written = True
+                                idle_written_at = now
                                 log("agent at the idle prompt; wrote idle")
                             except Exception as e:  # noqa: BLE001
                                 log(f"idle status write failed: {e}", err=True)

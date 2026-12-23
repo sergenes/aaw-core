@@ -11,7 +11,7 @@ import json
 import re
 import sys
 
-from aaw_core.hooks.common import open_transport, preamble, read_payload
+from aaw_core.hooks.common import mark_prompt, open_transport, preamble, read_payload
 from aaw_core.hooks.on_stop_claude import active_model, model_from_hook
 
 # Claude Code fires UserPromptSubmit for its own synthetic turns too, e.g. a finished
@@ -73,6 +73,10 @@ def main() -> int:
                     transport.update_project(model=model)
                 if text:
                     transport.write_event("message", {"role": "user", "content": text, "agent": agent}, via="hook")
+                    # The turn starts here. Until 0.1.45 the session read "idle" until the
+                    # agent's first tool, seconds later, or to the end of a turn with none.
+                    transport.set_project_status("running")
+                    mark_prompt(settings, project)
             finally:
                 transport.stop()
     # Codex and scoot learn at their first prompt that other sessions can be reached
