@@ -45,6 +45,7 @@ The plaintext copy of every event is appended to `<state dir>/sessions/<session 
 ```
 
 - A prompt: `payload = {"command": "text", "args": "", "args_enc": <encrypted>, "source": "phone" | "cli"}`.
+  `source` says who wrote it: a phone writes `phone`, the desktop apps `desktop`, and `aaw send`, a scheduled prompt and a message from another session `cli`. Only a command that is neither `desktop` nor `cli` counts as phone activity and renews mobile mode (since 0.1.44; before, `cli` did too).
   The daemon reads `args_enc` when present, else `args`. A writer with a key sends `args_enc` only (since 0.1.9; `args` stays empty), so the relay and its backups never hold the prompt.
   Slash commands (`/restart`, `/stop`, `/usage`, `/approve` ...) travel the same way.
   `/interrupt` (0.1.29) ends the turn in progress and leaves the session usable: for Claude Code only in a terminal session (Escape), and for every app session. Where it is not supported it reaches the agent as a prompt, as before.

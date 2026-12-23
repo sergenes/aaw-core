@@ -425,8 +425,10 @@ def test_send_marks_a_prompt_typed_at_the_computer(tmp_path, monkeypatch):
     assert t.commands == [("hello", {"source": "cli"}), ("from the app", {"source": "desktop"})]
 
 
-def test_a_desktop_command_does_not_turn_mobile_mode_on(monkeypatch):
-    """What --desktop is for: the daemon takes any other command for phone activity."""
+def test_only_a_phones_command_turns_mobile_mode_on(monkeypatch):
+    """A command written on this computer (an app, `aaw send`, a message from another
+    session) leaves mobile mode alone. Until 0.1.44 only "desktop" did, so a message
+    between sessions sent the receiver's every search to the phone."""
     from aaw_core import appdaemon
     seen = []
     monkeypatch.setattr(appdaemon, "set_mobile_mode", lambda s: seen.append("mobile"))
@@ -434,9 +436,12 @@ def test_a_desktop_command_does_not_turn_mobile_mode_on(monkeypatch):
     session.settings = None
     monkeypatch.setattr(appdaemon.AppSession, "stop", lambda self: seen.append("stop"))
     session.handle_command({"payload": {"command": "stop", "source": "desktop"}})
-    assert seen == ["stop"]
     session.handle_command({"payload": {"command": "stop", "source": "cli"}})
-    assert seen == ["stop", "mobile", "stop"]
+    assert seen == ["stop", "stop"]
+    session.handle_command({"payload": {"command": "stop", "source": "phone"}})
+    assert seen == ["stop", "stop", "mobile", "stop"]
+    session.handle_command({"payload": {"command": "stop"}})  # a phone older than the field
+    assert seen == ["stop", "stop", "mobile", "stop", "mobile", "stop"]
 
 
 def test_auto_approve_reads_and_sets_the_session_field(tmp_path, monkeypatch, capsys):

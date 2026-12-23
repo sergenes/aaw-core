@@ -368,3 +368,22 @@ def test_a_screen_question_waits_for_a_hooks_card():
 
     assert daemon.hook_card_waiting(T("hook-card"))
     assert not daemon.hook_card_waiting(T(""))
+
+
+def test_a_command_written_on_this_computer_leaves_mobile_mode_alone(monkeypatch, tmp_path):
+    """`aaw send` and a message from another session arrive with source "cli": not the phone."""
+    monkeypatch.setattr(daemon.tmux, "resumes_conversation", lambda agent, d: True)
+    monkeypatch.setattr(daemon.tmux, "restart_agent", lambda *a, **k: True)
+    settings = Settings(state_dir=tmp_path, relay_url=None, computer_name="box", keep_awake=False)
+
+    def restart(payload):
+        cmd = {"payload": {"command": "text", "args": "/restart", **payload}}
+        daemon.handle_command(cmd, FakeTransport(), settings, session="aaw-p", agent="claude", project_dir=tmp_path,
+                              project_id="p")
+        return settings.mobile_mode_file.exists()
+
+    assert not restart({"source": "cli"})
+    assert not restart({"source": "desktop"})
+    assert restart({"source": "phone"})
+    settings.mobile_mode_file.unlink()
+    assert restart({})  # a phone older than the field
