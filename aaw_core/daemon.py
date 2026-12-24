@@ -1476,6 +1476,10 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                         set_mobile_mode(settings)
                     log(f"phone answered {answer!r}: sent {' '.join(key)!r}")
                     perm_question_id, perm_options = None, []  # perm_hash stays until the pane is clean
+                    # "running" was just written. A view that leaves the input box in sight
+                    # (Grok Build's /hooks) never broke the idle stretch, so idle would not
+                    # be written again and the session stayed "Working" (2026-12-24).
+                    idle_since, idle_written = None, False
                     flush_pending_message(transport, session, agent)
 
             if trust_question_id:
