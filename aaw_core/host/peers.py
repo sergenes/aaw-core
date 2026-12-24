@@ -71,7 +71,10 @@ def message_mark(agent: str, project: str) -> str:
 
 
 def unreviewed_mark(agent: str, project: str) -> str:
-    return f"[from {label(agent, project)}, not reviewed by the user]"
+    """The mark of a message that went out with no card. Until 0.1.45 it ended with
+    ", not reviewed by the user": words on every message, in the receiver's context and on
+    the user's screen. The instructions say what a mark without "approved" means."""
+    return f"[from {label(agent, project)}]"
 
 
 ENGINE_PROMPTS = ("[from ", "[answer from ", "[aaw] ")  # prompts no person typed
@@ -680,6 +683,21 @@ def _owed_file(settings: Settings, project: str):
             path.write_text(json.dumps(owed), encoding="utf-8")
         else:
             path.unlink(missing_ok=True)
+
+
+def forget_owed(settings: Settings, project: str) -> int:
+    """Drop the answers a session owes: its agent ended or starts anew, and no turn of the
+    next one answers a message the last one read. Left in place (until 0.1.44), the first
+    turn of a session started again went to a sender as the answer to an old message.
+    Returns how many were dropped."""
+    if not (_dir(settings, "awaiting") / f"{project}.json").exists():
+        return 0
+    with _owed_file(settings, project) as owed:
+        dropped = len(owed)
+        owed.clear()
+    if dropped:
+        _log(settings, f"{project}: {dropped} owed answer{'s' if dropped != 1 else ''} dropped, its agent ended or started anew")
+    return dropped
 
 
 def owed_answers(settings: Settings, project: str, log_entries: list[dict], now: float | None = None) -> list[dict]:

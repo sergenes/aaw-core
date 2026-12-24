@@ -25,7 +25,7 @@ DEFAULT: tuple[str, ...] = (
     "ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "sed -n",
     "pwd", "cd", "echo", "stat", "file", "du", "df", "which", "date", "tree", "diff",
     "sort", "uniq", "cut", "tr", "basename", "dirname", "realpath",
-    "git status", "git log", "git diff", "git show", "git blame", "git ls-files", "git rev-parse",
+    "git status", "git log", "git diff", "git show", "git blame", "git ls-files", "git rev-parse", "git grep",
 )
 
 JOINS = ("|", "&&", "||", ";")
@@ -89,7 +89,8 @@ def _refused(words: list[str]) -> bool:
     if program == "tree":
         return any(a == "-o" or a.startswith("--output") for a in args)
     if program == "git":
-        return any(a.startswith(("--output", "--ext-diff", "--textconv", "--exec", "--upload-pack", "--open-files-in-pager")) or a == "-O"
+        # `git grep -O<pager>` opens the files it finds in a program of the caller's choice.
+        return any(a.startswith(("--output", "--ext-diff", "--textconv", "--exec", "--upload-pack", "--open-files-in-pager", "-O"))
                    for a in args)
     if program == "date":
         return any(a in ("-s", "--set") or a.startswith("--set=") for a in args) or len([a for a in args if not a.startswith(("-", "+"))]) > 0

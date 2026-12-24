@@ -255,7 +255,11 @@ def test_gemini_grok_and_cursor_are_told_in_their_instructions(home, monkeypatch
     text = gemini.read_text(encoding="utf-8")
     assert text.startswith("# My rules\n\nAnswer in English.\n\n" + hi.PEER_BEGIN)
     assert "aaw tell <session>" in text and text.endswith(hi.PEER_END + "\n")
-    assert grok.read_text(encoding="utf-8").startswith(hi.PEER_BEGIN) and "AAW_PROJECT" in grok.read_text(encoding="utf-8")
+    told = grok.read_text(encoding="utf-8")
+    assert told.startswith(hi.PEER_BEGIN) and "only in a session started by Agents At Work" in told
+    # Naming the variable sent an agent to print it before every answer (Grok Build, 2026-12-23),
+    # a command the reading list cannot let through.
+    assert "AAW_PROJECT" not in told and "Do not run a command to look at the environment" in told
     assert hi.write_peer_instructions(True, log=lambda m: None) == []  # nothing to do twice
     assert gemini.read_text(encoding="utf-8") == text
     assert hi.write_peer_instructions(False, log=lambda m: None) == [str(gemini), str(grok)]

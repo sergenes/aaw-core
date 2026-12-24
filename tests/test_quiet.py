@@ -22,6 +22,8 @@ from aaw_core.hooks import on_pre_tool
     "rg -n 'TODO' src 2>/dev/null | head",
     "grep -c 'a>b' notes.txt",
     "ls missing 2>&1 || echo none",
+    "git grep -n 'plan' -- src",
+    "git grep -c tier | sort",
 ])
 def test_lines_that_only_read_pass(line):
     assert quiet.reads_only(line)
@@ -59,6 +61,9 @@ def test_lines_that_only_read_pass(line):
     "tree -o out.txt",
     "git log --output=out.txt",
     "git push",
+    "git grep -O plan",
+    "git grep -Oless plan",
+    "git grep --open-files-in-pager=sh plan",
     "git -c core.pager=sh log",
     "git status | tee out.txt",
     "date -s 2020-01-01",

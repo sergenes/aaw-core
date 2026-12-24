@@ -173,7 +173,7 @@ def test_with_cards_off_a_message_goes_out_at_once_and_the_user_sees_it(settings
     a, b = FakeTransport("bridge", status="running"), FakeTransport("scootcli")
     assert peers.run_request(settings, TELL, _opener(bridge=a, scootcli=b)) == "sent with no card"
     assert a.questions == [] and a.statuses == []  # no card, and the sender's turn is not called over
-    assert b.commands == ["[from Claude in bridge, not reviewed by the user] " + TELL["text"]]
+    assert b.commands == ["[from Claude in bridge] " + TELL["text"]]
     assert a.notes == ["Claude in bridge asked Scoot in scootcli with no card: " + TELL["text"]]
     (owed,) = json.loads((settings.state_dir / "peer" / "awaiting" / "scootcli.json").read_text(encoding="utf-8"))
     assert owed["unreviewed"] is True and owed["to"] == "bridge"
@@ -225,7 +225,7 @@ def test_the_users_own_prompt_ends_the_held_turn(settings, monkeypatch):
     now = int(time.time() * 1000)
     _log_prompt(settings, "scootcli", "an earlier prompt", now - 60_000)
     assert peers.unreviewed_turn(settings, "scootcli")  # the message waits behind a running turn
-    _log_prompt(settings, "scootcli", "[from Claude in bridge, not reviewed by the user] " + TELL["text"], now + 5)
+    _log_prompt(settings, "scootcli", "[from Claude in bridge] " + TELL["text"], now + 5)
     assert peers.unreviewed_turn(settings, "scootcli")
     _log_prompt(settings, "scootcli", "now fix it", now + 50)
     assert not peers.unreviewed_turn(settings, "scootcli")
@@ -285,6 +285,26 @@ def _owe(settings, receiver="scootcli", ts_ms=1000):
     (d / f"{receiver}.json").write_text(json.dumps(
         {"to": "bridge", "to_agent": "claude", "mark": "[from Claude in bridge, approved by the user]", "ts_ms": ts_ms}), encoding="utf-8")
     return d / f"{receiver}.json"
+
+
+def test_a_session_that_stops_or_starts_anew_owes_no_answer(settings, monkeypatch):
+    """Seen in the demo takes of 2026-12-23: a session was stopped while it owed an answer,
+    and the first turn of the session started in its place went to the sender as that answer."""
+    owed = _owe(settings)
+    assert peers.forget_owed(settings, "scootcli") == 1
+    assert not owed.exists()
+    assert peers.forget_owed(settings, "scootcli") == 0
+    # `aaw stop` drops them with the session.
+    owed = _owe(settings)
+    monkeypatch.setattr(sessions.appsessions, "mark_stopped", lambda *a: True)
+    monkeypatch.setattr(sessions, "stop_daemon", lambda *a: [])
+    monkeypatch.setattr(sessions, "stop_keep_awake_if_idle", lambda *a: "")
+    sessions.stop_session(settings, "scootcli")
+    assert not owed.exists()
+    # Another session's are left alone.
+    other = _owe(settings, receiver="web")
+    peers.forget_owed(settings, "scootcli")
+    assert other.exists()
 
 
 def _prompt(content, ts):
@@ -739,7 +759,7 @@ def test_what_the_sessions_said_is_recorded_whole_and_the_user_empties_it(home, 
     peers.run_request(settings, TELL, _opener(bridge=FakeTransport("bridge", answers=[peers.DONT_SEND]),
                                               scootcli=FakeTransport("scootcli")))
     peers.run_request(_free(settings), TELL, _opener(bridge=FakeTransport("bridge"), scootcli=FakeTransport("scootcli")))
-    _log_prompt(settings, "scootcli", "[from Claude in bridge, not reviewed by the user] " + TELL["text"],
+    _log_prompt(settings, "scootcli", "[from Claude in bridge] " + TELL["text"],
                 int(time.time() * 1000) + 5)
     assert peers.return_answer(settings, "scootcli", "scoot", "The tests pass.",
                                _opener(bridge=FakeTransport("bridge"))) == "answer returned to bridge"
