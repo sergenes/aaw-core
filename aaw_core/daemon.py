@@ -228,6 +228,15 @@ def forward_text(transport: RelayTransport, session: str, agent: str, text: str,
 
 
 _late: dict[str, tuple[str, dict]] = {}  # session -> the prompt reported as not delivered
+# session -> when a slash command of the agent's own was typed for an app or a phone. What
+# it opens on the agent's screen belongs to whoever sent it: a menu becomes a card also with
+# mobile mode off (until 0.1.46 only mobile mode sent one, and since 0.1.44 nothing switches
+# it on by itself: `/model` from a desktop app showed nothing), and a screen no reader
+# knows becomes a plain card (detect.unread_screen).
+_command_typed: dict[str, float] = {}
+COMMAND_MENU_WINDOW_S = 60.0   # a menu that opens this long after the command is its menu
+UNREAD_SCREEN_AFTER_S = 4.0    # a reader had this long to know the screen, a turn to start
+UNREAD_SCREEN_WINDOW_S = 45.0  # after that the command is over, whatever the screen shows
 # Claude's answers reach the phones through its Stop hook; one the hook could not deliver
 # (cancelled on a sleeping Mac, 2026-12-15) is written by the daemon (answer_backstop).
 _answer_watch = answer_backstop.TurnWatch()
@@ -662,6 +671,8 @@ def handle_command(cmd: dict, transport: RelayTransport, settings: Settings, *, 
             return
         if agent == "scoot" and args.startswith("/") and turn_watch is not None:
             turn_watch["slash_since"] = time.monotonic()  # most run no turn; see watch_scoot
+        if args.startswith("/") and not reset:
+            _command_typed[session] = time.monotonic()
         if reset and not reset_confirmed(session, args, before_reset):
             log(f"{args.split(' ')[0]}: the agent did not show a new conversation; the feed is kept")
         elif reset:
@@ -919,6 +930,9 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
     perm_arrows = False  # another agent's menu: answered by walking the cursor
     perm_answer_text = ""  # a list answered by typing a command ("/model {}", scoot)
     perm_option_keys: list = []  # the keys for each option, when the screen names them (scoot)
+    perm_local = False  # the card went out with mobile mode off, for a command an app sent
+    perm_unread = False  # the card shows a screen no reader knows (detect.unread_screen)
+    unread_seen = ""  # that screen as it was a poll ago: a card only once it stands still
     scoot_model_seen = ""  # the model scoot's status bar showed last
     # The agent's "trust this folder" dialog (first open of a folder: Claude, Gemini, Grok)
     trust_question_id: str | None = None
@@ -980,6 +994,9 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
             # shows as one, and is never auto-approved (may_auto_approve skips menus).
             return send_question(perm["question"], perm["options"], perm.get("kind", "choice"),
                                  f"{agent_label(agent)} asks")
+        if perm.get("unread"):
+            return send_question(f"{agent_label(agent)} shows this on its own screen:\n\n{perm['question']}",
+                                 perm["options"], "choice", f"{agent_label(agent)}'s screen")
         if perm.get("menu"):
             return send_question(perm["question"], perm["options"], "choice", f"{agent_label(agent)} menu")
         return send_question(perm["question"], perm["options"], "permission", "Claude Code permission prompt")
@@ -1142,10 +1159,22 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
 
                 # ── Claude Code permission prompt ──────────────────────────
                 perm = detect.detect_permission_prompt(pane) or detect.detect_agent_menu(pane, agent)
+                typed_ago = time.monotonic() - _command_typed.get(session, float("-inf"))
+                if (not perm and (perm_unread or UNREAD_SCREEN_AFTER_S <= typed_ago <= UNREAD_SCREEN_WINDOW_S)
+                        and not (trust_hash or mcp_hash or aq_hash or ms_hash or cn_hash)):
+                    # After a command, a screen that is neither the input prompt, a running
+                    # turn nor anything a reader knows: the agent changed its look. Show it
+                    # as it is, so the user is not left with a session that only says "working".
+                    unread = detect.unread_screen(pane, agent)
+                    if unread and (perm_unread or unread["hash"] == unread_seen):
+                        perm = unread
+                    unread_seen = unread["hash"] if unread else ""
+                from_command = bool(perm) and (bool(perm.get("unread")) or (
+                    bool(perm.get("menu")) and typed_ago <= COMMAND_MENU_WINDOW_S))
                 if perm and perm.get("screen") and perm["hash"] != perm_hash and hook_card_waiting(transport):
                     perm = None  # a hook's card is up; the screen's question comes after it
                 if perm and perm["hash"] != perm_hash:
-                    if not perm.get("arrows"):
+                    if not perm.get("arrows") and not perm.get("unread"):
                         check_claude_ui_version(settings, perm)
                     perm_hash, perm_first_seen, perm_options = perm["hash"], time.monotonic(), perm["options"]
                     perm_cursor = perm.get("cursor")
@@ -1153,6 +1182,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                     perm_arrows = bool(perm.get("arrows"))
                     perm_answer_text = perm.get("answer_text") or ""
                     perm_option_keys = perm.get("option_keys") or []
+                    perm_unread = bool(perm.get("unread"))
                     replaced = perm_question_id  # a card for the menu this one replaced
                     if may_auto_approve(perm):
                         tmux.send_keys(session, "1")  # first option: Yes
@@ -1160,8 +1190,14 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                         log("permission prompt auto-approved (key 1)")
                         flush_pending_message(transport, session, agent)
                     elif is_mobile_mode(settings):
+                        perm_local = False
                         perm_question_id = perm_card(perm)  # takes over pending_question_id
                         log(f"{'menu' if perm_menu else 'permission prompt'} sent to the phone ({perm_question_id[:8]})")
+                    elif from_command:
+                        perm_local = True
+                        perm_question_id = perm_card(perm)
+                        what = "a screen no reader knows" if perm_unread else "menu"
+                        log(f"{what} after a command: sent as a card with mobile mode off ({perm_question_id[:8]})")
                     else:
                         perm_question_id = None
                         if perm.get("screen"):
@@ -1189,7 +1225,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                         retire_card(transport, perm_question_id)
                         log("permission prompt gone (answered on the desktop)")
                     perm_question_id, perm_hash, perm_first_seen, perm_options = None, None, 0.0, []
-                    perm_menu, perm_arrows = False, False
+                    perm_menu, perm_arrows, perm_unread, unread_seen = False, False, False, ""
                     flush_pending_message(transport, session, agent)  # a message queued behind the prompt
                 elif not perm and not aq_hash and agent == "claude" and now - last_mismatch_warn >= 5.0:
                     if claude_pid is None:
@@ -1431,7 +1467,13 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                             if len(key) > 1:
                                 time.sleep(0.12)
                         transport.set_project_status("running", pending_question_id="")
-                    set_mobile_mode(settings)
+                    if perm_local:
+                        # The answer to a command's own menu, sent with mobile mode off: it
+                        # is not a phone taking over, and the menu it leads to (a model,
+                        # then its effort) is still that command's.
+                        _command_typed[session] = time.monotonic()
+                    else:
+                        set_mobile_mode(settings)
                     log(f"phone answered {answer!r}: sent {' '.join(key)!r}")
                     perm_question_id, perm_options = None, []  # perm_hash stays until the pane is clean
                     flush_pending_message(transport, session, agent)
