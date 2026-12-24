@@ -287,6 +287,26 @@ def _owe(settings, receiver="scootcli", ts_ms=1000):
     return d / f"{receiver}.json"
 
 
+def test_a_session_that_stops_or_starts_anew_owes_no_answer(settings, monkeypatch):
+    """Seen in the demo takes of 2026-12-23: a session was stopped while it owed an answer,
+    and the first turn of the session started in its place went to the sender as that answer."""
+    owed = _owe(settings)
+    assert peers.forget_owed(settings, "scootcli") == 1
+    assert not owed.exists()
+    assert peers.forget_owed(settings, "scootcli") == 0
+    # `aaw stop` drops them with the session.
+    owed = _owe(settings)
+    monkeypatch.setattr(sessions.appsessions, "mark_stopped", lambda *a: True)
+    monkeypatch.setattr(sessions, "stop_daemon", lambda *a: [])
+    monkeypatch.setattr(sessions, "stop_keep_awake_if_idle", lambda *a: "")
+    sessions.stop_session(settings, "scootcli")
+    assert not owed.exists()
+    # Another session's are left alone.
+    other = _owe(settings, receiver="web")
+    peers.forget_owed(settings, "scootcli")
+    assert other.exists()
+
+
 def _prompt(content, ts):
     return {"type": "message", "role": "user", "content": content, "ts": ts}
 

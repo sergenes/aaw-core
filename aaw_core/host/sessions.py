@@ -393,6 +393,7 @@ def start_app_session(settings: Settings, project_dir: Path, project: str, agent
         # The conversation id of an earlier run stays, so the agent picks up where it was.
         appsessions.write(settings, project, agent=agent, path=str(project_dir), stopped=False)
         (settings.state_dir / "peer" / "told" / f"{project}.json").unlink(missing_ok=True)
+        _forget_owed(settings, project)
         out.append(f"  app session '{project}' recorded for {project_dir}")
         out += start_daemon(settings, project_dir, project, agent)
     out += ["", f"session ready: {project}", "  an app session: no terminal; use the phone or `aaw send`",
@@ -463,12 +464,24 @@ def start_session(settings: Settings, project_dir: Path, project: str, agent: st
             raise SessionError(f"could not create the tmux session: {err}")
         out.append(f"  tmux session '{session}' {'replaced (its agent had ended)' if replaced else 'started'}"
                    f" in {project_dir}")
-        # A new agent process knows nothing yet: it is told about the other sessions again.
+        # A new agent process knows nothing yet: it is told about the other sessions again,
+        # and it owes no answer to a message the last one read.
         (settings.state_dir / "peer" / "told" / f"{project}.json").unlink(missing_ok=True)
+        _forget_owed(settings, project)
     out += start_daemon(settings, project_dir, project, agent, new_agent=not exists)
     out += ["", f"session ready: {project}", f"  tmux session : {session}",
             f"  attach with  : {attach_command(project)}", f"  stop with    : aaw stop {project}"]
     return out
+
+
+def _forget_owed(settings: Settings, project: str) -> None:
+    """The answers a session owed other sessions end with its agent (host/peers.py imports
+    this module, hence the import here). Never a reason for a start or a stop to fail."""
+    try:
+        from aaw_core.host import peers
+        peers.forget_owed(settings, project)
+    except OSError:
+        pass
 
 
 def stop_session(settings: Settings, project: str) -> list[str]:
@@ -485,6 +498,7 @@ def stop_session(settings: Settings, project: str) -> list[str]:
     else:
         out.append(f"  tmux session '{session}' was not running")
     out += stop_daemon(settings, project)
+    _forget_owed(settings, project)
     out.append(stop_keep_awake_if_idle(settings))
     return out
 
