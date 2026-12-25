@@ -172,6 +172,28 @@ def detect_permission_prompt(content: str) -> dict | None:
 
 # ── menus the other agents draw (/model, /permissions, /review, ...) ─────────
 
+def grok_main_column(pane: str) -> str:
+    """Grok Build's own screen without the side column it draws in a wide terminal (2.0.25,
+    seen 2026-12-24 at 200 columns: "New Agent", projects and earlier sessions on the left,
+    a "│" border, then the conversation). Every row then starts with that column, so no
+    rule, input box or footer was where the readers below look: `/model` showed nothing,
+    the idle prompt was not seen, and /interrupt sent the wrong key. A narrow terminal has
+    no such column and is returned as it is."""
+    lines = pane.split("\n")
+    rows = [ln for ln in lines if ln.strip()]
+    if len(rows) < 8:
+        return pane
+    need = max(8, int(len(rows) * 0.8))
+    for col in range(10, 80):
+        if sum(1 for ln in rows if len(ln) > col and ln[col] == "│") >= need:
+            return "\n".join(ln[col + 1:] for ln in lines)
+    return pane
+
+
+def _own_screen(pane: str, agent: str) -> str:
+    return grok_main_column(pane) if agent in ("grok", "cursor") else pane
+
+
 _RULE = re.compile(r"^\s*─{10,}\d*─?\s*$")
 
 
@@ -248,28 +270,41 @@ def _gemini_menu(lines: list[str]) -> dict | None:
 def _grok_build_menu(lines: list[str]) -> dict | None:
     """Grok Build's picker: rows between two rules right above the input box, the chosen
     one marked "❯", while the input shows the command's hint ("/model <model> [window]
-    [effort]"). When the user is only typing a command the same frame lists "/" commands
-    (an autocomplete), and that is never a card."""
+    [effort]") or the command with what was chosen so far ("/model Grok 4.6", then the
+    efforts are listed). When the user is only typing a command the same frame lists "/" commands
+    (an autocomplete), and that is never a card. Since 2.0.25 each row has a description
+    in a second column, which wraps to a row of its own in a narrow terminal: such a row
+    starts at the description's column and belongs to the option above it (read as an
+    option of its own, four models were eight, and an answer walked to the wrong one)."""
     box = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].strip().startswith("╭")), None)
     if box is None or box + 1 >= len(lines):
         return None
-    m = re.match(r"^\s*│\s*❯\s*(/\S+)\s+<", lines[box + 1])
+    m = re.match(r"^\s*│\s*❯\s*(/\S+)(.*)$", lines[box + 1])
     if not m:
         return None
+    # The hint of what the command takes ("<model> [window] [effort]"), or what was chosen
+    # so far: after the model comes its effort, with "/model Grok 4.6" in the input.
+    chosen = m.group(2).strip().rstrip("│").strip()
+    title = m.group(1) if not chosen or chosen.startswith(("<", "[")) else f"{m.group(1)} {chosen}"
     rules = [i for i in range(box) if _RULE.match(lines[i])]
     if len(rules) < 2 or rules[-1] != box - 1:
         return None
     rows = [ln for ln in lines[rules[-2] + 1: rules[-1]] if ln.strip()]
     if not rows or any(re.match(r"^\s*(?:❯\s*)?/", r) for r in rows):
         return None
+    starts = [len(r) - len(r.lstrip(" ❯")) for r in rows]  # where each row's text begins
+    first = min(starts)
     options, cursor = [], None
-    for k, r in enumerate(rows):
+    for r, start in zip(rows, starts):
         s = r.strip()
+        if start > first + 4 and options:
+            options[-1] += " " + s  # the rest of the description above
+            continue
         if s.startswith("❯"):
-            cursor = k
+            cursor = len(options)
             s = s[1:].strip()
         options.append(s)
-    return _menu_result(f"{m.group(1)}: choose one", options, cursor, "grok")
+    return _menu_result(f"{title}: choose one", options, cursor, "grok")
 
 
 def _scoot_model_list(lines: list[str]) -> dict | None:
@@ -524,6 +559,7 @@ def detect_agent_menu(content: str, agent: str) -> dict | None:
     the shape detect_permission_prompt returns for Claude Code's, with "arrows": the
     answer walks the cursor and presses Enter. Captured 2026-12-06 from Codex 0.162.1,
     Gemini CLI 0.72.0 and Grok Build 2.0.13."""
+    content = _own_screen(content, agent)
     lines = content.split("\n")
     if agent == "codex":
         found = _codex_menu(lines)
@@ -562,6 +598,7 @@ def detect_screen_question(content: str, agent: str) -> dict | None:
     The answer walks the cursor from where it is when the answer comes."""
     if agent not in ("codex", "gemini", "grok", "cursor", "copilot", "antigravity"):
         return None
+    content = _own_screen(content, agent)
     if detect_trust_dialog(content, agent) or (agent == "codex" and detect_codex_update_dialog(content)):
         return None  # their own readers answer these
     lines = [ln.rstrip() for ln in content.split("\n")]
@@ -940,7 +977,7 @@ def detect_trust_dialog(pane: str, agent: str) -> dict | None:
     if agent == "gemini":
         return detect_gemini_trust_dialog(pane)
     if agent == "grok":
-        return detect_grok_trust_dialog(pane)
+        return detect_grok_trust_dialog(grok_main_column(pane))
     if agent == "copilot":
         return detect_copilot_trust_dialog(pane)
     if agent == "antigravity":
@@ -1083,6 +1120,7 @@ def detect_idle_prompt(pane: str, agent: str = "claude") -> bool:
 
 
 def _other_agent_idle(pane: str, agent: str) -> bool:
+    pane = _own_screen(pane, agent)
     tail = [ln.strip() for ln in pane.split("\n") if ln.strip()][-8:]
     if agent == "codex":
         return ("esc to interrupt" not in pane and any(ln.startswith("›") for ln in tail)
@@ -1395,6 +1433,7 @@ def interrupt_key(pane: str, agent: str) -> str | None:
     on Ctrl+C, which would quit it at an empty prompt; it shows "Ctrl+c:cancel" in its
     footer only while a turn runs, so Ctrl+C is sent only then. None: nothing to stop."""
     if agent in ("grok", "cursor"):
+        pane = grok_main_column(pane)
         # The footer only: an answer that quotes the legend is not a running turn, and a
         # Ctrl+C at rest quits Grok Build (review, 2026-12-06).
         footer = "\n".join([ln for ln in pane.splitlines() if ln.strip()][-2:])
@@ -1408,6 +1447,75 @@ def interrupt_key(pane: str, agent: str) -> str | None:
         rows = [ln for ln in pane.splitlines() if ln.strip()]
         return "C-c" if rows and "ctrl+c interrupt" in rows[-1] else None
     return "Escape"
+
+
+UNREAD_SCREEN_KEYS = (("Enter", "Enter"), ("Down", "Down"), ("Up", "Up"), ("Esc (close)", "Escape"))
+UNREAD_SCREEN_ROWS = 20
+# A view over the conversation says how to leave it: "Esc close", "esc to cancel", "Press
+# Esc to go back". (A running turn's "esc to interrupt" is not one, and is ruled out first.)
+_ESC_CLOSES = re.compile(r"\besc(?:ape)?\b[^\n]{0,14}\b(?:close|cancel|back|dismiss|exit|quit)\b", re.IGNORECASE)
+
+
+_FRAME = "─━│┃╭╮╰╯┌┐└┘├┤┬┴┼═║╔╗╚╝▏▕"
+
+
+def _plain_row(line: str) -> str:
+    """A screen row as text for a card: without the frame around it, its wide gaps drawn
+    together, and cut where a card would wrap it many times. "" for a row that is frame only."""
+    text = re.sub(r"\s{3,}", "  ", line.strip().strip(_FRAME).strip())
+    if not text.strip(_FRAME + " "):
+        return ""
+    return text if len(text) <= 110 else text[:109].rstrip() + "…"
+
+
+def turn_running(pane: str, agent: str) -> bool:
+    """The agent's screen says a turn is under way: the key that stops one is on offer."""
+    pane = _own_screen(pane, agent)
+    rows = [ln for ln in pane.splitlines() if ln.strip()]
+    footer = "\n".join(rows[-2:])
+    if agent == "claude":
+        return "esc to interrupt" in pane or any(c in SPINNERS for c in pane) or _turn_running_in_narrow_pane(pane)
+    if agent == "codex":
+        return "esc to interrupt" in pane
+    if agent == "gemini":
+        return "esc to cancel" in pane
+    if agent in ("grok", "cursor"):
+        return "Ctrl+c:cancel" in footer
+    if agent == "copilot":
+        return bool(rows) and "ctrl+c interrupt" in rows[-1]
+    if agent == "antigravity":
+        return bool(rows) and "esc to cancel" in rows[-1]
+    return True  # not known: never call its screen unread
+
+
+def unread_screen(pane: str, agent: str) -> dict | None:
+    """What an agent shows when it is neither at its input prompt nor in a turn, and no
+    reader above knows the screen: a picker or a dialog in a look this version does not
+    know yet (Grok Build 2.0.25 redrew its `/model` list, and the command showed nothing
+    in the apps, 2026-12-24). The daemon asks only after a command it typed, and sends the
+    screen's last rows as a card with the keys that move in a list and close it, in the
+    shape of a menu. None when the agent is at its prompt with no view over it, works, has ended, or is an
+    agent whose prompt is not read here (scoot, the old Grok and Cursor CLIs)."""
+    if agent not in ("claude", "codex", "gemini", "grok", "cursor", "copilot", "antigravity"):
+        return None
+    own = _own_screen(pane, agent)
+    if agent in ("grok", "cursor") and "[unified]" not in own and "Shift+Tab:mode" not in own:
+        return None  # not Grok Build
+    if turn_running(pane, agent) or session_ended(pane):
+        return None
+    if dialog_is_open(pane, agent) or blocking_view_key(pane, agent):
+        return None  # a reader of its own has it
+    rows = [r for r in (_plain_row(ln) for ln in own.split("\n")) if r][-UNREAD_SCREEN_ROWS:]
+    if len(rows) < 2:
+        return None
+    # Grok Build keeps its input box under a view it lays over the conversation (/hooks),
+    # so the prompt alone does not say the agent is free: the view's own way out does.
+    if detect_idle_prompt(pane, agent) and not any(_ESC_CLOSES.search(r) for r in rows):
+        return None
+    text = "\n".join(rows)
+    return {"question": text, "options": [label for label, _ in UNREAD_SCREEN_KEYS],
+            "option_keys": [[key] for _, key in UNREAD_SCREEN_KEYS], "hash": _md5("unread\n" + text),
+            "structure": f"{agent}-unread", "cursor": None, "menu": True, "arrows": False, "unread": True}
 
 
 def blocking_view_key(pane: str, agent: str) -> str | None:

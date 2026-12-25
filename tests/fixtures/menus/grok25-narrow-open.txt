@@ -1,0 +1,23 @@
+
+  ~/Movies/aaw-demo                                   21k / 256k │ [Dashboard]
+
+     Hooks loaded with 7 errors. See /hooks or grok inspect.
+
+
+     ❯ hey                                                           4:57 PM
+  ─────────────────────────────────────────────────────────────────────────60─
+    ❯ Auto                     Balanced quality and speed, recommended for
+                               most tasks
+      Grok 4.7 (current)       SpaceXAI's most powerful model, built for
+                               complex coding and knowledge work.
+      Grok 4.6                 The predecessor to Grok 4.7, built for
+                               complex coding and knowledge work.
+      Composer 2.5             Cursor's fast and efficient model -- great
+                               for everyday use.
+  ────────────────────────────────────────────────────────────────────────────
+  ╭──────────────────────────────────────────────────────────────────────────╮
+  │ ❯ /model <model> [window] [effort]                                       │
+  ╰─────────────────────────────────────── Grok 4.7 (high) · always-approve ─╯
+
+  Enter:send  │  Opt+Enter:newline  │  Shift+Tab:mode                [unified]
+

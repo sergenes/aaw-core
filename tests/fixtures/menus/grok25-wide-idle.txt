@@ -1,0 +1,50 @@
+                                       │
+  + New Agent                          │  [Sidebar] master ~/demo/roast-grok                                                                                                                21k / 256k
+                                       │
+  Projects                        [+]  │     Hooks loaded with 7 errors. See /hooks or grok inspect.
+  No Projects yet                      │
+                                       │
+  Sessions                             │     ❯ hey                                                                                                                                           9:56 PM
+  Today                                │
+ ▏◇ hey                           20m  │
+  ◇ Workout timer release note     6h  │     ◆ Thought for 1.6s
+                                       │
+  Yesterday                            │     Hey. What do you want to work on?                                                                                                               9:56 PM
+  ◇ [from Claude in roast] Grok…  23h  │
+  ◇ Claude roast challenge on s…  23h  │     Worked for 4.2s
+  ◇ Roast Claude back in one li…  23h  │
+  ◇ [from Claude in pace] The us…  1d  │
+  ◇ [from Claude in pace] The us…  1d  │
+  ◇ [from Claude in pace] The us…  1d  │
+  ◇ hey                            1d  │
+  ◇ hey                            1d  │
+  ◇ Plan-to-tier rename breakage…  1d  │
+  ◇ [from Claude in pace, not re…  1d  │
+  ◇ pace-ios plan-to-tier rename…  1d  │
+  ◇ Plan field rename to tier im…  1d  │
+  ◇ Renaming Account Plan Field …  1d  │
+                                       │
+                                       │
+                                       │
+                                       │
+                                       │
+                                       │
+                                       │
+                                       │
+                                       │
+                                       │
+                                       │
+                                       │
+                                       │
+                                       │
+                                       │
+                                       │
+                                       │
+                                       │
+                                       │
+                                       │  ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+                                       │  │ ❯                                                                                                                                                        │
+                                       │  ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── Grok 4.7 (high) · always-approve ─╯
+                                       │
+                                       │  Shift+Tab:mode  │  Ctrl+x:shortcuts                                                                                                                [unified]
+                                       │

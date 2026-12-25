@@ -1,0 +1,50 @@
+                                       │
+  + New Agent                          │  [Sidebar] master ~/demo/roast-grok                                                                                                                21k / 256k
+                                       │
+  Projects                        [+]  │     Hooks loaded with 7 err┌──────────────────────────────────────────────────────────────────────────────────────────────── [✗] ─┐
+  No Projects yet                      │                            │  Hooks  Plugins  Marketplace  Skills  Workflows  MCP Servers                                         │
+                                       │                            │──────────────────────────────────────────────────────────────────────────────────────────────────────│
+  Sessions                             │     ❯ hey                  │   / to search                                                                       f filter: All    │                 9:56 PM
+  Today                                │                            │──────────────────────────────────────────────────────────────────────────────────────────────────────│
+ ▏◇ hey                           23m  │                            │  › Error: hook hooks:pre_tool_use[0] in /home/aaw/.cursor/hooks.json: this Cursor hook won't run,…   │
+  ◇ Workout timer release note     6h  │     ◆ Thought for 1.6s     │  › Error: hook hooks:pre_tool_use[1] in /home/aaw/.cursor/hooks.json: this Cursor hook won't run,…   │
+                                       │                            │  › Error: hook hooks:pre_tool_use[2] in /home/aaw/.cursor/hooks.json: this Cursor hook won't run,…   │
+  Yesterday                            │     Hey. What do you want t│  › Error: hook hooks:post_tool_use[0] in /home/aaw/.cursor/hooks.json: this Cursor hook won't run…   │                 9:56 PM
+  ◇ [from Claude in roast] Grok…  23h  │                            │  › Error: hook hooks:stop[0] in /home/aaw/.cursor/hooks.json: this Cursor hook won't run, because…   │
+  ◇ Claude roast challenge on s…  23h  │     Worked for 4.2s        │  › Error: hook hooks:notification[0] in /home/aaw/.cursor/hooks.json: this Cursor hook won't run,…   │
+  ◇ Roast Claude back in one li…  23h  │                            │  › Error: hook hooks:session_end[0] in /home/aaw/.cursor/hooks.json: this Cursor hook won't run, …   │
+  ◇ [from Claude in pace] The us…  1d  │     Switched to Grok 4.6 (m│  › Global hooks (5 hooks)                                                                            │
+  ◇ [from Claude in pace] The us…  1d  │                            │  › Custom: ~/.claude (9 hooks)                                                                       │
+  ◇ [from Claude in pace] The us…  1d  │                            │                                                                                                      │
+  ◇ hey                            1d  │                            │                                                                                                      │
+  ◇ hey                            1d  │                            │                                                                                                      │
+  ◇ Plan-to-tier rename breakage…  1d  │                            │                                                                                                      │
+  ◇ [from Claude in pace, not re…  1d  │                            │                                                                                                      │
+  ◇ pace-ios plan-to-tier rename…  1d  │                            │                                                                                                      │
+  ◇ Plan field rename to tier im…  1d  │                            │                                                                                                      │
+  ◇ Renaming Account Plan Field …  1d  │                            │                                                                                                      │
+                                       │                            │                                                                                                      │
+                                       │                            │                                                                                                      │
+                                       │                            │                                                                                                      │
+                                       │                            │                                                                                                      │
+                                       │                            │                                                                                                      │
+                                       │                            │                                                                                                      │
+                                       │                            │                                                                                                      │
+                                       │                            │                                                                                                      │
+                                       │                            │                                                                                                      │
+                                       │                            │                                                                                                      │
+                                       │                            │                                                                                                      │
+                                       │                            │                                                                                                      │
+                                       │                            │                                                                                                      │
+                                       │                            │                                                                                                      │
+                                       │                            │                                                                                                      │
+                                       │                            │                                                                                                      │
+                                       │                            │                                                                                                      │
+                                       │                            │         Tab tabs  |  r reload  |  a add  |  Space enable/disable  |  x remove  |  Esc close          │
+                                       │                            └──────────────────────────────────────────────────────────────────────────────────────────────────────┘
+                                       │  ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+                                       │  │ ❯                                                                                                                                                        │
+                                       │  ╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────── Grok 4.6 (medium) · always-approve ─╯
+                                       │
+                                       │  Shift+Tab:mode  │  Ctrl+x:shortcuts                                                                                                                [unified]
+                                       │

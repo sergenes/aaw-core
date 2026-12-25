@@ -755,6 +755,73 @@ def test_each_agent_at_its_prompt_is_idle():
     assert not detect.detect_idle_prompt(_menu_screen("scoot-after"), "scoot")  # left to its hooks
 
 
+def test_grok_build_2_0_25_menus_are_read_in_a_narrow_and_in_a_wide_terminal():
+    """2026-12-24: `/model` sent from a desktop app showed nothing. Grok Build 2.0.25 gives
+    each model a description, which wraps to a row of its own at 80 columns (four models
+    were read as eight options), and at 200 columns it draws a side column of sessions, so
+    every row started with it and no menu was found at all."""
+    narrow = detect.detect_agent_menu(_menu_screen("grok25-narrow-open"), "grok")
+    assert narrow["question"] == "/model: choose one" and narrow["cursor"] == 0 and narrow["arrows"]
+    assert narrow["options"] == [
+        "Auto · Balanced quality and speed, recommended for most tasks",
+        "Grok 4.7 (current) · SpaceXAI's most powerful model, built for complex coding and knowledge work.",
+        "Grok 4.6 · The predecessor to Grok 4.7, built for complex coding and knowledge work.",
+        "Composer 2.5 · Cursor's fast and efficient model -- great for everyday use."]
+    wide = detect.detect_agent_menu(_menu_screen("grok25-wide-open"), "grok")
+    assert wide["options"][:4] == narrow["options"] and len(wide["options"]) == 8 and wide["cursor"] == 0
+    assert wide["options"][4].startswith("Claude Opus 5.6 · ")
+    # after the model its effort is asked, with the command and the model in the input
+    effort = detect.detect_agent_menu(_menu_screen("grok25-wide-effort"), "grok")
+    assert effort["question"] == "/model Grok 4.6: choose one"
+    assert effort["options"] == ["Low", "Medium", "High", "Extra High"] and effort["cursor"] == 2
+    # the earlier look still reads, and a list of commands being typed is still no card
+    assert detect.detect_agent_menu(_menu_screen("grok-open"), "grok")["question"] == "/model: choose one"
+    assert detect.detect_agent_menu(_menu_screen("grok-typed"), "grok") is None
+    assert detect.detect_agent_menu(_menu_screen("grok25-wide-idle"), "grok") is None
+
+
+def test_grok_builds_side_column_hides_nothing_from_the_other_readers():
+    wide_idle = _menu_screen("grok25-wide-idle")
+    assert detect.grok_main_column(wide_idle) != wide_idle
+    assert all("New Agent" not in row for row in detect.grok_main_column(wide_idle).split("\n"))
+    assert detect.grok_main_column(_menu_screen("grok-closed")) == _menu_screen("grok-closed")  # no column: as it is
+    assert detect.grok_main_column(_menu_screen("grok25-narrow-open")) == _menu_screen("grok25-narrow-open")
+    assert detect.detect_idle_prompt(wide_idle, "grok")
+    assert detect.interrupt_key(wide_idle, "grok") is None  # Ctrl+C at rest would quit it
+    column = "  Sessions                             │"
+    working = "\n".join(column + row for row in (
+        ["  ❯ hey", ""] * 5 + ["   ⠸ Waiting for response… 2.0s   [stop]", "  ╭────╮", "  │ ❯   │", "  ╰────╯",
+                               "  Shift+Tab:mode  │  Ctrl+c:cancel  │  Ctrl+x:shortcuts   [unified]", ""]))
+    assert not detect.detect_idle_prompt(working, "grok") and detect.interrupt_key(working, "grok") == "C-c"
+    assert detect.turn_running(working, "grok") and not detect.turn_running(wide_idle, "grok")
+
+
+def test_a_screen_no_reader_knows_becomes_a_plain_card():
+    """The catch for the next change of an agent's look: after a command, a screen that is
+    neither the prompt nor a running turn goes out as it is, with the keys to answer it.
+    Grok Build's /hooks view lies over the conversation with the input box still under it."""
+    card = detect.unread_screen(_menu_screen("grok25-wide-hooks-view"), "grok")
+    assert card["unread"] and card["menu"] and not card["arrows"]
+    assert card["options"] == ["Enter", "Down", "Up", "Esc (close)"]
+    assert card["option_keys"] == [["Enter"], ["Down"], ["Up"], ["Escape"]]
+    assert "Esc close" in card["question"] and "New Agent" not in card["question"]
+    assert all(len(row) <= 110 for row in card["question"].split("\n"))
+    assert detect.unread_screen(_menu_screen("grok25-wide-hooks-view"), "grok")["hash"] == card["hash"]
+    # at the prompt, in a turn, and for agents whose prompt is not read here: nothing
+    assert detect.unread_screen(_menu_screen("grok25-wide-idle"), "grok") is None
+    assert detect.unread_screen(_menu_screen("grok-closed"), "grok") is None
+    assert detect.unread_screen(_menu_screen("work-gemini-idle"), "gemini") is None
+    assert detect.unread_screen(_menu_screen("work-gemini-busy1"), "gemini") is None
+    assert detect.unread_screen(_menu_screen("scoot-open"), "scoot") is None
+    assert detect.unread_screen("some old Grok CLI screen\n> \n", "grok") is None  # not Grok Build
+    claude_idle = "⏺ Done.\n\n────────────\n❯ \n────────────\n  ? for shortcuts\n"
+    assert detect.unread_screen(claude_idle, "claude") is None
+    claude_view = "  Settings\n\n   Theme        dark\n   Verbose      off\n\n  Esc to close\n"
+    assert detect.unread_screen(claude_view, "claude")["question"].endswith("Esc to close")
+    claude_busy = "✻ Thinking… (3s · esc to interrupt)\n\n❯ \n"
+    assert detect.unread_screen(claude_busy, "claude") is None
+
+
 def test_scoots_model_list_is_a_card_answered_by_a_command():
     m = detect.detect_agent_menu(_menu_screen("scoot-open"), "scoot")
     assert m["question"] == "Which model should scoot use?" and m["answer_text"] == "/model {}"
