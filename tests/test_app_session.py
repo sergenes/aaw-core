@@ -47,7 +47,7 @@ def ask(tool, data):
 
 
 note({{"argv": args, "project": os.environ.get("AAW_PROJECT"), "agent": os.environ.get("AAW_AGENT"),
-      "tmux": os.environ.get("TMUX")}})
+      "tmux": os.environ.get("TMUX"), "pid": os.getpid()}})
 if conversation == "conv-gone":
     sys.exit(1)  # a conversation that cannot be opened
 out({{"type": "system", "subtype": "init", "session_id": conversation}})
@@ -220,6 +220,11 @@ def host(tmp_path, monkeypatch, live_relay):  # noqa: F811 - the imported fixtur
     finally:
         appsessions.remove(settings, SESSION_ID)
         sessions.stop_daemon(settings, SESSION_ID, grace=3)
+        # A fake agent held in a long turn outlives a daemon that was killed: it waits for a
+        # gate no test opens any more. 23 of them had piled up on a Mac by 2026-12-25.
+        for pid in [n["pid"] for n in notes() if "pid" in n]:
+            if sessions._alive(pid):
+                sessions._terminate(pid, 3)
 
 
 def test_app_session_end_to_end(host):
@@ -458,6 +463,9 @@ def _update_and_restart(settings, project, notes, first, sender):
     sessions.start_daemon(settings, project, SESSION_ID, "claude")
     assert _poll_until(lambda: appdaemon.CUT_OFF in feed.read_text(encoding="utf-8"), timeout=30)
     assert _poll_until(lambda: starts() == 4 and idle(), timeout=30)
+    # Its agent went with it: two agents must not work on one conversation (2026-12-25).
+    cut_off = [n["pid"] for n in notes() if "pid" in n][2]
+    assert _poll_until(lambda: not sessions._alive(cut_off), timeout=5), "the cut-off agent is still running"
 
     # A daemon that died in a turn without a word: the next one says it.
     sessions.stop_session(settings, SESSION_ID)

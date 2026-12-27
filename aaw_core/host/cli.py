@@ -1313,6 +1313,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    compat.print_anything()
     if _refused_as_root(sys.argv[1:] if argv is None else argv):
         sys.stderr.write(ROOT_REFUSAL)
         return 1

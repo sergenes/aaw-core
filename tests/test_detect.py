@@ -1104,3 +1104,136 @@ def test_a_tool_approval_under_the_same_rule_stays_an_approval():
     perm = detect.detect_permission_prompt(PERMISSION_UNDER_A_RULE)
     assert perm["menu"] is False and perm["question"] == "Bash(python3 -c 'print(1)')"
     assert perm["options"][0] == "Yes" and perm["options"][-1] == "No"
+
+
+# ── Claude Code's dialogs since 2.1.346: small letters, "Ask · Colors", checkboxes ──
+# Real captures: the questions on 2.1.358 (2026-12-27), the trust dialog of 2026-12-23.
+
+ASK_ONE_PANE = """\
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Colors
+
+  Which color do you prefer?
+  ❯ 1. Red
+       A warm, bold color
+    2. Green
+       A natural, calm color
+    3. Blue
+       A cool, soothing color
+    4. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel
+"""
+
+ASK_SEVERAL_PANE = """\
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Colors
+
+  Which colors do you want to select?
+    1. [✔] Red
+           A warm, bold color
+    2. [ ] Green
+           A natural, calm color
+  ❯ 3. [✔] Blue
+           A cool, steady color
+    4. [ ] Type something else
+       Submit
+
+  ↑/↓ to navigate · space to toggle · esc to cancel
+"""
+
+ASK_TABS_PANE = """\
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Color ✔   Size ✔   Submit
+
+  Which sizes do you want?
+    1. [✔] Small
+           Include the small size.
+    2. [ ] Large
+           Include the large size.
+    3. [ ] Type something else
+  ❯    Next
+
+  ↑/↓ to navigate · enter to confirm · esc to cancel
+"""
+
+ASK_REVIEW_PANE = """\
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Color ✔   Size ✔   Submit
+
+  Color:  Red
+  Size:   Small
+
+  ❯ 1. Submit answers
+    2. Cancel
+
+  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel
+"""
+
+TRUST_SMALL_PANE = """\
+────────────────────────────────────────
+ Trust this folder?
+
+ /home/aaw/demo/pace
+
+ Files here can run code without asking. Learn more
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ enter to confirm · esc to cancel
+"""
+
+
+def test_the_new_question_dialog_with_one_answer():
+    ask = detect.detect_ask_user_question(ASK_ONE_PANE)
+    assert ask["question"] == "Which color do you prefer?"
+    assert ask["options"] == ["Red", "Green", "Blue"]  # not "Type something else"
+    assert detect.ask_dialog_keys(ask, 2) == ["Down", "Down", "Enter"]
+    moved = detect.detect_ask_user_question(ASK_ONE_PANE.replace("❯ 1.", "  1.").replace("  3. Blue", "❯ 3. Blue"))
+    assert moved["hash"] == ask["hash"]  # an arrow key on the computer is not a new question
+    assert detect.ask_dialog_keys(moved, 0) == ["Up", "Up", "Enter"]
+
+
+def test_the_new_question_dialog_with_several_answers():
+    ask = detect.detect_ask_user_question(ASK_SEVERAL_PANE)
+    assert ask["options"] == ["✓ Red", "Green", "✓ Blue", "Submit"]
+    assert ask["cursor"] == 2
+    assert detect.ask_dialog_keys(ask, 1) == ["Up", "Space"]
+    assert detect.ask_dialog_keys(ask, 3) == ["Down", "Down", "Enter"]  # over "Type something else"
+    unticked = detect.detect_ask_user_question(ASK_SEVERAL_PANE.replace("[✔] Red", "[ ] Red"))
+    assert unticked["hash"] != ask["hash"]  # a tick makes a new card
+
+
+def test_the_new_question_dialog_with_tabs():
+    ask = detect.detect_ask_user_question(ASK_TABS_PANE)
+    assert ask["question"] == "Which sizes do you want? (choose any, then Next)"
+    assert ask["options"] == ["✓ Small", "Large", "Next"]
+    assert detect.ask_dialog_keys(ask, 2) == ["Enter"]  # the cursor is there already
+    review = detect.detect_ask_user_question(ASK_REVIEW_PANE)
+    assert review["question"] == "Send these answers? Color: Red, Size: Small"
+    assert review["options"] == ["Submit answers", "Cancel"]
+
+
+def test_the_new_question_dialog_is_nothing_else():
+    for pane in (ASK_ONE_PANE, ASK_SEVERAL_PANE, ASK_TABS_PANE, ASK_REVIEW_PANE):
+        assert detect.detect_permission_prompt(pane) is None
+        assert detect.detect_multiselect_prompt(pane) is None
+        assert not detect.detect_idle_prompt(pane)
+        assert detect.dialog_is_open(pane, "claude")
+    prose = "Ask · Colors\n  1. Red\n  2. Green\n  press esc to cancel\n"
+    assert detect.detect_ask_user_question(prose) is None  # no rule above it
+
+
+def test_startup_dialogs_in_small_letters():
+    trust = detect.detect_claude_trust_dialog(TRUST_SMALL_PANE)
+    assert trust["folder"] == "/home/aaw/demo/pace"
+    assert not detect.detect_idle_prompt(TRUST_SMALL_PANE)
+
+
+def test_a_dialogs_footer_in_small_letters_is_not_a_running_turn():
+    from aaw_core.host import tmux
+    assert tmux._DIALOG_FOOTER.search(" enter to confirm · esc to cancel")
+    assert tmux._DIALOG_FOOTER.search("Enter to select · Esc to cancel")
+    assert not tmux._DIALOG_FOOTER.search("⠋ Thinking... (esc to cancel, 12s)")  # Gemini CLI
+    assert not tmux._DIALOG_FOOTER.search("  ⏸ manual mode on · esc to interrupt")

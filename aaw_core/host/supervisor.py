@@ -732,6 +732,7 @@ class Supervisor:
 
 
 def main() -> int:
+    compat.print_anything()  # the log
     Supervisor(load_settings()).run()
     return 0
 

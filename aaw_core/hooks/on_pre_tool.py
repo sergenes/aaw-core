@@ -17,6 +17,7 @@ import os
 import sys
 import time
 
+from aaw_core import compat
 from aaw_core.config import Settings
 from aaw_core.hooks.common import (
     hook_log,
@@ -69,7 +70,7 @@ def acts(agent: str, tool_name: str) -> bool:
     """A tool that changes something or leaves the computer. For every agent but Claude
     the hook's own lists already let the read-only ones through before this is asked."""
     if agent == "claude":
-        return tool_name in CLAUDE_ACTS or tool_name.startswith("mcp__")
+        return tool_name in CLAUDE_ACTS or tool_name.startswith("mcp__") or is_powershell(tool_name)
     return True
 
 
@@ -175,6 +176,13 @@ def normalize_payload(agent: str, payload: dict) -> dict:
 SHELL_TOOLS = ("Bash", "run_shell_command", "Shell", "run_terminal_cmd", "run_terminal_command", "run_shell")
 
 
+def is_powershell(tool_name: str) -> bool:
+    """Claude Code's shell tool on Windows, by its own name (seen with 2.1.346, 2026-12-27).
+    Kept out of SHELL_TOOLS: what reads as one plain command to a Unix shell may run more in
+    PowerShell, so the two rules that skip a card must know which shell they read for."""
+    return compat.WINDOWS and tool_name == "PowerShell"
+
+
 def build_question(tool_name: str, tool_input: dict) -> str:
     """The human-readable question on the permission card."""
     file_path = tool_input.get("file_path") or tool_input.get("path") or ""  # scoot says "path"
@@ -183,7 +191,7 @@ def build_question(tool_name: str, tool_input: dict) -> str:
         return f"Create / overwrite: {file_path or 'a file'}"
     if tool_name in ("Edit", "MultiEdit", "replace_in_file", "edit_file"):
         return f"Edit: {file_path or 'a file'}"
-    if tool_name in SHELL_TOOLS and cmd:
+    if (tool_name in SHELL_TOOLS or is_powershell(tool_name)) and cmd:
         return f"Run: {cmd[:140]}"
     if tool_name == "open_editor":  # scoot: opens the file in the user's editor
         return f"Open in the editor: {file_path or 'a file'}"
@@ -206,12 +214,14 @@ def build_question(tool_name: str, tool_input: dict) -> str:
 OWN_COMMANDS = ("tell", "peers", "know")  # each reads only, or asks the user on its own card
 
 
-def asks_for_itself(command: str) -> bool:
+def asks_for_itself(command: str, powershell: bool = False) -> bool:
     """A plain `aaw tell`, `aaw peers` or `aaw know` call: one command and nothing else
     on the line. Its own card follows (see host/peers.py), so a tool card in front of it
-    would ask the user twice about one thing."""
+    would ask the user twice about one thing. ``powershell``: it runs what stands in
+    parentheses or braces too, and quotes by other rules than shlex, so a command that holds
+    one anywhere gets the tool's card."""
     import shlex
-    if any(c in command for c in ";|&$`<>\n\r"):
+    if any(c in command for c in ";|&$`<>\n\r" + ("(){}@" if powershell else "")):
         return False
     try:
         words = shlex.split(command)
@@ -226,7 +236,8 @@ def asks_for_itself(command: str) -> bool:
 
 def reads_quietly(settings: Settings, payload: dict) -> bool:
     """A shell call whose every command is on the user's list of reading commands
-    (aaw_core/quiet.py). Only asked in a turn that answers an unreviewed message."""
+    (aaw_core/quiet.py). Only asked in a turn that answers an unreviewed message. Never for
+    PowerShell: the reader knows a Unix shell's grammar."""
     if payload.get("tool_name", "") not in SHELL_TOOLS or not settings.peers_quiet_commands:
         return False
     from aaw_core import quiet
@@ -239,12 +250,17 @@ def decide(settings: Settings, project: str, agent: str, payload: dict, unreview
     card (host/peers.py). Each tool that acts is then asked on its own, as an always-ask
     tool is: auto-approve and "Yes for this session" do not cover it, and no answer means no."""
     tool_name = payload.get("tool_name", "")
+    if tool_name == "AskUserQuestion":
+        # Claude's question to the user: its dialog is the asking, and the daemon sends it as
+        # a card. A card about whether Claude may ask came first (seen 2026-12-27).
+        return "", 0
     tool_input = payload.get("tool_input") or {}
     if tool_name in READONLY.get(agent, ()):
         return approve_output(agent)
     if agent == "antigravity" and not antigravity_asks(tool_name):
         return "", 0
-    if tool_name in SHELL_TOOLS and asks_for_itself(str(tool_input.get("command") or "")):
+    if ((tool_name in SHELL_TOOLS or is_powershell(tool_name))
+            and asks_for_itself(str(tool_input.get("command") or ""), is_powershell(tool_name))):
         return approve_output(agent)
     if unreviewed and not acts(agent, tool_name):
         return "", 0
