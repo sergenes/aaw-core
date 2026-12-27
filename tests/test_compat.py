@@ -6,8 +6,12 @@ from __future__ import annotations
 import ast
 import multiprocessing
 import os
+import subprocess
+import sys
 import time
 from pathlib import Path
+
+import pytest
 
 from aaw_core import compat
 
@@ -144,3 +148,41 @@ def test_popen_detached_runs_in_its_own_session_or_group(tmp_path, monkeypatch):
         assert seen["creationflags"] & 0x00000200  # CREATE_NEW_PROCESS_GROUP
     else:
         assert seen["start_new_session"] is True
+
+
+def test_a_program_started_as_owned_is_a_plain_child_on_unix():
+    if compat.WINDOWS:
+        return
+    proc, job = compat.popen_owned([sys.executable, "-c", "print('hi')"], stdout=subprocess.PIPE, text=True)
+    assert (proc.communicate(timeout=20)[0].strip(), job) == ("hi", None)
+
+
+@pytest.mark.skipif(not compat.WINDOWS, reason="jobs are Windows' own")
+def test_what_an_owned_program_started_ends_with_its_job(tmp_path):
+    """npm's claude is a .cmd: cmd.exe in front of the agent. Stop in a turn ended cmd.exe
+    and left the agent at work (2026-12-27)."""
+    script = tmp_path / "agent.cmd"
+    script.write_text(f'@"{sys.executable}" -c "import os, time; print(os.getpid(), flush=True); time.sleep(60)"\n',
+                      encoding="utf-8")
+    proc, job = compat.popen_owned([str(script)], stdout=subprocess.PIPE, text=True)
+    agent = int(proc.stdout.readline())
+    assert job and agent != proc.pid
+    proc.terminate()
+    proc.wait(timeout=10)
+    assert compat.pid_alive(agent), "ending cmd.exe does not reach the agent"
+    compat.win_close(job)
+    deadline = time.time() + 10
+    while compat.pid_alive(agent) and time.time() < deadline:
+        time.sleep(0.1)
+    assert not compat.pid_alive(agent)
+
+
+def test_output_with_a_character_the_code_page_lacks(monkeypatch):
+    import io
+    out = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    monkeypatch.setattr(compat, "WINDOWS", True)
+    monkeypatch.setattr(compat.sys, "stdout", out)
+    compat.print_anything()
+    out.write("☑ Fish, café")
+    out.flush()
+    assert out.buffer.getvalue() == "? Fish, café".encode("cp1252")

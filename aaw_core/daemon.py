@@ -25,7 +25,7 @@ import sys
 import time
 from pathlib import Path
 
-from aaw_core import __version__, answer_backstop
+from aaw_core import __version__, answer_backstop, compat
 from aaw_core.config import Settings, load_settings
 from aaw_core.hooks import on_stop_claude
 from aaw_core.hooks.common import (
@@ -950,6 +950,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
     # AskUserQuestion state (single-select), and multi-select
     aq_question_id: str | None = None
     aq_hash: str | None = None
+    aq_dialog: dict | None = None
     aq_options: list = []
     ms_hash: str | None = None
     # idle / capture state
@@ -1274,6 +1275,8 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                 # ── AskUserQuestion, single-select ─────────────────────────
                 if not perm:
                     aq = detect.detect_ask_user_question(pane)
+                    if aq:
+                        aq_dialog = aq if "rows" in aq else None  # its cursor is where the keys start
                     if aq and aq["hash"] != aq_hash:
                         aq_hash, aq_options = aq["hash"], aq["options"]
                         if is_mobile_mode(settings):
@@ -1527,15 +1530,22 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                         log(f"AskUserQuestion answer {answer!r} matched no option {aq_options}; ignored, re-prompting")
                         aq_question_id, aq_hash = None, None
                     else:
-                        for _ in range(idx):  # each key its own call: bundled keys are not registered
-                            tmux.send_keys(session, "Down")
+                        # Each key its own call: bundled keys are not registered.
+                        keys = detect.ask_dialog_keys(aq_dialog, idx) if aq_dialog else ["Down"] * idx + ["Enter"]
+                        for key in keys:
+                            tmux.send_keys(session, key)
                             time.sleep(0.15)
-                        tmux.send_keys(session, "Enter")
                         transport.set_project_status("running", pending_question_id="")
                         set_mobile_mode(settings)
-                        log(f"phone answered AskUserQuestion {answer!r}: Down x{idx} + Enter")
+                        log(f"phone answered AskUserQuestion {answer!r}: {' '.join(keys)}")
                         aq_question_id, aq_options = None, []
-                        flush_pending_message(transport, session, agent)
+                        if keys[-1] == "Space":
+                            # One answer of several is ticked and the dialog stays: the next look
+                            # sends it again with its ticks, also when the key was lost.
+                            time.sleep(0.3)
+                            aq_hash = None
+                        else:
+                            flush_pending_message(transport, session, agent)
         except Exception as e:  # noqa: BLE001 - the loop must survive any single tick
             log(f"detect error: {e}", err=True)
 
@@ -1609,6 +1619,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
 
 
 def main(argv: list[str] | None = None) -> int:
+    compat.print_anything()  # the log
     p = argparse.ArgumentParser(prog="aaw-daemon", description="Agents At Work Core session daemon")
     p.add_argument("--project-dir", metavar="PATH", required=True, help="the project folder the agent runs in")
     p.add_argument("--project-id", metavar="ID", default=None,

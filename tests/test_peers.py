@@ -385,6 +385,30 @@ def test_only_a_plain_own_command_skips_the_tool_card(command, own):
     assert on_pre_tool.asks_for_itself(command) is own
 
 
+@pytest.mark.parametrize("command,own", [
+    ("aaw tell web 'Which word is in color.txt?'", True),
+    ("aaw peers --json", True),
+    ("aaw tell web (Remove-Item notes.txt)", False),  # PowerShell runs what is in parentheses
+    ('aaw tell web "a\\" (Remove-Item notes.txt) "b"', False),  # and "\\" does not escape its quote
+    ("aaw tell web @{a=1}", False),
+])
+def test_powershells_grammar_decides_for_its_own_command(command, own):
+    assert on_pre_tool.asks_for_itself(command, powershell=True) is own
+
+
+def test_claudes_powershell_tool_is_a_shell_on_windows_alone(settings, monkeypatch):
+    """Answering a message nobody reviewed, a PowerShell command ran without a card: the
+    hook knew Claude's shell tool as Bash only (2026-12-27)."""
+    ask = {"tool_name": "PowerShell", "tool_input": {"command": "cat (Remove-Item notes.txt)"}}
+    monkeypatch.setattr(on_pre_tool.compat, "WINDOWS", True)
+    assert on_pre_tool.acts("claude", "PowerShell")
+    assert on_pre_tool.build_question("PowerShell", ask["tool_input"]) == "Run: cat (Remove-Item notes.txt)"
+    assert not on_pre_tool.reads_quietly(settings, ask), "the reading commands are judged by a Unix shell's grammar"
+    monkeypatch.setattr(on_pre_tool.compat, "WINDOWS", False)
+    assert not on_pre_tool.acts("claude", "PowerShell")
+    assert on_pre_tool.build_question("PowerShell", ask["tool_input"]) == "Allow PowerShell?"
+
+
 def test_the_tool_hook_lets_an_own_command_through_without_a_card(settings, monkeypatch):
     monkeypatch.setattr(on_pre_tool, "open_transport", lambda *a, **k: 1 / 0)  # never reached
     out, code = on_pre_tool.decide(settings, "bridge", "claude",

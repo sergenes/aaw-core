@@ -38,7 +38,7 @@ def _md5(text: str) -> str:
 
 
 # The trailing rows of every AskUserQuestion picker (single- and multi-select).
-_AQ_META_ROW = re.compile(r"^(?:\[[ xX]\]\s+)?(?:type something\.?|chat about this)$", re.IGNORECASE)
+_AQ_META_ROW = re.compile(r"^(?:\[[ xX]\]\s+)?(?:type something(?: else)?\.?|chat about this)$", re.IGNORECASE)
 
 
 # The line a tool approval or the plan approval asks with, inside its dialog.
@@ -54,7 +54,7 @@ def detect_permission_prompt(content: str) -> dict | None:
     # this detector first and the phone got a card with the picker's meta rows as options
     # and nearby prose as the question (seen through Claude Code 2.1.303). It has its own
     # footer and its own detectors; it is never a permission prompt.
-    if _footer_index(lines) is not None:
+    if _footer_index(lines) is not None or detect_ask_dialog(content) is not None:
         return None
     # A scrolling menu (the /model picker, a long AskUserQuestion list) marks the first or
     # last visible row with ↑ or ↓ in the cursor column. Without the marker in the pattern
@@ -740,10 +740,86 @@ def _footer_index(lines: list[str]) -> int | None:
     return None
 
 
+# Claude Code 2.1.358 (2026-12-27) draws the question under a rule, with "Ask · Colors" for
+# one question or a row of tabs ("Ask  Color ✔   Size   Submit") for several, and its
+# footer in small letters. A question with several answers has checkboxes that Space
+# ticks, and a last row without a number that sends them.
+_ASK_HEADER = re.compile(r"^\s*Ask(?:\s+·\s+\S.*|\s{2,}\S.*\bSubmit)\s*$")
+_ASK_ROW = re.compile(r"^\s*(?P<cursor>❯\s*)?(?P<n>\d+)\.\s+(?:\[(?P<mark>[ xX✔✓])\]\s+)?(?P<text>\S.*?)\s*$")
+_ASK_SEND_ROW = re.compile(r"^\s*(?P<cursor>❯\s*)?(?P<text>Submit|Next)\s*$")
+ASK_TICK = "✓"  # not a tick box: some systems draw one of the pair as a coloured emoji
+
+
+def detect_ask_dialog(content: str) -> dict | None:
+    """Claude Code's question dialog as drawn since 2.1.358, with one answer or several.
+    Returns {question, options, multi, cursor, rows, hash} or None. `rows` has the row each
+    option is on, counted from the first, and `cursor` the row the ❯ is on. With several
+    answers the chosen options carry a tick and the last one sends them; the hash follows the
+    ticks and not the cursor, so each tick makes a new card and an arrow key does not."""
+    lines = content.split("\n")
+    header = next((i for i in range(len(lines) - 1, 0, -1)
+                   if _ASK_HEADER.match(lines[i]) and _RULE.match(lines[i - 1])), None)
+    if header is None:
+        return None
+    footer = next((i for i in range(header + 1, len(lines)) if "esc to cancel" in lines[i].lower()), None)
+    if footer is None:
+        return None
+    asked: list[str] = []
+    found = []  # (text, mark or None)
+    send = ""
+    cursor = 0
+    for line in lines[header + 1: footer]:
+        m = _ASK_ROW.match(line)
+        if m and int(m["n"]) == len(found) + 1:  # a description's own "2." is not the next row
+            if m["cursor"]:
+                cursor = len(found)
+            found.append((m["text"], m["mark"]))
+            continue
+        m = _ASK_SEND_ROW.match(line) if found else None
+        if m:
+            send = m["text"]
+            if m["cursor"]:
+                cursor = len(found)
+        elif not found and line.strip():
+            asked.append(line.strip())
+    multi = bool(send) and any(mark is not None for _, mark in found)
+    options, rows = [], []
+    for row, (text, mark) in enumerate(found):
+        if _AQ_META_ROW.match(text):
+            continue  # needs a keyboard
+        options.append(f"{ASK_TICK} {text}" if multi and mark not in (None, " ") else text)
+        rows.append(row)
+    if not options:
+        return None
+    if multi:
+        options.append(send)
+        rows.append(len(found))
+        asked.append(f"(choose any, then {send})")
+    if options[0] == "Submit answers":  # the last tab: what was chosen, to send or to drop
+        question = "Send these answers? " + ", ".join(re.sub(r":\s+", ": ", ln) for ln in asked)
+    else:
+        question = " ".join(asked) or "Claude is asking a question"
+    return {"question": question, "options": options, "multi": multi, "cursor": cursor, "rows": rows,
+            "hash": _md5("\n".join([question, *options]))}
+
+
+def ask_dialog_keys(dialog: dict, index: int) -> list[str]:
+    """The keys that choose option `index`: arrows from the cursor to its row, then Space to
+    tick it when several answers are allowed, or Enter."""
+    row = dialog["rows"][index]
+    step = "Down" if row > dialog["cursor"] else "Up"
+    ticks = dialog["multi"] and index < len(dialog["options"]) - 1
+    return [step] * abs(row - dialog["cursor"]) + ["Space" if ticks else "Enter"]
+
+
 def detect_ask_user_question(content: str) -> dict | None:
     """Claude Code's single-select AskUserQuestion picker (arrow keys + Enter).
     Multi-select variants ([ ] checkboxes) are deliberately not detected here.
-    Returns {question, options, hash} or None."""
+    Returns {question, options, hash} or None; the dialog of newer versions also has what
+    ask_dialog_keys needs, and may allow several answers."""
+    dialog = detect_ask_dialog(content)
+    if dialog is not None:
+        return dialog
     lines = content.split("\n")
     footer_idx = _footer_index(lines)
     if footer_idx is None:
@@ -838,13 +914,13 @@ def detect_claude_trust_dialog(pane: str) -> dict | None:
     or one you trust?"): arrow keys move, Enter confirms, "No, exit" is preselected. A
     headless start on a fresh folder sits here until someone answers. Returns
     {question, options, folder, hash} or None."""
-    if TRUST_YES not in pane or "Enter to confirm" not in pane:
+    if TRUST_YES not in pane or "enter to confirm" not in pane.lower():  # small letters since 2.1.346
         return None
     lines = [ln.strip() for ln in pane.split("\n")]
     folder = ""
     for i, ln in enumerate(lines):
-        if ln.startswith("Accessing workspace:") and i + 1 < len(lines):
-            folder = lines[i + 1]
+        if ln.startswith(("Accessing workspace:", "Trust this folder?")):
+            folder = next((below for below in lines[i + 1:] if below), "")  # may follow an empty line
             break
     where = f" {folder}" if folder else ""
     question = f"Claude Code asks whether to trust this folder before it reads, edits and runs files there:{where}"
@@ -1019,7 +1095,7 @@ def detect_claude_mcp_dialog(pane: str) -> dict | None:
     (len(rows)). A checklist also has `count`, every server, in view or not."""
     lines = [ln.strip() for ln in pane.split("\n")]
     one = next((m for m in map(_MCP_ONE.match, lines) if m), None)
-    if one and "Enter to confirm" in pane:
+    if one and "enter to confirm" in pane.lower():
         matches = [m for m in map(_MCP_MENU_ROW.match, lines) if m]
         if not matches:
             return None
@@ -1030,7 +1106,7 @@ def detect_claude_mcp_dialog(pane: str) -> dict | None:
                 "options": rows, "mode": "menu", "cursor": cursor, "rows": rows,
                 "hash": hashlib.sha1(f"mcp:{name}".encode()).hexdigest()}
     many = next((m for m in map(_MCP_MANY.match, lines) if m), None)
-    if not many or "Enable selected" not in pane or "Space to select" not in pane:
+    if not many or "Enable selected" not in pane or "space to select" not in pane.lower():
         return None
     matches = [m for m in map(_MCP_CHECK_ROW.match, lines) if m]
     if not matches:
@@ -1114,7 +1190,8 @@ def detect_idle_prompt(pane: str, agent: str = "claude") -> bool:
         return False
     tail = [ln.strip() for ln in pane.split("\n") if ln.strip()][-6:]
     # A dialog's footer: its ❯ is a cursor on an option, whichever dialog this turns out to be.
-    if any(ln.startswith(("Enter to confirm", "Space to select")) for ln in tail):
+    if any(ln.lower().startswith(("enter to confirm", "space to select")) or ln.lower().endswith("· esc to cancel")
+           for ln in tail):
         return False
     return any(ln.startswith("❯") for ln in tail)
 

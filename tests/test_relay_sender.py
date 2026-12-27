@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+from aaw_core.transport import relay
 from aaw_core.transport.relay import RelayTransport
 
 
@@ -39,6 +40,8 @@ def test_a_refused_frame_is_resent_on_the_next_socket(tmp_path):
     sender ends the session instead of sitting behind a receiver that never notices."""
     t = RelayTransport(relay_url="wss://example/v1/ws", token="t", computer_id="c", project_id="p",
                        sessions_dir=tmp_path / "sessions")
+
+    relay._load_socket_stack()  # as the relay's thread does first; without it this file failed when run alone
 
     async def run():
         t._loop = asyncio.get_running_loop()

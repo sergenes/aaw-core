@@ -160,7 +160,10 @@ SMALL_COLS, SMALL_ROWS = 100, 24      # below either, a dialog may be folded
 READ_COLS, READ_ROWS = 120, 40        # the room a dialog is read in
 REDRAW_S = 0.6                        # an agent redraws within this after a resize
 GROW_EVERY_S = 3.0                    # at most one resize per session in this long
-_DIALOG_FOOTER = re.compile(r"Esc to (cancel|exit|go back|close)|[↑↓] \d+ more")
+# Claude Code writes its footers in small letters since 2.1.346. Only at the end of a row of
+# hints: Gemini CLI's running turn says "(esc to cancel, 12s)", which is no dialog.
+_DIALOG_FOOTER = re.compile(r"Esc to (cancel|exit|go back|close)|· esc to (cancel|exit|go back|close)\s*$|[↑↓] \d+ more",
+                            re.MULTILINE)
 # session -> (the small screens this reading stands for, the reading, when it was taken)
 _readings: dict[str, tuple[set[str], str, float]] = {}
 

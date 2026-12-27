@@ -1024,3 +1024,12 @@ def test_a_prompt_that_starts_no_turn_gets_its_idle_back():
     assert daemon.turn_never_started(prompted=110, idle_written_at=100, now=113.5)
     assert not daemon.turn_never_started(prompted=110, idle_written_at=113.5, now=120)  # taken back once
     assert not daemon.turn_never_started(prompted=0, idle_written_at=100, now=200)  # no prompt hook ran
+
+
+def test_claudes_question_gets_no_permission_card(monkeypatch, tmp_path):
+    """The dialog itself becomes the card; "Allow AskUserQuestion?" came before it."""
+    monkeypatch.setattr(on_pre_tool, "open_transport", lambda *a: pytest.fail("no card for a question"))
+    settings = Settings(state_dir=tmp_path, relay_url=None, computer_name="box", keep_awake=False)
+    for unreviewed in (False, True):
+        assert on_pre_tool.decide(settings, "p", "claude", {"tool_name": "AskUserQuestion", "tool_input": {}},
+                                  unreviewed=unreviewed) == ("", 0)

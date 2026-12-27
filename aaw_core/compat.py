@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import platform
 import subprocess
+import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -207,3 +208,107 @@ def popen_detached(cmd: list[str], **kwargs) -> subprocess.Popen:
         return subprocess.Popen(cmd, creationflags=_WIN_DETACH | _WIN_BREAKAWAY, **kwargs)
     except OSError:  # pragma: no cover - a job that forbids breakaway
         return subprocess.Popen(cmd, creationflags=_WIN_DETACH, **kwargs)
+
+
+def win_job(handle: int = 0, own: bool = False) -> int:  # pragma: no cover - Windows only
+    """A job around one process (its handle, or this process with ``own``) and all it starts
+    from now on. They end when the returned handle is closed, which Windows does itself when
+    this process ends, however it ends. What asks to break away (popen_detached) may."""
+    import ctypes
+    from ctypes import wintypes
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_uint64) for n in ("ReadOperationCount", "WriteOperationCount",
+                                                    "OtherOperationCount", "ReadTransferCount",
+                                                    "WriteTransferCount", "OtherTransferCount")]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", BasicLimits), ("IoInfo", IoCounters),
+                    ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    kill_on_close, breakaway_ok, extended_info = 0x2000, 0x0800, 9
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # Declared types throughout: GetCurrentProcess returns the pseudo-handle -1, which as an
+    # undeclared argument overflows a C int and raises.
+    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    limits = ExtendedLimits()
+    limits.BasicLimitInformation.LimitFlags = kill_on_close | breakaway_ok
+    kernel32.SetInformationJobObject(job, extended_info, ctypes.byref(limits), ctypes.sizeof(limits))
+    process = kernel32.GetCurrentProcess() if own else handle
+    if not kernel32.AssignProcessToJobObject(job, process):
+        error = ctypes.WinError(ctypes.get_last_error())
+        kernel32.CloseHandle(job)
+        raise error
+    return job
+
+
+def win_close(handle: int) -> None:  # pragma: no cover - Windows only
+    """Close a handle win_job returned: what is still in the job ends."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle(handle)
+
+
+def popen_owned(cmd: list[str], **kwargs) -> tuple[subprocess.Popen, int | None]:
+    """Start a program that must not outlive this process: (the process, its job or None).
+
+    Unix: a plain Popen, no job. Windows: npm's `claude` is a .cmd file, so the process
+    started is cmd.exe and the agent is its child; ending cmd.exe left the agent at work
+    (2026-12-27). The job holds both. The program starts suspended, so that it cannot start
+    a child before it is in the job."""
+    if not WINDOWS:
+        return subprocess.Popen(cmd, **kwargs), None
+    import psutil  # pragma: no cover - Windows only
+
+    proc = subprocess.Popen(cmd, creationflags=0x00000004, **kwargs)  # CREATE_SUSPENDED
+    job = None
+    try:
+        job = win_job(int(proc._handle))
+    except OSError:
+        pass  # it runs without one, as before
+    try:
+        psutil.Process(proc.pid).resume()
+    except Exception:  # noqa: BLE001 - it would wait suspended for ever: start it the plain way
+        proc.kill()
+        proc.wait()
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe:
+                pipe.close()
+        if job:
+            win_close(job)
+        return subprocess.Popen(cmd, **kwargs), None
+    return proc, job
+
+
+def print_anything() -> None:
+    """Windows writes piped output in an old code page, and one character it lacks (a tick
+    box, an emoji in an answer) ended the command with a traceback (`aaw feed` in a pipe,
+    2026-12-27). Such a character is written as "?" instead."""
+    if not WINDOWS:
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")

@@ -25,6 +25,8 @@ import time
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+from aaw_core import compat
+
 TASK_DESCRIPTION = "Agents At Work: runs the engine's supervisor (session watchdogs, phone relay) at logon."
 RESTART_DELAY_S = 5
 _CREATE_NO_WINDOW = 0x08000000
@@ -189,51 +191,6 @@ def status() -> str:
 # -- the keeper, run by the task
 
 
-def _job_holding_this_process():  # pragma: no cover - Windows only
-    """A job that ends its processes when the keeper ends, and lets them break away."""
-    import ctypes
-    from ctypes import wintypes
-
-    class BasicLimits(ctypes.Structure):
-        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
-                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
-                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
-                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
-                    ("SchedulingClass", wintypes.DWORD)]
-
-    class IoCounters(ctypes.Structure):
-        _fields_ = [(n, ctypes.c_uint64) for n in ("ReadOperationCount", "WriteOperationCount",
-                                                    "OtherOperationCount", "ReadTransferCount",
-                                                    "WriteTransferCount", "OtherTransferCount")]
-
-    class ExtendedLimits(ctypes.Structure):
-        _fields_ = [("BasicLimitInformation", BasicLimits), ("IoInfo", IoCounters),
-                    ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
-                    ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
-
-    kill_on_close, breakaway_ok, extended_info = 0x2000, 0x0800, 9
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    # Declared types throughout: GetCurrentProcess returns the pseudo-handle -1, which as an
-    # undeclared argument overflows a C int and raises.
-    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
-    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-    kernel32.GetCurrentProcess.argtypes = []
-    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-    kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
-    kernel32.SetInformationJobObject.restype = wintypes.BOOL
-    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-    job = kernel32.CreateJobObjectW(None, None)
-    if not job:
-        raise ctypes.WinError(ctypes.get_last_error())
-    limits = ExtendedLimits()
-    limits.BasicLimitInformation.LimitFlags = kill_on_close | breakaway_ok
-    kernel32.SetInformationJobObject(job, extended_info, ctypes.byref(limits), ctypes.sizeof(limits))
-    if not kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess()):
-        raise ctypes.WinError(ctypes.get_last_error())
-    return job  # never closed: the job ends with the keeper, and the supervisor with it
-
-
 def keep(env_file: str) -> int:  # pragma: no cover - Windows only, exercised in the VM
     """Run the supervisor on a hidden console, again after every exit, until stopped."""
     try:
@@ -246,7 +203,8 @@ def keep(env_file: str) -> int:  # pragma: no cover - Windows only, exercised in
     logs = load_settings().logs_dir
     logs.mkdir(parents=True, exist_ok=True)
     try:
-        _job_holding_this_process()  # a bare int handle, never closed: the job lasts as long as the keeper
+        # A bare int handle, never closed: the job ends with the keeper, and the supervisor with it.
+        compat.win_job(own=True)
     except Exception as exc:  # noqa: BLE001 - pythonw has no console: say it in the log, go on
         with (logs / "supervisor.service.log").open("ab") as log:
             log.write(f"[keeper] no job object ({exc!r}); a stopped task leaves the supervisor running\n".encode())

@@ -46,12 +46,12 @@ import uuid
 from collections import deque
 from pathlib import Path
 
-from aaw_core import __version__, answer_backstop
+from aaw_core import __version__, answer_backstop, compat
 from aaw_core.config import Settings
 from aaw_core.hooks import on_stop_claude
 from aaw_core.hooks.common import from_phone, set_mobile_mode
 from aaw_core.hooks.on_pre_tool import OPTIONS as PERMISSION_OPTIONS
-from aaw_core.hooks.on_pre_tool import asks_for_itself, build_question
+from aaw_core.hooks.on_pre_tool import asks_for_itself, build_question, is_powershell
 from aaw_core.hooks.on_subagent import update_subagents
 from aaw_core.host import appsessions, tmux, usage
 from aaw_core.transport.base import typed_for
@@ -61,6 +61,10 @@ LOOP_SLEEP_S = 0.2
 COMMAND_POLL_S = 2.0
 HEARTBEAT_S = 30.0
 STOP_GRACE_S = 5.0
+# An agent in the middle of a turn does not finish it for a closed input. Whoever replaces this
+# daemon kills it 5 s after asking (sessions.start_daemon), so close, terminate and kill fit in
+# less: an agent that outlived its daemon worked on beside its successor, on one conversation.
+CUT_OFF_GRACE_S = 1.0
 # A prompt handed to the agent that the agent never announced as a turn (it folded it into
 # the turn it was in): how long it still counts as work to come.
 UNANNOUNCED_PROMPT_S = 60.0
@@ -101,9 +105,9 @@ class AgentProcess:
         self.messages: queue.Queue = queue.Queue()
         self.stderr_tail: deque[str] = deque(maxlen=20)
         self._write_lock = threading.Lock()
-        self.proc = subprocess.Popen(cmd, cwd=str(project_dir), env=env, stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                     encoding="utf-8", errors="replace", bufsize=1)
+        self.proc, self._job = compat.popen_owned(
+            cmd, cwd=str(project_dir), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1)
         threading.Thread(target=self._read_stdout, daemon=True).start()
         threading.Thread(target=self._read_stderr, daemon=True).start()
         self.send({"type": "control_request", "request_id": f"aaw-{uuid.uuid4().hex[:8]}",
@@ -174,7 +178,16 @@ class AgentProcess:
         return self.proc.poll() is None
 
     def end(self, grace: float = STOP_GRACE_S) -> None:
-        """Close its input (it finishes and exits), then terminate, then kill."""
+        """Close its input (it finishes and exits), then terminate, then kill. On Windows its
+        job goes last: terminate reaches only the cmd.exe in front of the agent there."""
+        try:
+            self._end(grace)
+        finally:
+            job, self._job = self._job, None
+            if job:
+                compat.win_close(job)
+
+    def _end(self, grace: float) -> None:
         try:
             self.proc.stdin.close()
         except OSError:
@@ -206,7 +219,8 @@ def own_command(request: dict) -> bool:
     """A plain `aaw tell`, `aaw peers` or `aaw know`: its own card follows, so a card in
     front of it would ask twice."""
     data = request.get("input") if isinstance(request.get("input"), dict) else {}
-    return request.get("tool_name") == "Bash" and asks_for_itself(str(data.get("command") or ""))
+    tool, command = str(request.get("tool_name") or ""), str(data.get("command") or "")
+    return (tool == "Bash" or is_powershell(tool)) and asks_for_itself(command, is_powershell(tool))
 
 
 class PendingRequest:
@@ -379,10 +393,11 @@ def run_app_session(settings: Settings, project_dir: Path, agent: str, project_i
         # Told to go (an engine restart, the host turned off): the agent ends with this
         # daemon and the record stays, so the next daemon continues the conversation.
         log("daemon ending; the agent ends with it and resumes with the next daemon")
-        if session.busy:
+        busy = session.busy
+        if busy:
             log("the agent was working: its turn is cut off", err=True)
             session.say_cut_off()
-        session.agent_proc.end()
+        session.agent_proc.end(CUT_OFF_GRACE_S if busy else STOP_GRACE_S)
     try:
         transport.update_computer(status="offline")
     except Exception as e:  # noqa: BLE001
