@@ -574,7 +574,9 @@ def test_a_scheduled_prompt_of_a_stopped_session_expires_after_its_time(sup, mon
     as waiting forever. Once a restart could no longer deliver it, it is marked expired."""
     from aaw_core.host import supervisor as sv
     now = 1_000_000.0
-    due = lambda s: int((now - s) * 1000)  # due s seconds ago
+    def due(s):  # due s seconds ago
+        return int((now - s) * 1000)
+
     sup.cache = {"stopped": {"status": "stopped"}, "live": {"status": "idle"}, "idle": {"status": "idle"}}
     sup.transport.commands = {
         "stopped": [{"id": "late", "type": "command", "deliver_at": due(sv.SCHEDULED_EXPIRE_AFTER_S + 1)},

@@ -61,6 +61,10 @@ def render_systemd_unit(exe: str, env: dict[str, str]) -> str:
         f"ExecStart={exe} supervisor",
         "Restart=always",
         "RestartSec=5",
+        # A restart of the supervisor (an engine update) ends the supervisor alone. By
+        # default systemd ends everything it started: the daemons, and with them every app
+        # session's agent and what that agent runs. The daemons are told of the update.
+        "KillMode=process",
         "Environment=PYTHONUNBUFFERED=1",
     ]
     lines += [f"Environment={k}={v}" for k, v in sorted(env.items())]

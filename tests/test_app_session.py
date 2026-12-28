@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from test_relay import _phone_connect, _poll_until, _recv_until, live_relay  # noqa: F401 (fixture)
 
-from aaw_core import appdaemon
+from aaw_core import appdaemon, compat
 from aaw_core.config import load_settings
 from aaw_core.encryption import decrypt, load_or_create_key
 from aaw_core.host import appsessions, sessions, tmux
@@ -62,6 +62,10 @@ for line in sys.stdin:
     text = msg["message"]["content"][0]["text"]
     note({{"prompt": text}})
     out({{"type": "system", "subtype": "init", "session_id": conversation}})  # as Claude Code does, per turn
+    if "serve" in text:  # something left running in the background
+        import subprocess
+        note({{"child": subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL).pid}})
     if text.startswith("write"):
         ask("Write", {{"file_path": "/tmp/notes.txt", "content": "x"}})
     elif text.startswith("ask"):
@@ -222,7 +226,7 @@ def host(tmp_path, monkeypatch, live_relay):  # noqa: F811 - the imported fixtur
         sessions.stop_daemon(settings, SESSION_ID, grace=3)
         # A fake agent held in a long turn outlives a daemon that was killed: it waits for a
         # gate no test opens any more. 23 of them had piled up on a Mac by 2026-12-25.
-        for pid in [n["pid"] for n in notes() if "pid" in n]:
+        for pid in [n.get("pid") or n["child"] for n in notes() if "pid" in n or "child" in n]:
             if sessions._alive(pid):
                 sessions._terminate(pid, 3)
 
@@ -441,20 +445,48 @@ def _update_and_restart(settings, project, notes, first, sender):
     assert record().get("restart") is True
     assert sessions.daemon_pid(settings, SESSION_ID) == first and starts() == 1
 
-    # The turn ends: the daemon goes, and its successor continues the conversation.
     gate.write_text("", encoding="utf-8")
-    assert _poll_until(lambda: starts() == 2, timeout=30)
-    resumed = [n for n in notes() if "argv" in n][1]
-    assert "--resume" in resumed["argv"]
-    second = _poll_until(lambda: (pid := sessions.daemon_pid(settings, SESSION_ID)) and pid != first and pid, timeout=15)
-    assert _poll_until(lambda: record().get("restart") is False and idle(), timeout=15)
-    assert appdaemon.CUT_OFF not in feed.read_text(encoding="utf-8")
+    if compat.WINDOWS:
+        # The turn ends: the daemon goes, and its successor continues the conversation.
+        assert _poll_until(lambda: starts() == 2, timeout=30)
+        assert "--resume" in [n for n in notes() if "argv" in n][1]["argv"]
+        assert _poll_until(lambda: (pid := sessions.daemon_pid(settings, SESSION_ID)) and pid != first, timeout=15)
+        assert _poll_until(lambda: record().get("restart") is False and idle(), timeout=15)
+        # An idle session's daemon is told too, and goes at once.
+        sessions.refresh_daemon(settings, project, SESSION_ID, "claude")
+        assert _poll_until(lambda: starts() == 3, timeout=30)
+        agents = 3
+    else:
+        # The turn ends: the daemon becomes the next one in place. The agent is not started
+        # again, so what it left running in the background goes on (2026-12-15).
+        daemon_log = settings.daemon_log_file(SESSION_ID)
 
-    # An idle session's daemon is replaced at once.
-    assert any("daemon started" in ln for ln in sessions.refresh_daemon(settings, project, SESSION_ID, "claude"))
-    assert _poll_until(lambda: starts() == 3, timeout=30)
+        def taken_over() -> int:
+            return daemon_log.read_text(encoding="utf-8").count("took over the agent")
+
+        def a_turn(text: str) -> None:
+            sender.write_command(text, source="cli")
+            assert _poll_until(lambda: {"prompt": text} in notes(), timeout=30)  # the daemon writes to it
+            assert _poll_until(lambda: record().get("working"), timeout=15)  # and reads it: the turn began
+            gate.write_text("", encoding="utf-8")
+            assert _poll_until(idle, timeout=15)  # and ended
+
+        assert _poll_until(lambda: taken_over() == 1, timeout=30)
+        assert _poll_until(lambda: record().get("restart") is False and idle(), timeout=15)
+        agent_pid = [n["pid"] for n in notes() if "pid" in n][0]
+        assert sessions.daemon_pid(settings, SESSION_ID) == first and starts() == 1 and sessions._alive(agent_pid)
+        a_turn("slow, and serve something")
+        server = [n["child"] for n in notes() if "child" in n][0]
+        # An idle session's daemon does the same at once.
+        lines = sessions.refresh_daemon(settings, project, SESSION_ID, "claude")
+        assert "the agent stays" in lines[0], lines
+        assert _poll_until(lambda: taken_over() == 2, timeout=30)
+        assert _poll_until(lambda: record().get("restart") is False, timeout=15)
+        a_turn("slow, after the second update")
+        assert sessions.daemon_pid(settings, SESSION_ID) == first and starts() == 1 and sessions._alive(agent_pid)
+        assert sessions._alive(server), "what the agent left running ended with the update"
+        agents = 1
     assert appdaemon.CUT_OFF not in feed.read_text(encoding="utf-8")
-    assert second != sessions.daemon_pid(settings, SESSION_ID)
 
     # A restart that does not wait (a wedged daemon, `aaw start`): the feed says the turn was cut off.
     _poll_until(lambda: (appsessions.read(settings, SESSION_ID) or {}).get("conversation"), timeout=30)
@@ -462,9 +494,9 @@ def _update_and_restart(settings, project, notes, first, sender):
     assert _poll_until(lambda: record().get("working"), timeout=30)
     sessions.start_daemon(settings, project, SESSION_ID, "claude")
     assert _poll_until(lambda: appdaemon.CUT_OFF in feed.read_text(encoding="utf-8"), timeout=30)
-    assert _poll_until(lambda: starts() == 4 and idle(), timeout=30)
+    assert _poll_until(lambda: starts() == agents + 1 and idle(), timeout=30)
     # Its agent went with it: two agents must not work on one conversation (2026-12-25).
-    cut_off = [n["pid"] for n in notes() if "pid" in n][2]
+    cut_off = [n["pid"] for n in notes() if "pid" in n][agents - 1]
     assert _poll_until(lambda: not sessions._alive(cut_off), timeout=5), "the cut-off agent is still running"
 
     # A daemon that died in a turn without a word: the next one says it.
@@ -663,3 +695,34 @@ def test_usage_goes_to_the_agent(monkeypatch):
     monkeypatch.setattr(appdaemon.AppSession, "deliver", lambda self, text, cmd: delivered.append(text))
     s.handle_command({"payload": {"command": "text", "args": "/usage"}})
     assert delivered == ["/usage"] and s.transport.notes == []
+
+
+def test_on_windows_an_engine_update_waits_for_the_agents_background_work(settings, monkeypatch):
+    """Windows has no exec, and the agent's job ends all it started with the daemon: the
+    update waits for a build or a dev server, for a day at most."""
+    s = appdaemon.AppSession(settings, _Quiet(), Path("/p"), "claude", "site")
+    s.agent_proc = _Quiet()
+    now = appdaemon.time.time()
+    s.on_message({"type": "system", "subtype": "background_tasks_changed",
+                  "tasks": [{"task_id": "b1", "task_type": "local_bash", "description": "npm run dev"}]})
+    assert len(s.background) == 1
+    monkeypatch.setattr(compat, "WINDOWS", False)
+    assert s.may_hand_over({"restart_at": now})  # macOS and Linux: nothing of the agent's ends
+    monkeypatch.setattr(compat, "WINDOWS", True)
+    assert not s.may_hand_over({"restart_at": now})
+    assert s.may_hand_over({"restart_at": now - appdaemon.BACKGROUND_WAIT_S - 1})
+    s.on_message({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
+    assert s.may_hand_over({"restart_at": now})
+    # Never in a turn, or while a card of the model list is open.
+    s.in_turn = True
+    assert not s.may_hand_over({})
+    s.in_turn, s.model_card = False, "q1"
+    assert not s.may_hand_over({})
+
+
+def test_a_handed_agent_that_is_gone_is_started_again(settings, monkeypatch):
+    s = appdaemon.AppSession(settings, _Quiet(), Path("/p"), "claude", "site")
+    monkeypatch.setenv(appdaemon.ADOPT_ENV, json.dumps({"pid": 1, "stdin": 987, "stdout": 988, "stderr": 989}))
+    state = appdaemon.handed_agent()
+    assert state["pid"] == 1 and appdaemon.ADOPT_ENV not in os.environ  # read once
+    assert not s.adopt_agent(state) and not s.adopt_agent(None)

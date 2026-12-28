@@ -255,12 +255,18 @@ def refresh_daemon(settings: Settings, project_dir: Path, project: str, agent: s
     which follows an update): nobody asked for this one, so it must not cost the user work.
 
     A terminal session's agent lives in tmux and does not notice. An app session's agent
-    is its daemon's child and ends with it, so while that agent works the daemon is left
-    alone and told to go when the turn is over (it starts its successor itself)."""
+    is its daemon's child and ends with it, and so does what the agent left running (a
+    build, a dev server). Its daemon is left alone and told of the update: when no turn
+    runs it becomes the new engine's daemon itself, with the agent as it is (macOS and
+    Linux), or ends and starts its successor once the agent has nothing in the background
+    (Windows). See `aaw_core.appdaemon`."""
     record = appsessions.read(settings, project) if appsessions.exists(settings, project) else None
-    if record and record.get("working") and daemon_pid(settings, project):
-        appsessions.write(settings, project, restart=True)
-        return [f"{project}: its agent is working; the daemon is replaced when the turn ends"]
+    if record and daemon_pid(settings, project):
+        if not record.get("restart"):  # a wish already waiting keeps its time
+            appsessions.write(settings, project, restart=True, restart_at=int(time.time()))
+        if record.get("working"):
+            return [f"{project}: its agent is working; the daemon is replaced when the turn ends"]
+        return [f"{project}: its daemon takes up the updated engine itself; the agent stays as it is"]
     return start_daemon(settings, project_dir, project, agent)
 
 
