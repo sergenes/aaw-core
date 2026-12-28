@@ -17,6 +17,8 @@ def test_systemd_unit_carries_the_executable_and_env():
     assert "ExecStart=/opt/venv/bin/aaw supervisor" in text
     assert "Environment=AAW_RELAY_URL=wss://r\nEnvironment=AAW_STATE_DIR=/srv/aaw" in text
     assert "WantedBy=default.target" in text and "Restart=always" in text
+    # A restart of the supervisor must not end the daemons, the agents and their builds.
+    assert "KillMode=process" in text
 
 
 def test_launchd_plist_is_valid_and_keeps_alive(tmp_path):

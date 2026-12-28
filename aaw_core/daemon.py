@@ -23,6 +23,7 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 from aaw_core import __version__, answer_backstop, compat
@@ -63,6 +64,29 @@ COMMAND_POLL_S = 2.0
 HEARTBEAT_S = 30.0
 SUBAGENT_RECONCILE_S = 60.0  # a background agent that died without a SubagentStop clears within this
 LOOP_SLEEP_S = 0.5  # short, so a prompt reaches the phone before the user answers it on the desktop
+
+
+class TimedLog:
+    """The daemon's output with the time before each line, as supervisor.log has it: a
+    36 second delay of a /compact could not be traced, because no line said when it was
+    written. A wrapper around the stream, so the lines of host/tmux.py get the time too."""
+
+    def __init__(self, stream) -> None:
+        self.stream = stream
+        self.at_line_start = True
+
+    def write(self, text: str) -> int:
+        out = []
+        for part in text.splitlines(keepends=True):
+            if self.at_line_start:
+                out.append(f"[{datetime.now().astimezone():%Y-%m-%d %H:%M:%S}] ")
+            out.append(part)
+            self.at_line_start = part.endswith("\n")
+        self.stream.write("".join(out))
+        return len(text)
+
+    def __getattr__(self, name: str):
+        return getattr(self.stream, name)
 
 
 def log(msg: str, *, err: bool = False) -> None:
@@ -304,6 +328,49 @@ def deliver_late(transport: RelayTransport, session: str) -> bool:
 
 AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini CLI", "grok": "Grok",
                 "cursor": "Cursor", "scoot": "scoot", "copilot": "GitHub Copilot", "antigravity": "Antigravity"}
+
+
+GROK_MODELS_EVERY_S = 600.0
+_grok_models: tuple[float, list[str]] = (float("-inf"), [])
+
+
+def grok_models() -> list[str]:
+    """Every model Grok Build offers, from `grok models`; [] when it cannot say. Asked
+    again after ten minutes: the list changes with the account, not with the session."""
+    global _grok_models
+    at, ids = _grok_models
+    if ids and time.monotonic() - at < GROK_MODELS_EVERY_S:
+        return ids
+    try:
+        r = subprocess.run(["grok", "models"], capture_output=True, text=True, timeout=10, check=False)
+        ids = detect.parse_grok_models(r.stdout) if r.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError):
+        ids = []
+    _grok_models = (time.monotonic(), ids)
+    return ids
+
+
+def whole_menu(menu: dict | None) -> dict | None:
+    """A list that shows part of its rows, with all of them when the agent can name them.
+    The rows on screen stay the card when the counts differ: the ids would then not be
+    the list the user opened."""
+    if not menu or not menu.get("total"):
+        return menu
+    ids = grok_models()
+    return detect.grok_model_menu(menu, ids) if len(ids) == menu["total"] else menu
+
+
+def press_key(session: str, agent: str, key: str) -> None:
+    """One step of a card's answer: a key by its name, text to type ("text:..."), or
+    Enter only if the text opened no further list."""
+    if key.startswith("text:"):
+        tmux.send_literal(session, key[5:])
+    elif key == detect.GROK_ENTER_IF_NO_MENU:
+        time.sleep(0.6)
+        if not detect.detect_agent_menu(tmux.dialog_pane(session), agent):
+            tmux.send_keys(session, "Enter")
+    else:
+        tmux.send_keys(session, key)
 
 
 def agent_label(agent: str) -> str:
@@ -985,7 +1052,10 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
         # questions carry one (the hook really does stop waiting at ANSWER_TIMEOUT_S).
         event_id = transport.write_event("question", {"question": question, "options": options, "kind": kind,
                                                       "context": context, "agent": agent, **extra})
-        transport.set_project_status("waiting", pending_question_id=event_id)
+        # The row of the session says what is asked: it kept the line of the turn before
+        # ("waiting for your next prompt") under a header that read "Needs you".
+        transport.set_project_status("waiting", last_event_summary=question.split("\n")[0][:80],
+                                     pending_question_id=event_id)
         return event_id
 
     def perm_card(perm: dict) -> str:
@@ -1159,7 +1229,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                     flush_pending_message(transport, session, agent)
 
                 # ── Claude Code permission prompt ──────────────────────────
-                perm = detect.detect_permission_prompt(pane) or detect.detect_agent_menu(pane, agent)
+                perm = detect.detect_permission_prompt(pane) or whole_menu(detect.detect_agent_menu(pane, agent))
                 typed_ago = time.monotonic() - _command_typed.get(session, float("-inf"))
                 if (not perm and (perm_unread or UNREAD_SCREEN_AFTER_S <= typed_ago <= UNREAD_SCREEN_WINDOW_S)
                         and not (trust_hash or mcp_hash or aq_hash or ms_hash or cn_hash)):
@@ -1466,7 +1536,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                         else:
                             key = answer_keys(index, perm_cursor, arrows=perm_arrows)
                         for k in key:  # one call per key: a TUI can drop keys bundled in one call
-                            tmux.send_keys(session, k)
+                            press_key(session, agent, k)
                             if len(key) > 1:
                                 time.sleep(0.12)
                         transport.set_project_status("running", pending_question_id="")
@@ -1574,7 +1644,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
                     # Any phone interaction re-checks a stuck permission prompt, bypassing the
                     # hash dedup, so the user can answer even after the first card expired.
                     stuck_pane = tmux.dialog_pane(session)
-                    stuck = detect.detect_permission_prompt(stuck_pane) or detect.detect_agent_menu(stuck_pane, agent)
+                    stuck = detect.detect_permission_prompt(stuck_pane) or whole_menu(detect.detect_agent_menu(stuck_pane, agent))
                     if stuck:
                         if perm_question_id and stuck["hash"] == perm_hash:
                             if may_auto_approve(stuck):
@@ -1620,6 +1690,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
 
 def main(argv: list[str] | None = None) -> int:
     compat.print_anything()  # the log
+    sys.stdout, sys.stderr = TimedLog(sys.stdout), TimedLog(sys.stderr)
     p = argparse.ArgumentParser(prog="aaw-daemon", description="Agents At Work Core session daemon")
     p.add_argument("--project-dir", metavar="PATH", required=True, help="the project folder the agent runs in")
     p.add_argument("--project-id", metavar="ID", default=None,

@@ -304,7 +304,43 @@ def _grok_build_menu(lines: list[str]) -> dict | None:
             cursor = len(options)
             s = s[1:].strip()
         options.append(s)
-    return _menu_result(f"{title}: choose one", options, cursor, "grok")
+    found = _menu_result(f"{title}: choose one", options, cursor, "grok")
+    # The rule above the rows ends in how many rows the list has ("─60─"). The model list
+    # shows eight of them: the daemon then asks Grok for all of its models (grok_model_menu).
+    count = re.search(r"(\d+)─?\s*$", lines[rules[-2]])
+    if found and count and title == "/model" and int(count.group(1)) > len(options):
+        found["total"] = int(count.group(1))
+    return found
+
+
+def parse_grok_models(text: str) -> list[str]:
+    """The ids `grok models` prints, in its order, which is the picker's:
+
+        Available models:
+          * default (default)
+          - grok-4.7
+    """
+    ids = []
+    for ln in text.split("\n"):
+        m = re.match(r"^\s+[*-]\s+(\S+)", ln)
+        if m:
+            ids.append(m.group(1))
+    return ids
+
+
+GROK_ENTER_IF_NO_MENU = "enter-if-no-menu"
+
+
+def grok_model_menu(menu: dict, ids: list[str]) -> dict:
+    """Grok Build's model list with every model, not only the rows on screen (about 60,
+    eight in view). The card names them by id, as `grok models` does, and the answer is
+    typed: "/model <id> " opens the model's next list (its window, its effort) as a pick
+    does, and a model with no such list only needs Enter (seen with 2.0.25 on 2026-12-27).
+    Ctrl+U first: the input holds the "/model " that opened the list."""
+    return {"question": f"/model: choose one of {len(ids)}", "options": list(ids),
+            "hash": _md5("grok-models\n" + "\n".join(ids)), "structure": f"grok-models;opts={len(ids)}",
+            "cursor": None, "menu": True,
+            "option_keys": [["C-u", f"text:/model {i} ", GROK_ENTER_IF_NO_MENU] for i in ids]}
 
 
 def _scoot_model_list(lines: list[str]) -> dict | None:

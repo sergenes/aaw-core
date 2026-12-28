@@ -1033,3 +1033,43 @@ def test_claudes_question_gets_no_permission_card(monkeypatch, tmp_path):
     for unreviewed in (False, True):
         assert on_pre_tool.decide(settings, "p", "claude", {"tool_name": "AskUserQuestion", "tool_input": {}},
                                   unreviewed=unreviewed) == ("", 0)
+
+
+def test_claudes_reading_tools_get_no_card_in_mobile_mode(monkeypatch, tmp_path):
+    """Its hook fires for every tool: "Allow Read?" reached the phone with auto-approve off."""
+    class Transport:
+        auto_approve = False
+
+        def get_project(self):
+            return {"auto_approve": self.auto_approve}
+
+        def send_question(self, **kw):
+            pytest.fail(f"a card for {kw['question']}")
+
+        def stop(self):
+            pass
+
+    t = Transport()
+    monkeypatch.setattr(on_pre_tool, "open_transport", lambda *a: t)
+    settings = Settings(state_dir=tmp_path, relay_url=None, computer_name="box", keep_awake=False)
+    for tool in ("Read", "Grep", "Glob", "ToolSearch", "Skill", "TodoWrite"):
+        assert on_pre_tool.decide(settings, "p", "claude", {"tool_name": tool, "tool_input": {}}) == ("", 0)
+    # With auto-approve on, the session's answer stands, as before.
+    t.auto_approve = True
+    assert on_pre_tool.decide(settings, "p", "claude", {"tool_name": "Read", "tool_input": {}}) == \
+        on_pre_tool.approve_output("claude")
+
+
+def test_the_daemons_log_lines_carry_the_time():
+    import io
+    import re
+
+    from aaw_core import daemon
+    out = io.StringIO()
+    log = daemon.TimedLog(out)
+    print("[daemon] one", file=log)
+    log.write("two\nthr")
+    log.write("ee\n")
+    lines = out.getvalue().splitlines()
+    assert [re.sub(r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] ", "", line) for line in lines] == ["[daemon] one", "two", "three"]
+    assert all(re.match(r"^\[\d{4}-", line) for line in lines)

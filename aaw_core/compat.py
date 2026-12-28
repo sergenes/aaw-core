@@ -118,6 +118,17 @@ def reaped(pid: int) -> bool:
         return False
 
 
+def child_exit(pid: int) -> int | None:
+    """The exit code of this process's child ``pid`` once it has ended, None while it runs;
+    -1 when it is no child of ours (or was collected already). For a child that came with
+    an ``exec`` and has no Popen. Unix only: Windows has no exec to bring one along."""
+    try:
+        done, status = os.waitpid(pid, getattr(os, "WNOHANG", 1))
+    except ChildProcessError:
+        return -1
+    return os.waitstatus_to_exitcode(status) if done else None
+
+
 def pid_alive(pid: int) -> bool:
     """True while process ``pid`` runs (or runs as another user, whom we may not signal).
 

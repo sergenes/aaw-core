@@ -131,6 +131,12 @@ def send_keys(session: str, *keys: str) -> bool:
     return r.returncode == 0
 
 
+def send_literal(session: str, text: str) -> bool:
+    """Type text as it is: "Enter" in it is five letters, not the key."""
+    r = tmux_run(["send-keys", "-t", session, "-l", text], capture_output=True, timeout=5)
+    return r.returncode == 0
+
+
 def pane(session: str, scrollback: int = 60) -> str:
     """The pane with some scrollback, ANSI-stripped."""
     try:

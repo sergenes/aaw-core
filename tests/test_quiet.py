@@ -101,7 +101,9 @@ def test_the_hook_asks_no_extra_card_for_a_reading_command(tmp_path, monkeypatch
     monkeypatch.setenv("AAW_STATE_DIR", str(tmp_path))
     settings = dataclasses.replace(load_settings(), peers_quiet_commands=())
     listed = dataclasses.replace(settings, peers_quiet_commands=("ls", "git status"))
-    call = lambda command, tool="Bash": {"tool_name": tool, "tool_input": {"command": command}}
+    def call(command, tool="Bash"):
+        return {"tool_name": tool, "tool_input": {"command": command}}
+
     assert on_pre_tool.reads_quietly(listed, call("ls -la && git status"))
     assert on_pre_tool.reads_quietly(listed, call("ls", tool="run_shell_command"))  # Gemini's shell
     assert not on_pre_tool.reads_quietly(listed, call("ls; rm -rf build"))

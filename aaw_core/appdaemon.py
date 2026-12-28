@@ -25,21 +25,33 @@ What this daemon does itself, and what it leaves to the hooks:
 
 The agent is this daemon's child, so it ends when the daemon does; the next daemon starts
 it again in the same conversation (`--resume`), and a turn in flight at that moment is
-lost. So an engine update does not end a daemon whose agent is working (0.1.36): the
-supervisor leaves a wish in the session's record (`restart`), and the daemon goes when
-the turn is over, starting its successor itself. While a turn runs the record says so
-(`working`). A daemon that has to end in the middle of a turn all the same, or finds
-that its predecessor did, says in the feed that the turn was cut off.
+lost. So an engine update does not end a daemon (0.1.36): the supervisor leaves a wish
+in the session's record (`restart`), and the daemon acts on it when the turn is over.
+While a turn runs the record says so (`working`). A daemon that has to end in the middle
+of a turn all the same, or finds that its predecessor did, says in the feed that the
+turn was cut off.
+
+How the daemon acts on the wish (0.1.48). The agent's end took with it what the agent had
+left running: a build, a dev server (2026-12-15).
+- macOS and Linux: the daemon becomes the new engine's daemon in place (`exec`). The
+  process stays, so the agent stays its child, with its pipes, and nothing the agent
+  runs is touched. The new daemon is told of the agent it has (`ADOPT_ENV`).
+- Windows has no `exec`, and the agent's job ends everything with the daemon. There the
+  daemon ends and starts its successor, as before, but waits while the agent has work in
+  the background, for a day at most (`BACKGROUND_WAIT_S`).
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import queue
+import select
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -73,6 +85,13 @@ CUT_OFF = ("The engine restarted while Claude Code was working, so its turn was 
 DENIED = "Denied by the user."
 
 
+# The agent a daemon hands to the one it becomes: its pid, its three pipes, what it offers.
+ADOPT_ENV = "AAW_ADOPT_AGENT"
+# Windows: how long an engine update waits for the agent's background work.
+BACKGROUND_WAIT_S = 24 * 3600
+READ_WAIT_S = 0.2
+
+
 def log(msg: str, *, err: bool = False) -> None:
     from aaw_core import daemon
     daemon.log(msg, err=err)
@@ -81,12 +100,65 @@ def log(msg: str, *, err: bool = False) -> None:
 # ── the agent as a child process ─────────────────────────────────────────────
 
 
+class AdoptedProcess:
+    """The agent of the daemon this one was before its `exec`: still this process's child,
+    known by its pid alone. The part of `subprocess.Popen` that `AgentProcess` uses."""
+
+    def __init__(self, pid: int):
+        self.pid = pid
+        self.returncode: int | None = None
+
+    def poll(self) -> int | None:
+        if self.returncode is None:
+            self.returncode = compat.child_exit(self.pid)
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        end = None if timeout is None else time.monotonic() + timeout
+        while self.poll() is None:
+            if end is not None and time.monotonic() >= end:
+                raise subprocess.TimeoutExpired("agent", timeout)
+            time.sleep(0.05)
+        return self.returncode  # type: ignore[return-value]
+
+    def terminate(self) -> None:
+        os.kill(self.pid, signal.SIGTERM)
+
+    def kill(self) -> None:
+        os.kill(self.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+
+
 class AgentProcess:
     """Claude Code on its JSON stream. Lines it writes are parsed on a reader thread and
-    handed over through a queue; `{"type": "_eof"}` is the last one."""
+    handed over through a queue; `{"type": "_eof"}` is the last one.
+
+    macOS and Linux read and write the pipes themselves (`_in`, `_out`, `_err`), so that a
+    daemon can hand them to the one it becomes: nothing waits in a buffer of its own, and
+    `read_lock` stops the readers between two lines. Windows keeps Python's text pipes."""
 
     def __init__(self, project_dir: Path, project_id: str, agent: str, *,
-                 resume: str | None = None, continue_last: bool = False):
+                 resume: str | None = None, continue_last: bool = False, adopt: dict | None = None):
+        self.resumed = bool(resume)
+        self.ready = False  # its first message has arrived: the conversation is open
+        self.messages: queue.Queue = queue.Queue()
+        self.stderr_tail: deque[str] = deque(maxlen=20)
+        self._write_lock = threading.Lock()
+        self.read_lock = threading.Lock()
+        self._partial: dict[int, bytes] = {}  # a line whose end has not arrived, per pipe
+        self._job = None
+        self._adopted = adopt is not None
+        if adopt is not None:
+            # The agent of the daemon before the exec: running, its conversation open.
+            self.proc = AdoptedProcess(int(adopt["pid"]))
+            self._in, self._out, self._err = int(adopt["stdin"]), int(adopt["stdout"]), int(adopt["stderr"])
+            for fd in (self._in, self._out, self._err):
+                os.fstat(fd)  # OSError: the pipes did not come along
+            if self.proc.poll() is not None:
+                raise OSError("the agent handed over has ended")
+            self._partial[self._out] = base64.b64decode(adopt.get("partial") or "")
+            self.ready = True
+            self._start_readers()
+            return
         binary = shutil.which("claude")
         if not binary:
             raise FileNotFoundError("claude is not installed, or not on PATH")
@@ -100,46 +172,117 @@ class AgentProcess:
         # daemon was started from must not leak in: there is none here.
         env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
         env.update({"AAW_PROJECT": project_id, "AAW_AGENT": agent, "AAW_APP_SESSION": "1"})
-        self.resumed = bool(resume)
-        self.ready = False  # its first message has arrived: the conversation is open
-        self.messages: queue.Queue = queue.Queue()
-        self.stderr_tail: deque[str] = deque(maxlen=20)
-        self._write_lock = threading.Lock()
-        self.proc, self._job = compat.popen_owned(
-            cmd, cwd=str(project_dir), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1)
-        threading.Thread(target=self._read_stdout, daemon=True).start()
-        threading.Thread(target=self._read_stderr, daemon=True).start()
+        env.pop(ADOPT_ENV, None)
+        if compat.WINDOWS:
+            self.proc, self._job = compat.popen_owned(
+                cmd, cwd=str(project_dir), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1)
+            self._in = self._out = self._err = -1
+        else:
+            self.proc, self._job = compat.popen_owned(
+                cmd, cwd=str(project_dir), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, bufsize=0)
+            self._in, self._out, self._err = (f.fileno() for f in (self.proc.stdin, self.proc.stdout, self.proc.stderr))
+        self._start_readers()
         self.send({"type": "control_request", "request_id": f"aaw-{uuid.uuid4().hex[:8]}",
                    "request": {"subtype": "initialize", "hooks": None}})
 
-    def _read_stdout(self) -> None:
-        for line in self.proc.stdout:
-            line = line.strip()
-            if not line:
-                continue
+    def _start_readers(self) -> None:
+        if compat.WINDOWS:
+            readers = ((self._read_stdout,), (self._read_stderr,))
+        else:
+            readers = ((self._read_pipe, self._out, self._on_stdout, lambda: self.messages.put({"type": "_eof"})),
+                       (self._read_pipe, self._err, self._on_stderr, None))
+        for target, *args in readers:
+            threading.Thread(target=target, args=tuple(args), daemon=True).start()
+
+    def _on_stdout(self, line: str) -> None:
+        line = line.strip()
+        if not line:
+            return
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            return
+        if isinstance(msg, dict):
+            self.messages.put(msg)
+
+    def _on_stderr(self, line: str) -> None:
+        line = line.rstrip()
+        if line:
+            self.stderr_tail.append(line)
+
+    def _read_pipe(self, fd: int, on_line, at_end) -> None:
+        """macOS and Linux. Bytes are taken from the pipe only under `read_lock`, and every
+        whole line is handed on before the lock is let go: whoever holds the lock knows
+        that the rest is still in the pipe (or in `_partial`), for the next daemon."""
+        while True:
             try:
-                msg = json.loads(line)
-            except ValueError:
+                ready, _, _ = select.select([fd], [], [], READ_WAIT_S)
+            except (OSError, ValueError):
+                break
+            if not ready:
                 continue
-            if isinstance(msg, dict):
-                self.messages.put(msg)
+            with self.read_lock:
+                try:
+                    data = os.read(fd, 65536)
+                except OSError:
+                    data = b""
+                if data:
+                    *lines, self._partial[fd] = (self._partial.get(fd, b"") + data).split(b"\n")
+                    for line in lines:
+                        on_line(line.decode("utf-8", "replace"))
+            if not data:
+                break
+        if self._adopted:  # no file object owns it
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if at_end:
+            at_end()
+
+    def _read_stdout(self) -> None:  # Windows
+        for line in self.proc.stdout:
+            self._on_stdout(line)
         self.messages.put({"type": "_eof"})
 
-    def _read_stderr(self) -> None:
+    def _read_stderr(self) -> None:  # Windows
         for line in self.proc.stderr:
-            line = line.rstrip()
-            if line:
-                self.stderr_tail.append(line)
+            self._on_stderr(line)
 
     def send(self, obj: dict) -> bool:
         try:
             with self._write_lock:
-                self.proc.stdin.write(json.dumps(obj) + "\n")
-                self.proc.stdin.flush()
+                if compat.WINDOWS:
+                    self.proc.stdin.write(json.dumps(obj) + "\n")
+                    self.proc.stdin.flush()
+                else:
+                    rest = memoryview((json.dumps(obj) + "\n").encode("utf-8"))
+                    while rest:
+                        rest = rest[os.write(self._in, rest):]
             return True
         except (OSError, ValueError):  # the pipe is closed: the agent is gone
             return False
+
+    def handed_over(self) -> dict:
+        """What the daemon this one becomes needs to go on with the agent. Called with
+        `read_lock` held, right before the exec, which the three pipes are let through."""
+        for fd in (self._in, self._out, self._err):
+            os.set_inheritable(fd, True)
+        return {"pid": self.proc.pid, "stdin": self._in, "stdout": self._out, "stderr": self._err,
+                "partial": base64.b64encode(self._partial.get(self._out, b"")).decode("ascii")}
+
+    def _close_input(self) -> None:
+        with self._write_lock:
+            fd, self._in = self._in, -1  # the number may be given to another file: never write to it again
+            try:
+                if self._adopted:
+                    os.close(fd)
+                else:
+                    self.proc.stdin.close()
+            except OSError:
+                pass
 
     def prompt(self, text: str) -> bool:
         return self.send({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]},
@@ -188,10 +331,7 @@ class AgentProcess:
                 compat.win_close(job)
 
     def _end(self, grace: float) -> None:
-        try:
-            self.proc.stdin.close()
-        except OSError:
-            pass
+        self._close_input()
         for stop in (None, self.proc.terminate, self.proc.kill):
             if stop:
                 try:
@@ -256,6 +396,19 @@ def pick_option(answer: str, options: list[str]) -> str | None:
 # ── the session ──────────────────────────────────────────────────────────────
 
 
+def handed_agent() -> dict | None:
+    """The agent the daemon before the exec left to this one, if it did. Read once: the
+    agent's own children must not find it."""
+    raw = os.environ.pop(ADOPT_ENV, None)
+    if not raw:
+        return None
+    try:
+        state = json.loads(raw)
+    except ValueError:
+        return None
+    return state if isinstance(state, dict) else None
+
+
 def run_app_session(settings: Settings, project_dir: Path, agent: str, project_id: str) -> int:
     from aaw_core import daemon
 
@@ -302,13 +455,14 @@ def run_app_session(settings: Settings, project_dir: Path, agent: str, project_i
         log(f"init failed: {e}", err=True)
 
     session = AppSession(settings, transport, project_dir, agent, project_id)
+    adopted = session.adopt_agent(handed_agent())
     if record.get("working") or record.get("restart"):
-        if record.get("working"):
+        if record.get("working") and not adopted:
             # The daemon before this one ended in the middle of a turn and could not say so.
             log("the previous daemon ended while the agent was working; saying so in the feed")
             session.say_cut_off()
-        appsessions.write(settings, project_id, working=0, restart=False)
-    if not session.start_agent(conversation):
+        appsessions.write(settings, project_id, working=0, restart=False, restart_at=0)
+    if not adopted and not session.start_agent(conversation):
         session.ended("could not be started")
         transport.stop()
         return 1
@@ -317,6 +471,7 @@ def run_app_session(settings: Settings, project_dir: Path, agent: str, project_i
     last_cmd_poll = 0.0
     backoff_until = 0.0
     hand_over = False
+    transport_stopped = False
     while running:
         now = time.time()
         if now - last_heartbeat >= HEARTBEAT_S:
@@ -350,11 +505,15 @@ def run_app_session(settings: Settings, project_dir: Path, agent: str, project_i
             log("the session was stopped; ending the agent")
             session.stop()
             break
-        if record.get("restart") and not session.busy:
-            # The engine was updated while the agent worked. The turn is over: go now.
-            log("restarting for the updated engine, now that the agent is not working")
-            hand_over = True
-            break
+        if record.get("restart") and session.may_hand_over(record):
+            # The engine was updated, and no turn runs.
+            if compat.WINDOWS:
+                log("restarting for the updated engine, now that the agent is not working")
+                hand_over = True
+                break
+            if session.become_next_daemon() == "failed":  # it does not return when it works
+                hand_over = transport_stopped = True
+                break
 
         try:
             session.tick()
@@ -398,11 +557,12 @@ def run_app_session(settings: Settings, project_dir: Path, agent: str, project_i
             log("the agent was working: its turn is cut off", err=True)
             session.say_cut_off()
         session.agent_proc.end(CUT_OFF_GRACE_S if busy else STOP_GRACE_S)
-    try:
-        transport.update_computer(status="offline")
-    except Exception as e:  # noqa: BLE001
-        log(f"could not update the stop status: {e}", err=True)
-    transport.stop()
+    if not transport_stopped:
+        try:
+            transport.update_computer(status="offline")
+        except Exception as e:  # noqa: BLE001
+            log(f"could not update the stop status: {e}", err=True)
+        transport.stop()
     if hand_over:
         from aaw_core.host import sessions
         try:
@@ -440,6 +600,10 @@ class AppSession:
         self.in_turn = False
         self.last_turn_event = 0.0  # the last prompt handed over or turn finished
         self.marked_working = False
+        # What the agent runs in the background (its `background_tasks_changed`): a build,
+        # a dev server. They end with the agent.
+        self.background: list[dict] = []
+        self.said_waiting = False
         # The turn's answer reaches the phones through the Stop hook; if the hook could not
         # (cancelled on a sleeping Mac, 2026-12-15), the daemon writes it from `result`.
         self.answer_watch = answer_backstop.TurnWatch()
@@ -460,6 +624,62 @@ class AppSession:
         if busy != self.marked_working:
             self.marked_working = busy
             appsessions.write(self.settings, self.project_id, working=int(time.time()) if busy else 0)
+
+    def may_hand_over(self, record: dict) -> bool:
+        """An engine update asks this daemon to go. Not in a turn, not with a card open or an
+        answer still to be written; and on Windows, where the agent ends with the daemon,
+        not while the agent has work in the background, for BACKGROUND_WAIT_S at most."""
+        if self.busy or self.model_card or self.model_asked or self.answer_watch.due is not None:
+            return False
+        if compat.WINDOWS and self.background:
+            if time.time() - float(record.get("restart_at") or 0) < BACKGROUND_WAIT_S:
+                if not self.said_waiting:
+                    self.said_waiting = True
+                    log(f"an engine update waits for {len(self.background)} background task(s) of the agent")
+                return False
+            log("the agent's background work ran for a day: the engine update ends it", err=True)
+        return True
+
+    def become_next_daemon(self) -> str:
+        """macOS and Linux: this process becomes the updated engine's daemon (`exec`), and
+        the agent stays its child. Does not return when it works. "later": the agent took
+        up work meanwhile, and the wish stays. "failed": the exec did not happen and the
+        relay is closed, so the daemon ends and starts its successor the old way."""
+        proc = self.agent_proc
+        with proc.read_lock:  # the readers take nothing more from the pipes
+            for msg in proc.drain():
+                self.on_message(msg)
+            self.mark_working()
+            if self.finished or not proc.alive or not self.may_hand_over({}):
+                return "later"
+            log(f"the engine was updated: becoming its daemon; the agent (pid {proc.proc.pid}) stays as it is")
+            state = {**proc.handed_over(), "models": self.models, "background": self.background}
+            self.transport.stop()
+            argv = [sys.executable] + [a for a in sys.orig_argv[1:] if a != "--new-agent"]
+            os.environ[ADOPT_ENV] = json.dumps(state)
+            sys.stdout.flush()
+            sys.stderr.flush()
+            try:
+                os.execv(sys.executable, argv)
+            except OSError as e:
+                os.environ.pop(ADOPT_ENV, None)
+                log(f"could not become the next daemon ({e}); starting it instead", err=True)
+                return "failed"
+        return "failed"  # not reached
+
+    def adopt_agent(self, state: dict | None) -> bool:
+        """Go on with the agent of the daemon this one was before its exec."""
+        if not state:
+            return False
+        try:
+            self.agent_proc = AgentProcess(self.project_dir, self.project_id, self.agent, adopt=state)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log(f"the agent handed over could not be taken ({e}); starting it again", err=True)
+            return False
+        self.models = [m for m in state.get("models") or [] if isinstance(m, dict)]
+        self.background = [t for t in state.get("background") or [] if isinstance(t, dict)]
+        log(f"took over the agent (pid {self.agent_proc.proc.pid}) from the daemon before the engine update")
+        return True
 
     def say_cut_off(self) -> None:
         try:
@@ -542,6 +762,10 @@ class AppSession:
             conversation = str(msg.get("session_id") or "")
             if conversation:
                 appsessions.write(self.settings, self.project_id, conversation=conversation)
+        elif kind == "system" and msg.get("subtype") == "background_tasks_changed":
+            tasks = msg.get("tasks")
+            self.background = [t for t in tasks if isinstance(t, dict)] if isinstance(tasks, list) else []
+            self.said_waiting = False
         elif kind == "control_request":
             request = msg.get("request") or {}
             if request.get("subtype") == "can_use_tool":
