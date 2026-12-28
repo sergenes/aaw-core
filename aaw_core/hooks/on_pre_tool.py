@@ -280,6 +280,11 @@ def decide(settings: Settings, project: str, agent: str, payload: dict, unreview
         hook_log(settings, "on_pre_tool", f"mobile_mode=ON tool={tool_name!r} auto_approve={doc.get('auto_approve')!r}")
         if doc.get("auto_approve") and not always_ask:
             return approve_output(agent)
+        if agent == "claude" and not acts(agent, tool_name):
+            # Claude's hook fires for every tool. A card for each Read, Grep or task list
+            # floods the phone (14 "Allow Read?" in one user's log), so only what acts is
+            # asked about; for the rest Claude's own rules decide, as with mobile mode off.
+            return "", 0
 
         # Some agents fire more than one tool hook at once (Cursor: a Shell + Grep pair
         # within 1ms). pending_question_id is a single field, so a second question would

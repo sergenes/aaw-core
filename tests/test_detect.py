@@ -1237,3 +1237,32 @@ def test_a_dialogs_footer_in_small_letters_is_not_a_running_turn():
     assert tmux._DIALOG_FOOTER.search("Enter to select · Esc to cancel")
     assert not tmux._DIALOG_FOOTER.search("⠋ Thinking... (esc to cancel, 12s)")  # Gemini CLI
     assert not tmux._DIALOG_FOOTER.search("  ⏸ manual mode on · esc to interrupt")
+
+
+def test_grok_builds_model_list_is_the_whole_list_on_the_card():
+    """Captured 2026-12-27 from Grok Build 2.0.25: the picker shows 8 of its 60 models, and
+    the rule above them says 60. The card gets every id `grok models` prints."""
+    menu = detect.detect_agent_menu(_menu_screen("grok25-wide-open"), "grok")
+    assert menu["total"] == 60 and len(menu["options"]) < 60 and menu["arrows"]
+    listing = ("You are logged in with cursor.com.\n\nDefault model: default\n\nAvailable models:\n"
+               "  * default (default)\n  - grok-4.7\n  - gpt-5.4-mini\n")
+    ids = detect.parse_grok_models(listing)
+    assert ids == ["default", "grok-4.7", "gpt-5.4-mini"]
+    card = detect.grok_model_menu(menu, ids)
+    assert card["options"] == ids and card["menu"] and not card.get("arrows")
+    # The answer is typed over the "/model " that opened the list; Enter only if no list follows.
+    assert card["option_keys"][2] == ["C-u", "text:/model gpt-5.4-mini ", detect.GROK_ENTER_IF_NO_MENU]
+    # Scrolling the list on the computer is not a new card.
+    assert detect.grok_model_menu({**menu, "hash": "other"}, ids)["hash"] == card["hash"]
+    # A model's own short list (its effort) says its count too, and is whole on screen.
+    assert "total" not in detect.detect_agent_menu(_menu_screen("grok25-wide-effort"), "grok")
+
+
+def test_the_whole_list_is_used_only_when_grok_names_as_many(monkeypatch):
+    from aaw_core import daemon
+    menu = detect.detect_agent_menu(_menu_screen("grok25-wide-open"), "grok")
+    monkeypatch.setattr(daemon, "grok_models", lambda: [f"m{i}" for i in range(60)])
+    assert len(daemon.whole_menu(menu)["options"]) == 60
+    monkeypatch.setattr(daemon, "grok_models", lambda: ["a", "b"])  # another account, or it failed
+    assert daemon.whole_menu(menu) is menu
+    assert daemon.whole_menu(None) is None
