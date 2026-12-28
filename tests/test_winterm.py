@@ -18,9 +18,9 @@ import pytest
 
 pyte = pytest.importorskip("pyte")
 
-from aaw_core.host import tmux  # noqa: E402 - after the skip above
-from aaw_core.host.detect import SESSION_ENDED_SENTINEL, session_ended  # noqa: E402
-from aaw_core.host.winterm import cli, keys, screen  # noqa: E402
+from aaw_core.host import tmux
+from aaw_core.host.detect import SESSION_ENDED_SENTINEL, session_ended
+from aaw_core.host.winterm import cli, keys, screen
 
 PASTED = re.compile(r"you said: (<paste>)?pasted words(</paste>)?")
 

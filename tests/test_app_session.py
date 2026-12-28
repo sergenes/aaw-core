@@ -473,10 +473,10 @@ def _update_and_restart(settings, project, notes, first, sender):
 
         assert _poll_until(lambda: taken_over() == 1, timeout=30)
         assert _poll_until(lambda: record().get("restart") is False and idle(), timeout=15)
-        agent_pid = [n["pid"] for n in notes() if "pid" in n][0]
+        agent_pid = next(n["pid"] for n in notes() if "pid" in n)
         assert sessions.daemon_pid(settings, SESSION_ID) == first and starts() == 1 and sessions._alive(agent_pid)
         a_turn("slow, and serve something")
-        server = [n["child"] for n in notes() if "child" in n][0]
+        server = next(n["child"] for n in notes() if "child" in n)
         # An idle session's daemon does the same at once.
         lines = sessions.refresh_daemon(settings, project, SESSION_ID, "claude")
         assert "the agent stays" in lines[0], lines
