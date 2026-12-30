@@ -25,6 +25,9 @@ Frames are JSON text messages with a ``type``:
     notify_pause     {req, project_id?, paused?}                (phone)    set, or without `paused` read, this
                                                                            phone's pause for a shared session;
                                                                            without `project_id`, list them
+    notify_mute      {req, project_id? | computer?, muted?}     (phone)    set, or without `muted` read, this
+                                                                           phone's mute for one session or for
+                                                                           the whole computer; alone, list them
     command          {project_id, command}                      (either)   new command / prompt / answer
     command_update   {project_id, command_id, fields}           (either)
     command_delete   {project_id, command_id}                   (either)
@@ -44,7 +47,7 @@ Frames are JSON text messages with a ``type``:
     welcome {computer_id}; event {project_id, seq, event}; state; computer; command;
     command_update; command_delete; history {req, project_id, events}; commands {req, project_id, commands};
     project {req, project_id, fields}; projects {req, projects}; computer {req, fields}; clear_events {project_id};
-    project_delete {project_id}; forgotten {req}; notify_pause {req, project_id, paused}; shares {req, project_id?, shares[{id, project_id, label_enc, platform, created, last_seen}]};
+    project_delete {project_id}; forgotten {req}; notify_pause {req, project_id, paused}; notify_mute {req, project_id | computer, muted}; shares {req, project_id?, shares[{id, project_id, label_enc, platform, created, last_seen}]};
     request {req, kind, payload} (to the computer); response {req, kind, payload} (to the phones;
     the relay itself answers {error: "offline"} when no socket that answers requests is live);
     pong; error {message} (then the socket closes)
@@ -93,6 +96,11 @@ paused phone is not pushed an event of somebody else's turn, and its live socket
 receive that event with ``quiet: true`` so the app posts no banner of its own. The
 sender of a prompt is always notified. Without ``project_id``, ``notify_pause`` lists
 the sessions this phone has paused (``paused_projects``, 0.1.19).
+Since 0.1.49 a phone may also mute a session, or the whole computer, for itself
+(``notify_mute``, kept per phone token): two people linked to one computer as owners are
+one owner to the pause, so it cannot spare one of them the other's sessions. A muted
+phone is pushed nothing from that session, whoever started the turn, and its live
+sockets receive the events with ``quiet: true``. The other phones are not affected.
 A command a phone wrote is stored and forwarded with ``via: "phone"``, which, like the
 sender fields, only the relay writes.
 
@@ -165,6 +173,9 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pauses (
   token TEXT NOT NULL, computer_id TEXT NOT NULL, project_id TEXT NOT NULL,
   PRIMARY KEY (token, project_id));
+CREATE TABLE IF NOT EXISTS mutes (
+  token TEXT NOT NULL, computer_id TEXT NOT NULL, project_id TEXT NOT NULL,
+  PRIMARY KEY (token, project_id));
 """
 
 # The store's on-disk format. 2 hashes the device and cursor tokens at rest; a relay
@@ -187,12 +198,16 @@ def _is_token_hash(value: str) -> bool:
     return len(value) == 64 and all(c in "0123456789abcdef" for c in value)
 
 
+# A mute of the whole computer is kept under this session id: no session can have it,
+# since a session's id is never empty.
+WHOLE_COMPUTER = ""
+
 # The project fields a phone may set; everything else on the document is the computer's.
 PHONE_STATE_FIELDS = {"auto_approve", "pending_message"}
 
 # The frames a session-scoped guest may send, each checked against its project_id.
 GUEST_SESSION_FRAMES = frozenset({"subscribe", "ack", "history", "commands", "command", "command_update",
-                                  "command_delete", "project", "state", "notify_pause"})
+                                  "command_delete", "project", "state", "notify_pause", "notify_mute"})
 
 # The requests a guest may make (0.1.16). Each reaches the computer under its own kind,
 # `guest_<kind>`, with `scope`, the guest's session: an engine older than 0.1.16 does not
@@ -825,6 +840,7 @@ class Relay:
             "project_delete": self._on_project_delete, "forget_phone": self._on_forget_phone,
             "share": self._on_share, "shares": self._on_shares, "revoke_share": self._on_revoke_share,
             "notify_pause": self._on_notify_pause,
+            "notify_mute": self._on_notify_mute,
         }.get(kind)
         if handler is None:
             # With its `req`, so a client asking a relay older than itself learns at once.
@@ -850,6 +866,9 @@ class Relay:
             return isinstance(frame.get("kind"), str) and frame["kind"] in GUEST_REQUEST_KINDS
         if kind == "notify_pause" and frame.get("project_id") is None:
             return True  # its own list of paused sessions: at most its one session
+        if kind == "notify_mute" and frame.get("project_id") is None:
+            # Its own list, at most its one session; the whole computer is not a guest's to mute.
+            return frame.get("computer") is None and frame.get("muted") is None
         if kind in GUEST_SESSION_FRAMES:
             return frame.get("project_id") == conn.scope
         return False
@@ -976,17 +995,21 @@ class Relay:
 
     async def _quiet_tokens(self, computer_id: str, project_id: str, before_seq: int | None = None) -> set[str]:
         """The phone tokens that are not to be notified of this session's current turn:
-        those that paused it, minus whoever started the turn. Empty for a turn that is
-        nobody's (an empty feed)."""
+        those that muted the session or the computer, whoever's turn it is, and those that
+        paused the session, minus whoever started the turn (none of the paused for a turn
+        that is nobody's, an empty feed)."""
+        muted = {r["token"] for r in await self._fetchall(
+            "SELECT token FROM mutes WHERE computer_id=? AND project_id IN (?, ?)",
+            (computer_id, project_id, WHOLE_COMPUTER))}
         rows = await self._fetchall(
             "SELECT p.token, d.scope FROM pauses p JOIN devices d ON d.token=p.token"
             " WHERE p.computer_id=? AND p.project_id=?", (computer_id, project_id))
         if not rows:
-            return set()
+            return muted
         starter = await self._turn_starter(computer_id, project_id, before_seq)
         if starter == EVERYONES_TURN:
-            return set()
-        return {r["token"] for r in rows if _turn_identity(r["token"], r["scope"]) != starter}
+            return muted
+        return muted | {r["token"] for r in rows if _turn_identity(r["token"], r["scope"]) != starter}
 
     async def _push_unless_acked(self, computer_id: str, project_id: str, seq: int, event: dict,
                                  live_tokens: set[str], quiet: set[str] = frozenset()) -> None:
@@ -1119,7 +1142,7 @@ class Relay:
         if conn.role != "phone":
             return
         async with self.write_lock:
-            for table in ("devices", "cursors", "pauses"):
+            for table in ("devices", "cursors", "pauses", "mutes"):
                 await self.db.execute(f"DELETE FROM {table} WHERE token=?", (conn.token,))
             await self.db.commit()
         log.info("phone %s forgotten by its own request (unlink), computer %s", _short(conn.token), conn.computer_id)
@@ -1169,7 +1192,7 @@ class Relay:
             (conn.computer_id, project_id, len(share_id), share_id))
         for r in rows:
             async with self.write_lock:
-                for table in ("devices", "cursors", "pauses"):
+                for table in ("devices", "cursors", "pauses", "mutes"):
                     await self.db.execute(f"DELETE FROM {table} WHERE token=?", (r["token"],))
                 await self.db.commit()
             for peer in [c for c in self.live.get(conn.computer_id, {}).values() if c.token == r["token"]]:
@@ -1194,6 +1217,43 @@ class Relay:
                              "label_enc": r["label_enc"] or "", "platform": r["platform"] or "",
                              "created": r["created"] or 0, "last_seen": r["last_seen"] or 0} for r in rows]}
         if project_id is not None:
+            reply["project_id"] = project_id
+        await conn.send(reply)
+
+    async def _on_notify_mute(self, conn: Conn, frame: dict) -> None:
+        """A phone mutes, unmutes or reads its own mute for one session or for the whole
+        computer: while muted it is notified of nothing from there, its own turns included.
+        Kept per token, so it is this phone's alone and lasts until it unmutes."""
+        if conn.role != "phone":
+            return
+        project_id, computer, muted = frame.get("project_id"), frame.get("computer"), frame.get("muted")
+        req = frame.get("req")
+        if project_id is None and computer is None and muted is None:
+            rows = await self._fetchall("SELECT project_id FROM mutes WHERE token=? AND computer_id=?"
+                                        " ORDER BY project_id", (conn.token, conn.computer_id))
+            ids = [r["project_id"] for r in rows]
+            await conn.send({"type": "notify_mute", "req": req, "computer": WHOLE_COMPUTER in ids,
+                             "muted_projects": [i for i in ids if i != WHOLE_COMPUTER]})
+            return
+        whole = computer is True
+        if ((computer is not None and (not whole or project_id is not None))
+                or (not whole and _bad_str(project_id, "project_id"))
+                or not (muted is None or isinstance(muted, bool))):
+            await conn.send({"type": "error", "message": "invalid mute", "req": req})
+            return
+        key = (conn.token, conn.computer_id, WHOLE_COMPUTER if whole else project_id)
+        if muted is True:
+            await self._exec("INSERT OR REPLACE INTO mutes(token, computer_id, project_id) VALUES(?,?,?)", key)
+        elif muted is False:
+            await self._exec("DELETE FROM mutes WHERE token=? AND computer_id=? AND project_id=?", key)
+        if muted is not None:
+            log.info("phone %s %s %s", _short(conn.token), "muted" if muted else "unmuted",
+                     "the computer" if whole else f"session {project_id}")
+        row = await self._fetchone("SELECT 1 FROM mutes WHERE token=? AND computer_id=? AND project_id=?", key)
+        reply = {"type": "notify_mute", "req": req, "muted": row is not None}
+        if whole:
+            reply["computer"] = True
+        else:
             reply["project_id"] = project_id
         await conn.send(reply)
 
@@ -1230,7 +1290,7 @@ class Relay:
         """Forget a session: its document, feed, commands and cursors (the phone's "remove")."""
         project_id = frame["project_id"]
         async with self.write_lock:
-            for table in ("projects", "events", "commands", "cursors", "seqs", "pauses"):
+            for table in ("projects", "events", "commands", "cursors", "seqs", "pauses", "mutes"):
                 await self.db.execute(f"DELETE FROM {table} WHERE computer_id=? AND project_id=?",
                                       (conn.computer_id, project_id))
             await self.db.commit()
