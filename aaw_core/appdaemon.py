@@ -64,7 +64,7 @@ from aaw_core.hooks import on_stop_claude
 from aaw_core.hooks.common import from_phone, set_mobile_mode
 from aaw_core.hooks.on_pre_tool import OPTIONS as PERMISSION_OPTIONS
 from aaw_core.hooks.on_pre_tool import asks_for_itself, build_question, is_powershell
-from aaw_core.hooks.on_subagent import update_subagents
+from aaw_core.hooks.on_subagent import reconcile_subagents, update_subagents
 from aaw_core.host import appsessions, tmux, usage
 from aaw_core.transport.base import typed_for
 from aaw_core.transport.relay import RelayTransport
@@ -409,6 +409,32 @@ def handed_agent() -> dict | None:
     return state if isinstance(state, dict) else None
 
 
+def forget_background_agents(settings: Settings, transport, project_id: str) -> bool:
+    """The agent process is a new one: what the one before ran in the background ended
+    with it. True when there was something to forget."""
+    try:
+        if not update_subagents(settings, project_id):
+            return False
+        update_subagents(settings, project_id, clear=True)
+        transport.update_project(background_agents=[])
+        log("a new agent process: the background agents of the one before are gone")
+        return True
+    except Exception as e:  # noqa: BLE001
+        log(f"could not clear the background agents: {e}", err=True)
+        return False
+
+
+def recheck_background_agents(settings: Settings, transport, project_id: str) -> None:
+    """Drop the background agents that ended without a word (see on_subagent)."""
+    try:
+        ids = reconcile_subagents(settings, project_id)
+        if ids is not None:
+            transport.update_project(background_agents=ids)
+            log(f"background agents reconciled: {len(ids)} still running")
+    except Exception as e:  # noqa: BLE001
+        log(f"subagent reconcile failed: {e}", err=True)
+
+
 def run_app_session(settings: Settings, project_dir: Path, agent: str, project_id: str) -> int:
     from aaw_core import daemon
 
@@ -466,8 +492,13 @@ def run_app_session(settings: Settings, project_dir: Path, agent: str, project_i
         session.ended("could not be started")
         transport.stop()
         return 1
+    if is_reconnect and not adopted:
+        # A new Claude process: the background agents of the one before lived in it and
+        # ended with it (a reboot, a kill), and no record of theirs says so.
+        forget_background_agents(settings, transport, project_id)
 
     last_heartbeat = 0.0
+    last_reconcile = time.time()
     last_cmd_poll = 0.0
     backoff_until = 0.0
     hand_over = False
@@ -483,6 +514,11 @@ def run_app_session(settings: Settings, project_dir: Path, agent: str, project_i
                 last_heartbeat = now
             except Exception as e:  # noqa: BLE001
                 log(f"heartbeat failed: {e}", err=True)
+
+        if agent == "claude" and now - last_reconcile >= daemon.SUBAGENT_RECONCILE_S:
+            # As in a terminal session: an idle session has no hook to do it.
+            last_reconcile = now
+            recheck_background_agents(settings, transport, project_id)
 
         if transport.delete_requested.is_set():
             # The phone removed this session and the relay wiped its rows: end the agent and

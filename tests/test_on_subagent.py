@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import time
+from pathlib import Path
 
 from aaw_core.config import Settings
 from aaw_core.hooks import on_subagent
@@ -188,3 +191,91 @@ def test_a_resumed_finished_agent_shows_and_clears_again(monkeypatch, tmp_path):
     assert on_subagent.update_subagents(_settings(tmp_path), "p") == ["a1"]
     assert _run(monkeypatch, tmp_path, stop, tr) == 0
     assert tr.projects[-1] == {"background_agents": []}
+
+
+def _log(tmp_path, session: str, agent_id: str, entries: list, age_s: float = 0) -> Path:
+    """An agent's own log beside its record, last written ``age_s`` seconds ago."""
+    d = tmp_path / "claude" / session / "subagents"
+    d.mkdir(parents=True, exist_ok=True)
+    log = d / f"agent-{agent_id}.jsonl"
+    log.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
+    then = time.time() - age_s
+    os.utime(log, (then, then))
+    return log
+
+
+def _call(tool_id: str) -> dict:
+    return {"type": "assistant", "message": {"stop_reason": "tool_use", "content": [
+        {"type": "text", "text": "running the build"}, {"type": "tool_use", "id": tool_id, "name": "Bash"}]}}
+
+
+def _result(tool_id: str) -> dict:
+    return {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": tool_id}]}}
+
+
+def test_an_unmarked_agent_with_a_quiet_log_is_dropped(tmp_path):
+    # Seen 2026-12-30 on a Windows PC: ten agents done a day before still read "Waiting for
+    # 10 background agents". On the Mac, 10 of 152 records had no "finished" at all.
+    s = _settings(tmp_path)
+    t = _record(tmp_path, "sess", "dead", None)
+    _log(tmp_path, "sess", "dead", [_call("t1"), _result("t1")], age_s=on_subagent.QUIET_S + 60)
+    _record(tmp_path, "sess", "thinking", False)
+    _log(tmp_path, "sess", "thinking", [_call("t1"), _result("t1")], age_s=30)
+    for agent_id in ("dead", "thinking"):
+        on_subagent.update_subagents(s, "p", add=agent_id)
+    assert on_subagent.reconcile_subagents(s, "p", t) == ["thinking"]
+
+
+def test_an_agent_inside_a_long_command_stays(tmp_path):
+    s = _settings(tmp_path)
+    t = _record(tmp_path, "sess", "building", False)
+    log = _log(tmp_path, "sess", "building", [_call("t1"), _result("t1"), _call("t2")], age_s=6 * 3600)
+    assert on_subagent.in_a_command(log)
+    on_subagent.update_subagents(s, "p", add="building")
+    assert on_subagent.reconcile_subagents(s, "p", t) is None
+    assert on_subagent.update_subagents(s, "p") == ["building"]
+
+
+def test_one_of_two_commands_still_open_keeps_the_agent(tmp_path):
+    # Two tool calls in one turn: the result of the first is the last line while the second runs.
+    two = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "a", "name": "Bash"},
+                                                        {"type": "tool_use", "id": "b", "name": "Bash"}]}}
+    log = _log(tmp_path, "sess", "x", [two, _result("a")], age_s=3600)
+    assert on_subagent.in_a_command(log)
+    log = _log(tmp_path, "sess", "x", [two, _result("a"), _result("b")], age_s=3600)
+    assert not on_subagent.in_a_command(log)
+
+
+def test_in_a_command_reads_the_whole_log_and_survives_bad_lines(tmp_path):
+    # Claude writes earlier messages again further down: a call repeated at the end has its
+    # result far above it (a real 2 MB log, 2026-12-31, read as "in a command" from its end).
+    filler = [{"type": "user", "message": {"content": "x" * 300}} for _ in range(5)]
+    log = _log(tmp_path, "sess", "x", [_call("old"), _result("old"), *filler, _call("old")], age_s=5)
+    assert not on_subagent.in_a_command(log)
+    log = _log(tmp_path, "sess", "x", [_call("old"), _result("old"), *filler, _call("t9")], age_s=4)
+    assert on_subagent.in_a_command(log)                      # the changed log is read again
+    log.write_text('not json tool_use\n{"message": "tool_use"}\n[1, "tool_result"]\n', encoding="utf-8")
+    assert not on_subagent.in_a_command(log)
+    assert not on_subagent.in_a_command(tmp_path / "missing.jsonl")
+
+
+def test_records_of_an_earlier_conversation_are_found(tmp_path):
+    # After /clear the session has a new transcript; the agents of the old one keep their
+    # records under the old one.
+    s = _settings(tmp_path)
+    _record(tmp_path, "before", "marked", True)
+    _record(tmp_path, "before", "quiet", None)
+    _log(tmp_path, "before", "quiet", [_result("t1")], age_s=on_subagent.QUIET_S + 1)
+    now = str(tmp_path / "claude" / "after.jsonl")
+    Path(now).touch()
+    for agent_id in ("marked", "quiet", "unknown"):
+        on_subagent.update_subagents(s, "p", add=agent_id)
+    assert on_subagent.reconcile_subagents(s, "p", now) == ["unknown"]   # no record: no guess
+
+
+def test_the_agent_an_event_is_about_is_kept_whatever_its_log_says(tmp_path):
+    s = _settings(tmp_path)
+    t = _record(tmp_path, "sess", "resumed", None)
+    _log(tmp_path, "sess", "resumed", [_result("t1")], age_s=on_subagent.QUIET_S * 2)
+    on_subagent.update_subagents(s, "p", add="resumed")
+    assert on_subagent.reconcile_subagents(s, "p", t, keep="resumed") is None

@@ -726,3 +726,32 @@ def test_a_handed_agent_that_is_gone_is_started_again(settings, monkeypatch):
     state = appdaemon.handed_agent()
     assert state["pid"] == 1 and appdaemon.ADOPT_ENV not in os.environ  # read once
     assert not s.adopt_agent(state) and not s.adopt_agent(None)
+
+
+def test_a_new_agent_process_forgets_the_background_agents_of_the_one_before(settings):
+    # Seen 2026-12-30: a PC restarted while ten agents ran, and the phone read "Waiting for
+    # 10 background agents to finish" a day later. Nothing of Claude's says they ended.
+    from aaw_core.hooks.on_subagent import update_subagents
+    t = _ModelTransport()
+    assert not appdaemon.forget_background_agents(settings, t, "proj")   # nothing to forget
+    assert t.fields == []
+    update_subagents(settings, "proj", add="a1")
+    update_subagents(settings, "proj", add="a2")
+    assert appdaemon.forget_background_agents(settings, t, "proj")
+    assert update_subagents(settings, "proj") == []
+    assert t.fields == [{"background_agents": []}]
+
+
+def test_an_idle_app_session_rechecks_its_background_agents(settings, tmp_path):
+    from aaw_core.hooks.on_subagent import transcript_file, update_subagents
+    d = tmp_path / "claude" / "sess" / "subagents"
+    d.mkdir(parents=True)
+    (d / "agent-done.meta.json").write_text(json.dumps({"finished": True}), encoding="utf-8")
+    update_subagents(settings, "proj", add="done")
+    update_subagents(settings, "proj", add="alive")
+    t = _ModelTransport()
+    appdaemon.recheck_background_agents(settings, t, "proj")             # no transcript known yet
+    assert t.fields == []
+    transcript_file(settings, "proj").write_text(str(tmp_path / "claude" / "sess.jsonl"), encoding="utf-8")
+    appdaemon.recheck_background_agents(settings, t, "proj")
+    assert t.fields == [{"background_agents": ["alive"]}]
