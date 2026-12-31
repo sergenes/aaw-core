@@ -18,6 +18,14 @@ the set is reconciled against those files: here on every event, in the Stop hook
 end of each turn, and on a slow daemon tick for a session that stays idle. The session
 transcript path, which every Claude hook payload carries, is kept in a sidecar file so
 the daemon can find the records without a hook.
+
+Claude does not always write that mark either (about one record in fifteen has none: an
+agent whose Claude process was killed, some that simply ended), and a conversation that
+changed (/clear) leaves the records under its earlier transcript. So the agent's own log,
+``agent-<id>.jsonl``, is read as the proof of life: an agent whose log holds a tool call
+with no result is inside a command and stays, however long that takes; any other agent
+whose log stood still for QUIET_S waits for a model that will not answer, and is dropped.
+The records are looked for under every conversation of the folder, not only the current one.
 Never blocks: always exits 0.
 """
 
@@ -25,6 +33,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 
 from aaw_core.compat import locked
@@ -32,6 +41,12 @@ from aaw_core.config import Settings
 from aaw_core.hooks.common import hook_log, open_transport, preamble, read_payload, tmux_session
 from aaw_core.host import appsessions
 from aaw_core.host.tmux import session_confirmed_gone
+
+# An agent that is not inside a command waits for the model, which answers in seconds or
+# minutes. A log that stood still this long without an open tool call is an agent that ended.
+QUIET_S = 15 * 60
+# A daemon asks about the same quiet log once a minute: (size, mtime) -> the answer.
+_command_cache: dict[str, tuple[tuple[int, float], bool]] = {}
 
 
 def subagents_file(settings: Settings, project: str) -> Path:
@@ -64,26 +79,93 @@ def agents_dir(transcript_path: str) -> Path | None:
     return t.with_suffix("") / "subagents" if t.suffix == ".jsonl" else t / "subagents"
 
 
-def finished_ids(ids: list[str], transcript_path: str) -> list[str]:
-    """The ids among ``ids`` whose Claude record says the agent finished. An id with no
-    record, or an unreadable one, is not finished (nothing is dropped on a guess)."""
+def record_dirs(transcript_path: str) -> list[Path]:
+    """Where an agent of this session may have its records: the current conversation's
+    folder first, then those of the folder's other conversations (a /clear starts a new
+    transcript beside the old one, and the agents of the old one keep their records there)."""
     d = agents_dir(transcript_path)
-    if d is None or not d.is_dir():
+    if d is None:
         return []
-    done = []
-    for agent_id in ids:
+    dirs = [d] if d.is_dir() else []
+    try:
+        dirs += sorted(o for o in d.parent.parent.glob("*/subagents") if o != d and o.is_dir())
+    except OSError:
+        pass
+    return dirs
+
+
+def in_a_command(log: Path) -> bool:
+    """True when the agent's log holds a tool call with no result yet: the agent is inside
+    a command (a build, a test run, a card that waits for the user) and writes nothing
+    until it returns. The whole log is read, not its end: Claude writes earlier messages
+    again further down (seen in a 2 MB log, 2026-12-31), so a call near the end can have
+    its result megabytes before it. A log that did not change is not read twice."""
+    try:
+        st = log.stat()
+        stamp = (st.st_size, st.st_mtime)
+        cached = _command_cache.get(str(log))
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        calls: set[str] = set()
+        results: set[str] = set()
+        with log.open("rb") as f:
+            for line in f:
+                if b"tool_use" not in line and b"tool_result" not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                message = entry.get("message") if isinstance(entry, dict) else None
+                content = message.get("content") if isinstance(message, dict) else None
+                if not isinstance(content, list):
+                    continue
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("type") == "tool_use":
+                        calls.add(str(part.get("id") or ""))
+                    elif part.get("type") == "tool_result":
+                        results.add(str(part.get("tool_use_id") or ""))
+    except OSError:
+        return False
+    answer = bool(calls - results)
+    _command_cache[str(log)] = (stamp, answer)
+    return answer
+
+
+def has_ended(agent_id: str, dirs: list[Path], now: float) -> bool:
+    """Claude's record says finished, or the agent's log shows no life: it stood still
+    for QUIET_S and no command is open in it. An agent with no record and no log is not
+    ended (nothing is dropped on a guess)."""
+    for d in dirs:
         try:
             meta = json.loads((d / f"agent-{agent_id}.meta.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            continue
+            meta = None
         if isinstance(meta, dict) and meta.get("finished") is True:
-            done.append(agent_id)
-    return done
+            return True
+        log = d / f"agent-{agent_id}.jsonl"
+        try:
+            quiet = now - log.stat().st_mtime
+        except OSError:
+            continue
+        return quiet >= QUIET_S and not in_a_command(log)
+    return False
+
+
+def finished_ids(ids: list[str], transcript_path: str, now: float | None = None) -> list[str]:
+    """The ids among ``ids`` whose agent ended, by Claude's records (see ``has_ended``)."""
+    dirs = record_dirs(transcript_path)
+    if not dirs:
+        return []
+    now = time.time() if now is None else now
+    return [agent_id for agent_id in ids if has_ended(agent_id, dirs, now)]
 
 
 def reconcile_subagents(settings: Settings, project: str, transcript_path: str | None = None,
                         keep: str | None = None) -> list[str] | None:
-    """Drop every id whose agent Claude recorded as finished. Returns the new set when
+    """Drop every id whose agent ended by Claude's records. Returns the new set when
     something was dropped, else None. Without a transcript path the sidecar is used.
     ``keep`` is the agent the current event is about: a resumed agent's record still says
     finished from its previous run, so its own event outranks the record."""
@@ -100,7 +182,7 @@ def reconcile_subagents(settings: Settings, project: str, transcript_path: str |
         return None
     for agent_id in done:
         ids = update_subagents(settings, project, discard=agent_id)
-    hook_log(settings, "on_subagent", f"reconcile: {', '.join(done)} finished per Claude -> {len(ids)} running")
+    hook_log(settings, "on_subagent", f"reconcile: {', '.join(done)} ended per Claude's records -> {len(ids)} running")
     return ids
 
 
