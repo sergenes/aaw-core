@@ -6,6 +6,7 @@ permission, asks a question with options, answers, and can be told to die. No tm
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import sys
@@ -14,7 +15,7 @@ from pathlib import Path
 import pytest
 from test_relay import _phone_connect, _poll_until, _recv_until, live_relay  # noqa: F401 (fixture)
 
-from aaw_core import appdaemon, compat
+from aaw_core import appdaemon, compat, transcript
 from aaw_core.config import load_settings
 from aaw_core.encryption import decrypt, load_or_create_key
 from aaw_core.host import appsessions, sessions, tmux
@@ -50,6 +51,9 @@ note({{"argv": args, "project": os.environ.get("AAW_PROJECT"), "agent": os.envir
       "tmux": os.environ.get("TMUX"), "pid": os.getpid()}})
 if conversation == "conv-gone":
     sys.exit(1)  # a conversation that cannot be opened
+opens = os.environ["FAKE_CLAUDE_LOG"] + ".opens"
+if "--resume" in args and os.path.exists(opens) and conversation not in open(opens, encoding="utf-8").read():
+    sys.exit(1)  # the test named the only conversations that open
 out({{"type": "system", "subtype": "init", "session_id": conversation}})
 for line in sys.stdin:
     msg = json.loads(line)
@@ -402,6 +406,92 @@ def test_a_conversation_that_cannot_be_opened_starts_fresh(host):
     assert sessions.daemon_pid(settings, SESSION_ID)
 
 
+TRIM_OLD = "11111111-2222-3333-4444-555555555555"
+
+
+def _trim_setup(host):
+    """An idle app session whose last turn named a compacted conversation file."""
+    settings, ident, key, project, relay_url, _notes = host
+    sessions.start_session(settings, project, SESSION_ID, "claude", app=True)
+    reader = RelayTransport(relay_url=relay_url, token=ident.token, computer_id=ident.computer_id,
+                            project_id=SESSION_ID, sessions_dir=settings.sessions_dir / "reader", enc_key=key).start()
+    assert reader.wait_connected(10)
+    _poll_until(lambda: (reader.list_projects().get(SESSION_ID) or {}).get("status") == "idle", timeout=40)
+    folder = Path(os.environ["HOME"]) / ".claude" / "projects" / "proj"
+    folder.mkdir(parents=True)
+    old = folder / f"{TRIM_OLD}.jsonl"
+
+    def line(**entry) -> str:
+        return json.dumps({"sessionId": TRIM_OLD, **entry}, separators=(",", ":")) + "\n"
+    old.write_text(line(type="user", uuid="u1") + line(parentUuid=None, type="system", subtype="compact_boundary",
+                                                       uuid="b1") + line(type="user", uuid="u2"), encoding="utf-8")
+    # What the agent's Stop hook does at the end of a turn.
+    transcript.publish(settings, reader, SESSION_ID, {"transcript_path": str(old)}, "claude")
+    phone = _phone_connect(relay_url, reader.register_phone_token())
+    return reader, phone, old
+
+
+def _notices(settings) -> str:
+    feed = settings.sessions_dir / f"{SESSION_ID}.jsonl"
+    return feed.read_text(encoding="utf-8") if feed.exists() else ""
+
+
+def test_trim_end_to_end(host):
+    settings, _ident, key, _project, _relay_url, notes = host
+    reader, phone, old = _trim_setup(host)
+    try:
+        whole = old.read_bytes()
+        phone.send(json.dumps({"type": "command", "project_id": SESSION_ID,
+                               "command": make_command("/trim", key, source="phone")}))
+        new = _poll_until(lambda: next((p for p in old.parent.glob("*.jsonl") if p != old), None), timeout=30)
+        # the agent is started on the new conversation, and says so
+        assert _poll_until(lambda: (appsessions.read(settings, SESSION_ID) or {}).get("conversation") == new.stem,
+                           timeout=30)
+        assert [n["argv"][-2:] for n in notes() if "argv" in n][-1] == ["--resume", new.stem]
+        assert not any("prompt" in n for n in notes())            # "/trim" was never typed to the agent
+        # only then is the old file put away, whole
+        saved = settings.state_dir / "archive" / SESSION_ID / f"{TRIM_OLD}.jsonl.gz"
+        assert _poll_until(lambda: saved.exists() and not old.exists(), timeout=30)
+        assert gzip.decompress(saved.read_bytes()) == whole
+        assert [json.loads(ln)["uuid"] for ln in new.read_text(encoding="utf-8").splitlines()] == ["b1", "u2"]
+        def trimmed_doc():
+            doc = reader.list_projects().get(SESSION_ID) or {}
+            return doc if doc.get("transcript_trim") else None
+
+        doc = _poll_until(trimmed_doc, timeout=15)
+        assert doc["transcript_mb"] == 0 and doc["status"] == "idle"
+        assert _poll_until(lambda: "Conversation file trimmed" in _notices(settings), timeout=15)
+        assert sessions.daemon_pid(settings, SESSION_ID)
+        phone.close()
+    finally:
+        reader.stop(flush_timeout=0)
+
+
+def test_a_trimmed_conversation_that_does_not_open_goes_back_to_the_old_file(host):
+    settings, _ident, key, _project, _relay_url, notes = host
+    reader, phone, old = _trim_setup(host)
+    try:
+        whole = old.read_bytes()
+        Path(os.environ["FAKE_CLAUDE_LOG"] + ".opens").write_text(TRIM_OLD, encoding="utf-8")
+        phone.send(json.dumps({"type": "command", "project_id": SESSION_ID,
+                               "command": make_command("/trim", key, source="phone")}))
+        assert _poll_until(lambda: "did not open" in _notices(settings), timeout=40)
+        def resumes() -> list[str]:
+            return [n["argv"][-1] for n in notes() if "argv" in n and "--resume" in n["argv"]]
+
+        # The agent started on the old file writes its line a moment after the notice.
+        _poll_until(lambda: len(resumes()) == 2, timeout=30)
+        assert resumes()[1] == TRIM_OLD and resumes()[0] != TRIM_OLD
+        assert [p.name for p in old.parent.glob("*.jsonl")] == [old.name] and old.read_bytes() == whole
+        assert _poll_until(lambda: (appsessions.read(settings, SESSION_ID) or {}).get("conversation") == TRIM_OLD,
+                           timeout=15)
+        assert not (settings.state_dir / "archive").exists()
+        assert sessions.daemon_pid(settings, SESSION_ID)
+        phone.close()
+    finally:
+        reader.stop(flush_timeout=0)
+
+
 def test_an_engine_update_waits_for_the_turn_and_a_forced_restart_says_what_it_cost(host):
     """Seen 2026-12-09: three engine updates in a morning each ended an app session's agent
     in the middle of its work, and nothing in the feed said so."""
@@ -590,6 +680,7 @@ def _model_session():
     s.models, s.model_card, s.model_asked = [], None, {}
     s.prompts_waiting, s.in_turn, s.last_turn_event, s.marked_working = 0, False, 0.0, False
     s.answer_watch = appdaemon.answer_backstop.TurnWatch()
+    s.trim, s.archiving, s.background = {}, None, []
     return s
 
 

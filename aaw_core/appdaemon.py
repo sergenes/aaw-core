@@ -58,7 +58,7 @@ import uuid
 from collections import deque
 from pathlib import Path
 
-from aaw_core import __version__, answer_backstop, compat
+from aaw_core import __version__, answer_backstop, compat, transcript
 from aaw_core.config import Settings
 from aaw_core.hooks import on_stop_claude
 from aaw_core.hooks.common import from_phone, set_mobile_mode
@@ -630,6 +630,10 @@ class AppSession:
         self.model_asked: dict[str, dict] = {}
         self.finished = False  # the session is over: stopped, or its agent ended
         self.retried_fresh = False
+        # A trim of the conversation file the user asked for (aaw_core.transcript): said,
+        # then cut and since once the agent was started on the new conversation.
+        self.trim: dict = {}
+        self.archiving = None  # the thread that puts the old file away
         # Is the agent working? A prompt handed over waits to be announced (the agent says
         # `system/init` when it takes one up); a turn runs from there to its `result`.
         self.prompts_waiting = 0
@@ -667,6 +671,8 @@ class AppSession:
         not while the agent has work in the background, for BACKGROUND_WAIT_S at most."""
         if self.busy or self.model_card or self.model_asked or self.answer_watch.due is not None:
             return False
+        if self.trim or (self.archiving is not None and self.archiving.is_alive()):
+            return False  # a trim in hand would be forgotten, a copy under way cut short
         if compat.WINDOWS and self.background:
             if time.time() - float(record.get("restart_at") or 0) < BACKGROUND_WAIT_S:
                 if not self.said_waiting:
@@ -784,6 +790,7 @@ class AppSession:
             answer = self.transport.poll_perm_answer_once(self.model_card)
             if answer is not None:
                 self.model_answered(answer)
+        self.trim_step()
         self.mark_working()
 
     def on_message(self, msg: dict) -> None:
@@ -798,6 +805,9 @@ class AppSession:
             conversation = str(msg.get("session_id") or "")
             if conversation:
                 appsessions.write(self.settings, self.project_id, conversation=conversation)
+            cut = self.trim.get("cut")
+            if cut is not None and conversation == cut.conversation:
+                self.trim_done(cut)
         elif kind == "system" and msg.get("subtype") == "background_tasks_changed":
             tasks = msg.get("tasks")
             self.background = [t for t in tasks if isinstance(t, dict)] if isinstance(tasks, list) else []
@@ -827,6 +837,18 @@ class AppSession:
 
     def on_agent_exit(self) -> None:
         code = self.agent_proc.proc.wait()
+        cut = self.trim.get("cut")
+        if cut is not None:
+            # It ended on the trimmed conversation before saying a word: back to the old
+            # file, which was not touched.
+            self.trim = {}
+            log(f"trim: the agent ended on the new conversation (exit {code}); back to the old file", err=True)
+            transcript.discard(cut)
+            appsessions.write(self.settings, self.project_id, conversation=cut.old_conversation)
+            if self.start_agent(cut.old_conversation):
+                self.transport.set_project_status("idle", pending_question_id="")
+                self.transport.write_notification(transcript.FAILED_NOTICE, level="error")
+                return
         if self.agent_proc.resumed and not self.agent_proc.ready and not self.retried_fresh:
             # It ended before saying a word: the conversation could not be opened (its
             # file is gone). A fresh one, once.
@@ -993,6 +1015,8 @@ class AppSession:
             if not self.agent_proc.interrupt():
                 self.transport.write_notification("Claude Code is no longer running. Restart the session to continue.",
                                                   level="error")
+        elif command == "text" and args == "/trim":
+            self.trim_wanted()
         elif command == "text" and (args == "/model" or args.startswith("/model ")):
             self.change_model(args[len("/model"):].strip())
         elif command in ("text", "btw", "prompt") and args:
@@ -1030,6 +1054,68 @@ class AppSession:
         self.transport.write_event("message", payload, via="daemon", typed=typed)
         self.transport.set_project_status("running")
         self.local_command = text.split()[0] if text.startswith("/") and len(text) > 1 else None
+
+    # ── trimming the conversation file ─────────────────────────────────────
+
+    def trim_wanted(self) -> None:
+        if self.trim:
+            self.transport.write_notification("The conversation file is already being trimmed.", level="info")
+            return
+        self.trim = {"said": False}
+
+    @property
+    def quiet_for_a_trim(self) -> bool:
+        """Nothing is running that ending the agent would cut off."""
+        if self.busy or self.model_card or self.model_asked or self.answer_watch.due is not None:
+            return False
+        return not self.background and not update_subagents(self.settings, self.project_id)
+
+    def trim_step(self) -> None:
+        """One look at the trim in hand, every tick: wait for a quiet moment, write the
+        new conversation, start the agent on it. Its first word (`init`, with the new
+        conversation's id) ends the trim in trim_done; its exit before that, in
+        on_agent_exit, puts the session back on the old file."""
+        if not self.trim:
+            return
+        cut = self.trim.get("cut")
+        if cut is not None:
+            if time.time() - self.trim["since"] > transcript.CONFIRM_S:
+                self.trim = {}
+                log("trim: the agent did not confirm the new conversation; both files are kept", err=True)
+                self.transport.write_notification(transcript.UNCONFIRMED_NOTICE, level="warning")
+            return
+        if not self.quiet_for_a_trim:
+            if not self.trim["said"]:
+                self.trim["said"] = True
+                self.transport.write_notification(transcript.QUEUED_NOTICE, level="info")
+                log("trim: the agent is busy; waiting for it to be idle")
+            return
+        cut, problem = transcript.prepare(self.settings, self.project_id, self.agent, "Claude Code")
+        if cut is None:
+            self.trim = {}
+            self.transport.write_notification(problem, level="info")
+            log(f"trim: not done: {problem}")
+            return
+        log(f"trim: conversation {cut.old_conversation[:8]} cut to {cut.path.stat().st_size} bytes "
+            f"as {cut.conversation[:8]}; starting the agent on it")
+        self.trim.update(cut=cut, since=time.time())
+        self.agent_proc.end()
+        self.agent_proc.drain()
+        self.requests.clear()
+        self.current = None
+        self.prompts_waiting, self.in_turn = 0, False
+        if not self.start_agent(cut.conversation):
+            self.trim = {}
+            transcript.discard(cut)
+            if not self.start_agent(cut.old_conversation):
+                self.ended("could not be restarted")
+                return
+            self.transport.write_notification(transcript.FAILED_NOTICE, level="error")
+
+    def trim_done(self, cut) -> None:
+        self.trim = {}
+        self.transport.set_project_status("idle", pending_question_id="")
+        self.archiving = transcript.finish(self.settings, self.transport, self.project_id, cut, log)
 
     def restart(self) -> None:
         """End the agent and start it again in the same conversation."""

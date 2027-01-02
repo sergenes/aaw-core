@@ -19,6 +19,7 @@ import json
 import os
 import sys
 
+from aaw_core import transcript
 from aaw_core.hooks.common import open_transport, preamble, read_payload
 from aaw_core.hooks.on_stop_claude import active_model
 
@@ -107,6 +108,7 @@ def peers_block(settings, project: str) -> str:
 def main() -> int:
     settings, project, agent = preamble()
     payload = read_payload()
+    transcript.started(settings, project, payload)  # a trim waits for this
     # Also after /clear (0.1.44): the agent's context is gone, and with it what it was told.
     if settings.peers and agent in CONTEXT_AGENTS:
         print(peers_block(settings, project))

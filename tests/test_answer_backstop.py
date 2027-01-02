@@ -122,6 +122,7 @@ def app_session(feed, tmp_path):
     s.requests, s.current, s.finished, s.model_card, s.local_command = deque(), None, False, None, None
     s.prompts_waiting, s.in_turn, s.last_turn_event, s.marked_working = 0, False, 0.0, False
     s.answer_watch = ab.TurnWatch()
+    s.trim, s.archiving = {}, None
     return s
 
 

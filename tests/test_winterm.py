@@ -194,7 +194,7 @@ def test_a_session_runs_reads_types_and_ends(term, tmp_path):
 
 def test_the_engine_starts_and_drives_a_session(term, tmp_path, monkeypatch):
     """tmux.create_session and tmux.send_text, as the daemon calls them on Windows."""
-    monkeypatch.setattr(tmux, "agent_command", lambda agent, project_dir: term)
+    monkeypatch.setattr(tmux, "agent_command", lambda agent, project_dir, conversation=None: term)
     monkeypatch.setattr(tmux.compat, "WINDOWS", True)  # the host writes the ended line, not bash
     ok, err = tmux.create_session("aaw-e", tmp_path, "scoot", "e")
     assert ok, err

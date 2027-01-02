@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-from aaw_core import compat
+from aaw_core import compat, transcript
 from aaw_core.host.detect import (
     SESSION_ENDED_SENTINEL,
     blocking_view_key,
@@ -496,8 +496,12 @@ def resumes_conversation(agent: str, project_dir) -> bool:
     return has_claude_history(project_dir)
 
 
-def agent_command(agent: str, project_dir) -> str:
-    """The command line that starts an agent in a fresh tmux session."""
+def agent_command(agent: str, project_dir, conversation: str | None = None) -> str:
+    """The command line that starts an agent in a fresh tmux session. ``conversation``
+    names the one to open, for the agents that can be started on a given conversation
+    (after a trim of its file, see aaw_core.transcript); the others ignore it."""
+    if conversation and agent == "claude" and transcript.CONVERSATION_ID.fullmatch(conversation):
+        return f"claude --resume {conversation}"
     if agent == "gemini":
         return "command gemini --yolo"  # bypass a shell function that would start a second host
     if agent == "grok":
@@ -519,7 +523,7 @@ def agent_command(agent: str, project_dir) -> str:
 
 
 def create_session(session: str, project_dir, agent: str, project_id: str,
-                   extra_env: dict[str, str] | None = None) -> tuple[bool, str]:
+                   extra_env: dict[str, str] | None = None, conversation: str | None = None) -> tuple[bool, str]:
     """A detached tmux session running the agent, tagged with the session's identity so
     the hooks find their feed. Returns (ok, error text).
 
@@ -533,7 +537,7 @@ def create_session(session: str, project_dir, agent: str, project_id: str,
     a bash-ism and in zsh it is not a prompt, so the read returns at once and the pane
     exits, taking a crashing agent's error off screen with it. `printf` for the prompt plus
     a bare `read` holds in both bash and zsh."""
-    cmd = agent_command(agent, project_dir)
+    cmd = agent_command(agent, project_dir, conversation)
     # `stty sane`: an agent that was killed leaves the terminal raw, and then Enter is a
     # bare carriage return that never ends the `read` (seen 2026-11-28).
     full_cmd = (f"{cmd}; stty sane 2>/dev/null; echo '{SESSION_ENDED_SENTINEL}'; "
@@ -562,20 +566,21 @@ def create_session(session: str, project_dir, agent: str, project_id: str,
     return True, ""
 
 
-def restart_agent(session: str, project_dir, agent: str, project_id: str) -> bool:
+def restart_agent(session: str, project_dir, agent: str, project_id: str, conversation: str | None = None) -> bool:
     """Kill the session and recreate it (reliable whatever state the agent is in). The new
-    session carries the same identity: hooks read the project variable to find their feed."""
+    session carries the same identity: hooks read the project variable to find their feed.
+    ``conversation`` starts the agent on that one, not on the folder's latest."""
     print(f"[daemon] /restart: killing session {session}", flush=True)
     tmux_run(["kill-session", "-t", session], capture_output=True)
     time.sleep(0.5)
     if project_dir is None:
         print("[daemon] /restart: no project dir; session killed, not restarted", flush=True)
         return False
-    ok, err = create_session(session, project_dir, agent, project_id)
+    ok, err = create_session(session, project_dir, agent, project_id, conversation=conversation)
     if not ok:
         print(f"[daemon] /restart: failed to create session: {err}", file=sys.stderr, flush=True)
         return False
-    print(f"[daemon] /restart: new session started ({agent_command(agent, project_dir)})", flush=True)
+    print(f"[daemon] /restart: new session started ({agent_command(agent, project_dir, conversation)})", flush=True)
     if sys.platform == "darwin":  # best effort: show it in Terminal.app
         try:
             # The session name goes in as an argument and is quoted by AppleScript itself,
