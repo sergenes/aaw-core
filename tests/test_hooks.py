@@ -951,6 +951,48 @@ def test_geminis_prompt_from_its_stop_hook_is_matched_with_the_daemons_echo(sett
     assert ("message", "assistant", None) in writes
 
 
+@pytest.mark.parametrize("agent,payload", [
+    ("gemini", {"hook_event_name": "AfterAgent", "prompt": "hi", "prompt_response": "hello"}),
+    ("cursor", {"hook_event_name": "stop"}),
+    ("codex", {"hook_event_name": "Stop"}),
+])
+def test_the_end_of_a_turn_tells_the_size_of_the_conversation_file_for_any_agent(settings, monkeypatch, tmp_path,
+                                                                                   agent, payload):
+    """One piece of code for every agent: the hook's input names the file, whoever wrote it."""
+    from aaw_core import transcript
+    from aaw_core.hooks import on_stop
+
+    fields = []
+
+    class _Transport:
+        def write_event(self, *a, **k):
+            pass
+
+        def set_project_status(self, *a, **k):
+            pass
+
+        def write_notification(self, *a, **k):
+            pass
+
+        def update_project(self, **k):
+            fields.append(k)
+
+        def stop(self):
+            pass
+
+    conversation = tmp_path / "conversation.jsonl"
+    with open(conversation, "wb") as f:
+        f.truncate(240 * transcript.MB)
+    monkeypatch.setattr(on_stop, "preamble", lambda: (settings, "p", agent))
+    monkeypatch.setattr(on_stop, "read_payload", lambda: {**payload, "transcript_path": str(conversation)})
+    monkeypatch.setattr(on_stop, "open_transport", lambda s, p: _Transport())
+    on_stop.main()
+    assert {"transcript_mb": 240} in fields
+    fields.clear()
+    on_stop.main()  # the next turn, the file where it was
+    assert not any("transcript_mb" in f for f in fields)
+
+
 def test_an_answer_that_is_no_option_refuses(settings, monkeypatch):
     """Review, 2026-12-06: anything but "No" approved, so an answer the computer could not
     decrypt (it comes back as its ciphertext) ran the tool."""
