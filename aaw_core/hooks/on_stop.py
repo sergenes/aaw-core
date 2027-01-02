@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import sys
 
-from aaw_core import answer_backstop
+from aaw_core import answer_backstop, transcript
 from aaw_core.hooks import (
     on_stop_antigravity,
     on_stop_claude,
@@ -139,6 +139,13 @@ def main() -> int:
                     model = on_stop_claude.active_model(payload, agent)
                     if model:
                         transport.update_project(model=model)
+                try:
+                    # Every agent that keeps a conversation file: its size, for the apps.
+                    mb = transcript.publish(settings, transport, project, payload)
+                    if mb is not None:
+                        hook_log(settings, "on_stop", f"conversation file: {mb} MB")
+                except Exception as e:  # noqa: BLE001
+                    hook_log(settings, "on_stop", f"conversation file size not published: {e}")
                 if agent == "claude" and response_text and not api_error_text:
                     # A turn that answered: the login works again, so the next expired
                     # login is news worth a push (see on_stop_failure).
