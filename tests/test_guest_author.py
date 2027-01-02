@@ -278,6 +278,8 @@ def test_a_guests_slash_command_is_typed_bare_and_still_attributed(monkeypatch, 
 
 def test_an_undelivered_prompt_is_reported_and_its_note_withdrawn(monkeypatch, tmp_path):
     typing(monkeypatch, delivered=False)
+    # The words differ on a busy computer, and a full test run makes this one busy.
+    monkeypatch.setattr(daemon.tmux, "computer_is_busy", lambda: False)
     t = FakeTransport()
     run_command(t, text_command("fix the test", **ANNA), tmp_path)
     assert t.events == [] and t.notifications == [daemon.UNDELIVERED_NOTICE]
