@@ -6,6 +6,7 @@ permission, asks a question with options, answers, and can be told to die. No tm
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import sys
@@ -410,7 +411,7 @@ TRIM_OLD = "11111111-2222-3333-4444-555555555555"
 
 def _trim_setup(host):
     """An idle app session whose last turn named a compacted conversation file."""
-    settings, ident, key, project, relay_url, notes = host
+    settings, ident, key, project, relay_url, _notes = host
     sessions.start_session(settings, project, SESSION_ID, "claude", app=True)
     reader = RelayTransport(relay_url=relay_url, token=ident.token, computer_id=ident.computer_id,
                             project_id=SESSION_ID, sessions_dir=settings.sessions_dir / "reader", enc_key=key).start()
@@ -451,11 +452,13 @@ def test_trim_end_to_end(host):
         # only then is the old file put away, whole
         saved = settings.state_dir / "archive" / SESSION_ID / f"{TRIM_OLD}.jsonl.gz"
         assert _poll_until(lambda: saved.exists() and not old.exists(), timeout=30)
-        import gzip
         assert gzip.decompress(saved.read_bytes()) == whole
         assert [json.loads(ln)["uuid"] for ln in new.read_text(encoding="utf-8").splitlines()] == ["b1", "u2"]
-        doc = _poll_until(lambda: (lambda d: d if d.get("transcript_trim") else None)(
-            reader.list_projects().get(SESSION_ID) or {}), timeout=15)
+        def trimmed_doc():
+            doc = reader.list_projects().get(SESSION_ID) or {}
+            return doc if doc.get("transcript_trim") else None
+
+        doc = _poll_until(trimmed_doc, timeout=15)
         assert doc["transcript_mb"] == 0 and doc["status"] == "idle"
         assert _poll_until(lambda: "Conversation file trimmed" in _notices(settings), timeout=15)
         assert sessions.daemon_pid(settings, SESSION_ID)
@@ -473,8 +476,12 @@ def test_a_trimmed_conversation_that_does_not_open_goes_back_to_the_old_file(hos
         phone.send(json.dumps({"type": "command", "project_id": SESSION_ID,
                                "command": make_command("/trim", key, source="phone")}))
         assert _poll_until(lambda: "did not open" in _notices(settings), timeout=40)
-        resumed = [n["argv"][-1] for n in notes() if "argv" in n and "--resume" in n["argv"]]
-        assert len(resumed) == 2 and resumed[1] == TRIM_OLD and resumed[0] != TRIM_OLD
+        def resumes() -> list[str]:
+            return [n["argv"][-1] for n in notes() if "argv" in n and "--resume" in n["argv"]]
+
+        # The agent started on the old file writes its line a moment after the notice.
+        _poll_until(lambda: len(resumes()) == 2, timeout=30)
+        assert resumes()[1] == TRIM_OLD and resumes()[0] != TRIM_OLD
         assert [p.name for p in old.parent.glob("*.jsonl")] == [old.name] and old.read_bytes() == whole
         assert _poll_until(lambda: (appsessions.read(settings, SESSION_ID) or {}).get("conversation") == TRIM_OLD,
                            timeout=15)
