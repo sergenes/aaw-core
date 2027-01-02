@@ -987,7 +987,7 @@ def test_the_end_of_a_turn_tells_the_size_of_the_conversation_file_for_any_agent
     monkeypatch.setattr(on_stop, "read_payload", lambda: {**payload, "transcript_path": str(conversation)})
     monkeypatch.setattr(on_stop, "open_transport", lambda s, p: _Transport())
     on_stop.main()
-    assert {"transcript_mb": 240} in fields
+    assert {"transcript_mb": 240, "transcript_trim": False} in fields  # none of the three is Claude
     fields.clear()
     on_stop.main()  # the next turn, the file where it was
     assert not any("transcript_mb" in f for f in fields)

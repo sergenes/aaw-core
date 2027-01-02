@@ -141,7 +141,7 @@ def main() -> int:
                         transport.update_project(model=model)
                 try:
                     # Every agent that keeps a conversation file: its size, for the apps.
-                    mb = transcript.publish(settings, transport, project, payload)
+                    mb = transcript.publish(settings, transport, project, payload, agent)
                     if mb is not None:
                         hook_log(settings, "on_stop", f"conversation file: {mb} MB")
                 except Exception as e:  # noqa: BLE001

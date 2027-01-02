@@ -590,6 +590,7 @@ def _model_session():
     s.models, s.model_card, s.model_asked = [], None, {}
     s.prompts_waiting, s.in_turn, s.last_turn_event, s.marked_working = 0, False, 0.0, False
     s.answer_watch = appdaemon.answer_backstop.TurnWatch()
+    s.trim, s.archiving, s.background = {}, None, []
     return s
 
 

@@ -2,7 +2,7 @@
 
 It keeps the relay socket, watches the agent's tmux pane for prompts and idle
 states, forwards questions to the phone and types the answers back, and executes
-commands from the phone (text, /restart, /stop, /status, /usage, /interrupt), including
+commands from the phone (text, /restart, /stop, /status, /usage, /interrupt, /trim), including
 scheduled prompts once their time comes.
 
     python -m aaw_core.daemon --project-dir PATH [--project-id ID] [--agent NAME]
@@ -26,7 +26,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from aaw_core import __version__, answer_backstop, compat
+from aaw_core import __version__, answer_backstop, compat, transcript
 from aaw_core.config import Settings, load_settings
 from aaw_core.hooks import on_stop_claude
 from aaw_core.hooks.common import (
@@ -652,6 +652,83 @@ def watch_for_refusal(transport: RelayTransport, settings: Settings, agent: str,
         log(f"could not report the refused prompt: {e}", err=True)
 
 
+# ── trimming the conversation file (see aaw_core.transcript) ────────────────
+
+TRIM_CHECK_S = 2.0     # how often a trim in hand is looked at
+_trim: dict = {}       # the one trim this daemon has in hand: said, checked, cut, since
+
+
+def trim_wanted(transport: RelayTransport) -> None:
+    """The user asked for a trim. It runs when the agent is idle, see trim_step."""
+    if _trim:
+        transport.write_notification("The conversation file is already being trimmed.", level="info")
+        return
+    _trim.update(said=False, checked=0.0)
+
+
+def _quiet_for_a_trim(transport: RelayTransport, session: str, agent: str) -> bool:
+    """Nothing is running that a restart of the agent would cut off."""
+    doc = transport.get_project() or {}
+    if doc.get("status") not in ("idle", "stopped"):
+        return False
+    if doc.get("pending_question_id") or doc.get("background_agents") or doc.get("pending_message"):
+        return False
+    return not (tmux.has_session(session) and detect.dialog_is_open(tmux.dialog_pane(session), agent))
+
+
+def trim_step(settings: Settings, transport: RelayTransport, *, session: str, agent: str,
+              project_dir: Path, project_id: str) -> None:
+    """One look at the trim in hand, from the daemon's loop. Two phases: wait for a quiet
+    moment, write the new conversation and restart the agent on it; then wait for the
+    agent to say it opened it. Only then is the old file put away; an agent that ended
+    instead is started again on the old file."""
+    if not _trim or time.monotonic() - _trim["checked"] < TRIM_CHECK_S:
+        return
+    _trim["checked"] = time.monotonic()
+    cut = _trim.get("cut")
+    try:
+        if cut is None:
+            if not _quiet_for_a_trim(transport, session, agent):
+                if not _trim["said"]:
+                    _trim["said"] = True
+                    transport.write_notification(transcript.QUEUED_NOTICE, level="info")
+                    log("trim: the agent is busy; waiting for it to be idle")
+                return
+            cut, problem = transcript.prepare(settings, project_id, agent, agent_label(agent))
+            if cut is None:
+                _trim.clear()
+                transport.write_notification(problem, level="info")
+                log(f"trim: not done: {problem}")
+                return
+            log(f"trim: conversation {cut.old_conversation[:8]} cut to {cut.path.stat().st_size} bytes "
+                f"as {cut.conversation[:8]}; restarting the agent on it")
+            transcript.started_file(settings, project_id).unlink(missing_ok=True)
+            _trim.update(cut=cut, since=time.monotonic())
+            tmux.restart_agent(session, project_dir, agent, project_id, conversation=cut.conversation)
+            update_subagents(settings, project_id, clear=True)
+            transport.set_project_status("running", pending_question_id="")
+            return
+        if transcript.started_on(settings, project_id, cut):
+            _trim.clear()
+            transport.set_project_status("idle", pending_question_id="")
+            transcript.finish(settings, transport, project_id, cut, log)
+        elif not tmux.has_session(session) or tmux.agent_gone(session):
+            _trim.clear()
+            log("trim: the agent ended on the new conversation; back to the old file", err=True)
+            transcript.discard(cut)
+            tmux.restart_agent(session, project_dir, agent, project_id, conversation=cut.old_conversation)
+            transport.set_project_status("idle", pending_question_id="")
+            transport.write_notification(transcript.FAILED_NOTICE, level="error")
+        elif time.monotonic() - _trim["since"] > transcript.CONFIRM_S:
+            _trim.clear()
+            log("trim: the agent did not confirm the new conversation; both files are kept", err=True)
+            transport.set_project_status("idle", pending_question_id="")
+            transport.write_notification(transcript.UNCONFIRMED_NOTICE, level="warning")
+    except Exception as e:  # noqa: BLE001
+        _trim.clear()
+        log(f"trim failed: {e}", err=True)
+
+
 def handle_command(cmd: dict, transport: RelayTransport, settings: Settings, *, session: str, agent: str,
                    project_dir: Path, project_id: str, turn_watch: dict | None = None) -> None:
     """Route one command document: plain text is typed into the agent; /restart, /stop,
@@ -776,6 +853,8 @@ def handle_command(cmd: dict, transport: RelayTransport, settings: Settings, *, 
                 transport.write_notification("Nothing to stop: the agent is not working.", level="info")
         elif args == "/usage":
             usage.fetch_usage(transport, project_dir, agent)
+        elif args == "/trim":
+            trim_wanted(transport)
         else:
             deliver()
     elif command in ("btw", "prompt"):  # legacy
@@ -1084,6 +1163,7 @@ def run_session(settings: Settings, project_dir: Path, agent: str = "claude", pr
     while running:
         now = time.time()
         deliver_late(transport, session)
+        trim_step(settings, transport, session=session, agent=agent, project_dir=project_dir, project_id=project_id)
 
         if now - last_heartbeat >= HEARTBEAT_S:
             if not settings.enabled_flag.exists():
