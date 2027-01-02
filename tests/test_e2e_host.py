@@ -19,6 +19,7 @@ import time
 import pytest
 from test_relay import _phone_connect, _poll_until, _recv_until, live_relay  # noqa: F401 (fixture)
 
+from aaw_core import daemon
 from aaw_core.config import load_settings
 from aaw_core.encryption import decrypt, load_or_create_key
 from aaw_core.hooks.common import tmux_session
@@ -647,7 +648,15 @@ def test_text_that_never_shows_in_the_input_is_reported_not_sent(host):
         cmd = make_command("lost in a view", key, source="phone")
         phone.send(json.dumps({"type": "command", "project_id": SESSION_ID, "command": cmd}))
         feed = settings.sessions_dir / f"{SESSION_ID}.jsonl"
-        assert _poll_until(lambda: feed.exists() and "did not reach" in feed.read_text(encoding="utf-8"), timeout=60)
+        # Either wording reports it: on a computer under load (a full test run on a busy
+        # machine is one) the daemon says the message may not have reached the session.
+        notices = (daemon.UNDELIVERED_NOTICE, daemon.BUSY_UNDELIVERED_NOTICE)
+
+        def reported() -> bool:
+            text = feed.read_text(encoding="utf-8") if feed.exists() else ""
+            return any(json.dumps(n)[1:-1] in text for n in notices)
+
+        assert _poll_until(reported, timeout=60)
         assert '"content": "lost in a view"' not in feed.read_text(encoding="utf-8")
         phone.close()
     finally:
